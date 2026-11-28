@@ -9,7 +9,8 @@
     "verified_allowed": false,
     "patterns_allowed": [
       "actions/checkout@*",
-      "actions/setup-python@*"
+      "actions/setup-python@*",
+      "actions/upload-artifact@*"
     ]
   },
   "workflowPermissions": {
