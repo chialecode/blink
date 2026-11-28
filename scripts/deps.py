@@ -970,17 +970,30 @@ def audit_github_actions(
     warnings: list[str] = []
     results: list[dict[str, object]] = []
 
-    ci_path = root / ".github" / "workflows" / "ci.yml"
+    workflows_dir = root / ".github" / "workflows"
+    ci_path = workflows_dir / "ci.yml"
     if not ci_path.is_file():
         return results, ["missing .github/workflows/ci.yml"], warnings
 
     allowed_patterns, sha_required = load_actions_policy(root / ".github" / "actions-policy.json")
-    action_refs = parse_workflow_actions(ci_path, ".github/workflows/ci.yml")
+    workflow_files = sorted(
+        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yml", ".yaml")
+    )
+    action_refs: list[ActionRef] = []
+    for wf_path in workflow_files:
+        rel_wf = wf_path.relative_to(root).as_posix()
+        wf_refs = parse_workflow_actions(wf_path, rel_wf)
+        if not wf_refs:
+            errors.append(f"{rel_wf}: no GitHub Actions references found")
+            continue
+        action_refs.extend(wf_refs)
+
     if not action_refs:
-        errors.append(".github/workflows/ci.yml: no GitHub Actions references found")
         return results, errors, warnings
 
     latest_release_cache: dict[str, dict[str, object] | None] = {}
+    tag_commit_cache: dict[tuple[str, str], str] = {}
+    warned_upgrades: set[tuple[str, str | None]] = set()
 
     for ref in action_refs:
         is_sha40 = bool(SHA40_RE.fullmatch(ref.pinned_ref))
@@ -1005,8 +1018,11 @@ def audit_github_actions(
                 f"{ref.workflow}:{ref.line}: pinned action {ref.action}@{ref.pinned_ref} missing version tag comment"
             )
         else:
+            cache_key = (ref.repo, ref.comment_tag)
             try:
-                resolved_sha = _resolve_github_tag_commit(client, ref.repo, ref.comment_tag)
+                if cache_key not in tag_commit_cache:
+                    tag_commit_cache[cache_key] = _resolve_github_tag_commit(client, ref.repo, ref.comment_tag)
+                resolved_sha = tag_commit_cache[cache_key]
                 sha_match = is_sha40 and (resolved_sha == ref.pinned_ref.lower())
                 if not sha_match:
                     errors.append(
@@ -1041,10 +1057,13 @@ def audit_github_actions(
                 elif now_utc - latest_dt >= timedelta(days=cooldown_days):
                     action_cooldown = "upgrade-eligible"
                     age_days = (now_utc - latest_dt).total_seconds() / 86400.0
-                    warnings.append(
-                        f"GitHub Action {ref.repo}: pinned {ref.comment_tag}, eligible release "
-                        f"{latest_tag} ({age_days:.1f}d >= {cooldown_days}d cooldown)"
-                    )
+                    warn_key = (ref.repo, ref.comment_tag)
+                    if warn_key not in warned_upgrades:
+                        warned_upgrades.add(warn_key)
+                        warnings.append(
+                            f"GitHub Action {ref.repo}: pinned {ref.comment_tag}, eligible release "
+                            f"{latest_tag} ({age_days:.1f}d >= {cooldown_days}d cooldown)"
+                        )
                 else:
                     action_cooldown = "cooling-down"
 

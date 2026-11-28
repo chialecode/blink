@@ -19,12 +19,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
@@ -38,6 +40,23 @@ def _make_fake_flutter_tar_xz(archive_path: Path, body: bytes = b"#!/bin/sh\nech
         info.size = len(body)
         info.mode = 0o755
         tf.addfile(info, io.BytesIO(body))
+    return hashlib.sha256(archive_path.read_bytes()).hexdigest()
+
+
+def _make_fake_flutter_zip(
+    archive_path: Path,
+    entries: dict[str, bytes] | None = None,
+    *,
+    symlink_entries: dict[str, str] | None = None,
+) -> str:
+    payload = entries if entries is not None else {"flutter/bin/flutter.bat": b"@echo off\r\necho flutter\r\n"}
+    with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in payload.items():
+            zf.writestr(name, data)
+        for link_name, link_target in (symlink_entries or {}).items():
+            info = zipfile.ZipInfo(link_name)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, link_target.encode("utf-8"))
     return hashlib.sha256(archive_path.read_bytes()).hexdigest()
 
 
@@ -165,6 +184,160 @@ class LinuxFlutterArchiveTests(unittest.TestCase):
             rc = check.install_linux_flutter(self.root, self.dest, downloader=lambda _u, _t: None)
         self.assertEqual(rc, 1)
         self.assertIn("flutter-checksums.json version", stderr_buf.getvalue())
+
+
+class WindowsFlutterArchiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="blink-windows-archive-")
+        self.base = Path(self._tmp.name)
+        self.root = self.base / "repo"
+        self.dest = self.base / "runner-temp"
+        self.root.mkdir()
+        (self.root / "scripts").mkdir()
+        (self.root / ".flutter-version").write_text("3.50.0\n", encoding="utf-8", newline="\n")
+        self.archive_src = self.base / "flutter_windows_3.50.0-stable.zip"
+        self.valid_sha = _make_fake_flutter_zip(
+            self.archive_src,
+            {
+                "flutter/bin/": b"",
+                "flutter/bin/flutter.bat": b"@echo off\r\necho flutter\r\n",
+                "flutter/version": b"3.50.0\n",
+            },
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_checksums(self, *, version: str = "3.50.0", windows_sha: str | None = None) -> None:
+        payload = {
+            "schemaVersion": 1,
+            "baseUrl": check.OFFICIAL_FLUTTER_BASE_URL,
+            "channel": "stable",
+            "version": version,
+            "archives": {
+                "windows": {
+                    "arch": "x64",
+                    "archive": "stable/windows/flutter_windows_3.50.0-stable.zip",
+                    "sha256": windows_sha if windows_sha is not None else self.valid_sha,
+                },
+                "linux": {
+                    "arch": "x64",
+                    "archive": "stable/linux/flutter_linux_3.50.0-stable.tar.xz",
+                    "sha256": "b" * 64,
+                },
+            },
+        }
+        (self.root / "scripts" / "flutter-checksums.json").write_text(
+            json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+
+    def test_windows_flutter_archive_sha256_match_extracts_cleanly(self) -> None:
+        self._write_checksums(windows_sha=self.valid_sha)
+        downloaded_urls: list[str] = []
+
+        def fake_download(url: str, target: Path) -> None:
+            downloaded_urls.append(url)
+            shutil.copyfile(self.archive_src, target)
+
+        stdout_buf = io.StringIO()
+        with mock.patch("sys.stdout", stdout_buf):
+            rc = check.install_windows_flutter(self.root, self.dest, downloader=fake_download)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            downloaded_urls,
+            [f"{check.OFFICIAL_FLUTTER_BASE_URL}/stable/windows/flutter_windows_3.50.0-stable.zip"],
+        )
+        flutter_bat = self.dest / "flutter" / "bin" / "flutter.bat"
+        self.assertTrue(flutter_bat.is_file())
+        self.assertIn(b"echo flutter", flutter_bat.read_bytes())
+        self.assertEqual(list(self.dest.glob("*.part")), [])
+
+    def test_windows_flutter_archive_sha256_mismatch_fails_without_extracting(self) -> None:
+        self._write_checksums(windows_sha="0" * 64)
+
+        def fake_download(url: str, target: Path) -> None:
+            shutil.copyfile(self.archive_src, target)
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            rc = check.install_windows_flutter(self.root, self.dest, downloader=fake_download)
+
+        self.assertEqual(rc, 1)
+        self.assertIn("SHA-256 mismatch", stderr_buf.getvalue())
+        self.assertFalse((self.dest / "flutter").exists())
+        self.assertEqual(list(self.dest.glob("*.part")), [])
+
+    def test_windows_flutter_archive_zip_slip_rejected(self) -> None:
+        bad_cases = [
+            ("dotdot-posix", {"../escape.txt": b"pwned", "flutter/bin/flutter.bat": b"@echo off\r\n"}, None),
+            (
+                "nested-dotdot",
+                {"flutter/../../escape.txt": b"pwned", "flutter/bin/flutter.bat": b"@echo off\r\n"},
+                None,
+            ),
+            ("dotdot-backslash", {"..\\escape.txt": b"pwned", "flutter/bin/flutter.bat": b"@echo off\r\n"}, None),
+            (
+                "drive-letter",
+                {"Q:" + "/escape.txt": b"pwned", "flutter/bin/flutter.bat": b"@echo off\r\n"},
+                None,
+            ),
+            ("abs-posix", {"/etc/escape.txt": b"pwned", "flutter/bin/flutter.bat": b"@echo off\r\n"}, None),
+            (
+                "zip-symlink",
+                {"flutter/bin/flutter.bat": b"@echo off\r\n"},
+                {"flutter/bin/evil-link": "../outside"},
+            ),
+        ]
+        for label, entries, symlinks in bad_cases:
+            with self.subTest(case=label):
+                bad_zip = self.base / f"bad-{label}.zip"
+                bad_sha = _make_fake_flutter_zip(bad_zip, entries, symlink_entries=symlinks)
+                self._write_checksums(windows_sha=bad_sha)
+                case_dest = self.base / f"dest-{label}"
+
+                def fake_download(url: str, target: Path, src: Path = bad_zip) -> None:
+                    shutil.copyfile(src, target)
+
+                stderr_buf = io.StringIO()
+                with mock.patch("sys.stderr", stderr_buf):
+                    rc = check.install_windows_flutter(self.root, case_dest, downloader=fake_download)
+
+                self.assertEqual(rc, 1)
+                self.assertIn("Windows Flutter installation error", stderr_buf.getvalue())
+                self.assertFalse((self.base / "escape.txt").exists())
+                self.assertFalse((case_dest / "flutter").exists())
+                self.assertEqual(list(case_dest.glob("*.part")), [])
+
+    def test_windows_flutter_archive_missing_flutter_bat_fails(self) -> None:
+        incomplete_zip = self.base / "incomplete.zip"
+        incomplete_sha = _make_fake_flutter_zip(incomplete_zip, {"flutter/README.md": b"missing bat\n"})
+        self._write_checksums(windows_sha=incomplete_sha)
+
+        def fake_download(url: str, target: Path) -> None:
+            shutil.copyfile(incomplete_zip, target)
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            rc = check.install_windows_flutter(self.root, self.dest, downloader=fake_download)
+
+        self.assertEqual(rc, 1)
+        self.assertIn("flutter/bin/flutter.bat", stderr_buf.getvalue())
+        self.assertEqual(list(self.dest.glob("*.part")), [])
+
+    def test_windows_flutter_version_mismatch_in_checksums_rejected(self) -> None:
+        self._write_checksums(version="3.50.1", windows_sha=self.valid_sha)
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            rc = check.install_windows_flutter(self.root, self.dest, downloader=lambda _u, _t: None)
+        self.assertEqual(rc, 1)
+        self.assertIn("flutter-checksums.json version", stderr_buf.getvalue())
+
+    def test_cli_dispatches_install_windows_flutter(self) -> None:
+        with mock.patch.object(check, "install_windows_flutter", return_value=0) as mocked:
+            rc = check.main(["--root", str(self.root), "--install-windows-flutter", str(self.dest)])
+        self.assertEqual(rc, 0)
+        mocked.assert_called_once_with(self.root, self.dest)
 
 
 class GateOrchestrationTests(unittest.TestCase):
