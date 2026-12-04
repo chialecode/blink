@@ -24,6 +24,8 @@ final class _FakeWatchHub {
       <StreamController<FileSystemEvent>>[];
   int activeSubscriptions = 0;
   Object? failRootWith;
+  int failRootStreamErrors = 0;
+  bool syncStreamError = false;
 
   StreamController<FileSystemEvent> get root => rootControllers.last;
   StreamController<FileSystemEvent> get sentinel => sentinelControllers.last;
@@ -33,13 +35,26 @@ final class _FakeWatchHub {
     if (p.equals(norm, rootPath) && failRootWith != null) {
       throw failRootWith!;
     }
+    final isRoot = p.equals(norm, rootPath);
+    final shouldFailNow = isRoot && failRootStreamErrors > 0;
+    if (shouldFailNow) {
+      failRootStreamErrors--;
+    }
     late final StreamController<FileSystemEvent> controller;
     controller = StreamController<FileSystemEvent>(
-      onListen: () => activeSubscriptions++,
+      sync: shouldFailNow && syncStreamError,
+      onListen: () {
+        activeSubscriptions++;
+        if (shouldFailNow) {
+          controller.addError(
+            const FileSystemException('Directory watcher closed unexpectedly'),
+          );
+        }
+      },
       onCancel: () => activeSubscriptions--,
     );
     allControllers.add(controller);
-    if (p.equals(norm, rootPath)) {
+    if (isRoot) {
       rootControllers.add(controller);
     } else if (p.equals(norm, parentPath)) {
       sentinelControllers.add(controller);
@@ -473,6 +488,64 @@ void main() {
         expect(batches.every((b) => b.requiresFullScan), isTrue);
       },
     );
+
+    test(
+      'start recovers cleanly when the first root watch errors immediately',
+      () async {
+        hub.failRootStreamErrors = 1;
+        hub.syncStreamError = true;
+        await watcher.start();
+
+        final scan = await nextBatch();
+        expect(scan.requiresFullScan, isTrue);
+        expect(watcher.state, VaultWatchState.active);
+        expect(hub.rootControllers, hasLength(2));
+        expect(hub.sentinelControllers, hasLength(1));
+
+        hub.root.add(FileSystemCreateEvent(absOf('recovered.md'), false));
+        final live = await nextBatch();
+        expect(live.dirtyOsRelPaths, <String>{'recovered.md'});
+      },
+    );
+
+    test(
+      'recovery from vaultUnavailable retries if the first root watch errors '
+      'immediately',
+      () async {
+        // Start with vault.json removed so the watcher begins unavailable.
+        final savedMeta = vault.layout.vaultJsonFile.readAsStringSync();
+        vault.layout.vaultJsonFile.deleteSync();
+        await watcher.start();
+        expect(watcher.state, VaultWatchState.vaultUnavailable);
+
+        // Restore vault.json, but make the first attach fail immediately.
+        hub.failRootStreamErrors = 1;
+        hub.syncStreamError = false;
+        vault.layout.vaultJsonFile.writeAsStringSync(savedMeta);
+
+        final scan = await nextBatch();
+        expect(scan.requiresFullScan, isTrue);
+        expect(watcher.state, VaultWatchState.active);
+        expect(hub.rootControllers, hasLength(2));
+        expect(hub.sentinelControllers, hasLength(1));
+
+        hub.root.add(FileSystemCreateEvent(absOf('back.md'), false));
+        final live = await nextBatch();
+        expect(live.dirtyOsRelPaths, <String>{'back.md'});
+      },
+    );
+
+    test('repeated immediate root watch errors on start degrade instead of '
+        'deadlocking', () async {
+      hub.failRootStreamErrors = 3;
+      hub.syncStreamError = true;
+      await watcher.start();
+
+      final degraded = await nextBatch();
+      expect(degraded.requiresFullScan, isTrue);
+      expect(watcher.state, VaultWatchState.degradedPolling);
+      expect(hub.rootControllers, hasLength(3));
+    });
   });
 
   group('real Directory.watch loopback', () {

@@ -132,7 +132,10 @@ void main() {
   tearDown(() async {
     await vault.close();
     if (await tempRoot.exists()) {
-      await tempRoot.delete(recursive: true);
+      final target = Platform.isWindows && !tempRoot.path.startsWith(r'\\?\')
+          ? Directory('\\\\?\\${p.normalize(tempRoot.absolute.path)}')
+          : tempRoot;
+      await target.delete(recursive: true);
     }
   });
 
@@ -751,6 +754,20 @@ void main() {
         expect(split.deleted, 0);
         expect(activePaths(), <String>{'NOTE.md'});
         expect(idOf('NOTE.md'), id);
+
+        // Directory case-only rename with only the old directory name dirty.
+        write('folder/child.md', 'inside folder');
+        await scanner.fullScan();
+        final childId = idOf('folder/child.md');
+        Directory(absOf('folder')).renameSync(absOf('Folder'));
+        final dirSplit = await scanner.reconcileChanges(
+          VaultChangeBatch(dirtyOsRelPaths: <String>{'folder'}),
+        );
+        expect(dirSplit.moved, 1);
+        expect(dirSplit.added, 0);
+        expect(dirSplit.deleted, 0);
+        expect(idOf('Folder/child.md'), childId);
+        expect(index.activeByOsRelPath('folder/child.md'), isNull);
       },
       skip: Platform.isWindows ? false : 'case-only NTFS rename: Windows',
     );

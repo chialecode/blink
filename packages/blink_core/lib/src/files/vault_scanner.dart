@@ -372,7 +372,32 @@ final class DefaultVaultScanner implements VaultScanner {
           walkedDirs.add(rel);
           addRows(rel);
         } else {
+          // Directory case-only rename on Windows/macOS, or behind a symlink:
+          // [rel] is gone; walk [exact] too if it is a real indexable folder.
           addRows(rel);
+          if (exact != null &&
+              !_isUnderAny(exact, walkedDirs) &&
+              !_hasNestedAncestor(exact, nestedCache) &&
+              FileVaultLayout.shouldIndex(
+                exact,
+                includeHidden: config.includeHidden,
+              )) {
+            final walk = await _walkInIsolate(
+              _rootAbs,
+              exact,
+              config.includeHidden,
+            );
+            for (final entry in walk.files) {
+              disk[entry.osRelPath] = entry;
+            }
+            nested.addAll(walk.nestedVaults);
+            protectedDirs.addAll(walk.unreadableDirs);
+            if (!walk.startReadable) {
+              protectedDirs.add(exact);
+            }
+            walkedDirs.add(exact);
+            addRows(exact);
+          }
         }
       } else {
         // Missing, or replaced by a link (never followed): whatever was
@@ -504,12 +529,12 @@ final class DefaultVaultScanner implements VaultScanner {
             break;
         }
       }
-      final updates = <(String, _DiskEntry, String)>[];
+      final updates = <(String, _DiskEntry, _Hashed)>[];
       for (final (entry, row, h) in hashed) {
         final previous = row.contentSha256;
         if (previous == h.sha256 ||
             (previous == null &&
-                row.byteSize == entry.size &&
+                row.byteSize == h.size &&
                 row.mtimeMs == entry.mtimeMs)) {
           // Metadata-only change (touch) or a lazily filled hash. If an echo
           // slot is armed (writer already updated the row), consume it so
@@ -526,16 +551,16 @@ final class DefaultVaultScanner implements VaultScanner {
           await _recordExternalVersion(row.fileId, entry.osRelPath, h);
           pass.modified++;
         }
-        updates.add((row.fileId, entry, h.sha256));
+        updates.add((row.fileId, entry, h));
       }
       if (updates.isNotEmpty) {
         runWriteTx<void>((_) {
-          for (final (fileId, entry, sha) in updates) {
+          for (final (fileId, entry, h) in updates) {
             index.updateContent(
               fileId,
-              byteSize: entry.size,
+              byteSize: h.size,
               mtimeMs: entry.mtimeMs,
-              contentSha256: sha,
+              contentSha256: h.sha256,
             );
           }
         });
@@ -562,12 +587,12 @@ final class DefaultVaultScanner implements VaultScanner {
           hashed.add((entry, outcome));
         }
       }
-      final moves = <(VaultFileRecord, _DiskEntry, String)>[];
+      final moves = <(VaultFileRecord, _DiskEntry, _Hashed)>[];
       final inserts = <(_DiskEntry, _Hashed)>[];
       for (final (entry, h) in hashed) {
         final partner = _pickMovePartner(
           entry,
-          h.sha256,
+          h,
           vanishedBySignature,
           claimed,
           disk,
@@ -577,14 +602,14 @@ final class DefaultVaultScanner implements VaultScanner {
         if (partner != null) {
           claimed.add(partner.fileId);
           vanished.remove(partner.osRelPath);
-          moves.add((partner, entry, h.sha256));
+          moves.add((partner, entry, h));
         } else {
           inserts.add((entry, h));
         }
       }
       final inserted = <(VaultFileRecord, _DiskEntry, _Hashed)>[];
       runWriteTx<void>((txDb) {
-        for (final (partner, entry, sha) in moves) {
+        for (final (partner, entry, h) in moves) {
           final current = index.byId(partner.fileId);
           if (current == null ||
               current.isDeleted ||
@@ -594,9 +619,9 @@ final class DefaultVaultScanner implements VaultScanner {
           index.move(partner.fileId, entry.osRelPath);
           index.updateContent(
             partner.fileId,
-            byteSize: entry.size,
+            byteSize: h.size,
             mtimeMs: entry.mtimeMs,
-            contentSha256: sha,
+            contentSha256: h.sha256,
           );
           pass.moved++;
           pass.movedIds.add(partner.fileId);
@@ -610,7 +635,7 @@ final class DefaultVaultScanner implements VaultScanner {
           final record = index.insert(
             NewVaultFile(
               osRelPath: entry.osRelPath,
-              byteSize: entry.size,
+              byteSize: h.size,
               mtimeMs: entry.mtimeMs,
               contentSha256: h.sha256,
             ),
@@ -736,7 +761,7 @@ final class DefaultVaultScanner implements VaultScanner {
 
   VaultFileRecord? _pickMovePartner(
     _DiskEntry entry,
-    String sha256,
+    _Hashed hashed,
     Map<String, List<VaultFileRecord>> vanishedBySignature,
     Set<String> claimed,
     Map<String, _DiskEntry> disk,
@@ -759,7 +784,7 @@ final class DefaultVaultScanner implements VaultScanner {
     }
 
     final local = choose(
-      vanishedBySignature[_signature(entry.size, sha256)] ??
+      vanishedBySignature[_signature(hashed.size, hashed.sha256)] ??
           const <VaultFileRecord>[],
     );
     if (local != null || fullPass) {
@@ -770,7 +795,7 @@ final class DefaultVaultScanner implements VaultScanner {
     // file no longer exists is the same file.
     return choose(
       index
-          .bySizeAndSha(entry.size, sha256)
+          .bySizeAndSha(hashed.size, hashed.sha256)
           .where(
             (row) =>
                 !row.isDeleted &&

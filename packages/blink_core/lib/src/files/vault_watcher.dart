@@ -648,7 +648,7 @@ final class DefaultVaultWatcher implements VaultWatcher {
     _retryTimer?.cancel();
     _retryTimer = Timer(delay, () async {
       _retryTimer = null;
-      if (!_running || _state != VaultWatchState.active) {
+      if (!_running) {
         return;
       }
       if (!_isAlive()) {
@@ -656,6 +656,10 @@ final class DefaultVaultWatcher implements VaultWatcher {
         return;
       }
       if (await _attachRoot()) {
+        if (_sentinelSub == null) {
+          _attachSentinel();
+        }
+        _setState(VaultWatchState.active);
         _markFull(reason);
         _flush();
       }
@@ -734,6 +738,9 @@ final class DefaultVaultWatcher implements VaultWatcher {
       _stopDegradedTimers();
       _overflows.clear();
       if (await _attachRoot()) {
+        if (_sentinelSub == null) {
+          _attachSentinel();
+        }
         _setState(VaultWatchState.active);
         _markFull('resume');
         _flush();
@@ -941,8 +948,10 @@ Stream<FileSystemEvent> _isolateWatchStream(
   Completer<void>? ready,
 }) {
   late final StreamController<FileSystemEvent> controller;
+  // Single port for both messages and onExit (VM sends `null` on termination)
+  // so an error sent right before Isolate.exit() is always delivered before
+  // the stream closes.
   final events = ReceivePort();
-  final exitPort = ReceivePort();
   final exited = Completer<void>();
   Isolate? isolate;
   SendPort? control;
@@ -954,24 +963,20 @@ Stream<FileSystemEvent> _isolateWatchStream(
     }
   }
 
-  void closePorts() {
-    events.close();
-    exitPort.close();
-  }
-
   controller = StreamController<FileSystemEvent>(
     onListen: () async {
-      exitPort.listen((_) {
-        signalReady();
-        if (!exited.isCompleted) {
-          exited.complete();
-        }
-        closePorts();
-        if (!controller.isClosed) {
-          controller.close();
-        }
-      });
       events.listen((Object? message) {
+        if (message == null) {
+          signalReady();
+          if (!exited.isCompleted) {
+            exited.complete();
+          }
+          events.close();
+          if (!controller.isClosed) {
+            controller.close();
+          }
+          return;
+        }
         if (message is SendPort) {
           control = message;
           signalReady();
@@ -989,7 +994,7 @@ Stream<FileSystemEvent> _isolateWatchStream(
         isolate = await Isolate.spawn<_WatchIsolateArgs>(
           _watchIsolateMain,
           (events.sendPort, dir.path, recursive),
-          onExit: exitPort.sendPort,
+          onExit: events.sendPort,
           debugName: 'blink-vault-watcher',
         );
       } catch (error, stackTrace) {
@@ -997,7 +1002,7 @@ Stream<FileSystemEvent> _isolateWatchStream(
         if (!exited.isCompleted) {
           exited.complete();
         }
-        closePorts();
+        events.close();
         if (!cancelled && !controller.isClosed) {
           controller.addError(error, stackTrace);
           await controller.close();
@@ -1014,7 +1019,7 @@ Stream<FileSystemEvent> _isolateWatchStream(
         const Duration(seconds: 2),
         onTimeout: () {
           isolate?.kill(priority: Isolate.immediate);
-          closePorts();
+          events.close();
         },
       );
     },
