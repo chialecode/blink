@@ -564,11 +564,28 @@ void main() {
 
   group('toLogicalRelPath', () {
     test('uses / separators without leading or trailing slashes', () {
-      expect(toLogicalRelPath(r'notes\2026\a.md'), 'notes/2026/a.md');
+      expect(toLogicalRelPath('notes/2026/a.md'), 'notes/2026/a.md');
       expect(toLogicalRelPath('/notes//a.md/'), 'notes/a.md');
-      expect(toLogicalRelPath(r'.\notes\.\a.md'), 'notes/a.md');
+      expect(toLogicalRelPath('./notes/./a.md'), 'notes/a.md');
       expect(toLogicalRelPath('a.md'), 'a.md');
       expect(toLogicalRelPath(''), '');
+    });
+
+    test('backslash is a separator only on Windows', () {
+      expect(
+        toLogicalRelPath(r'notes\2026\a.md', windows: true),
+        'notes/2026/a.md',
+      );
+      expect(toLogicalRelPath(r'.\notes\.\a.md\', windows: true), 'notes/a.md');
+      expect(
+        toLogicalRelPath(r'notes\2026\a.md', windows: false),
+        r'notes\2026\a.md',
+      );
+      expect(toLogicalRelPath(r'a\b/c.md', windows: false), r'a\b/c.md');
+      expect(
+        toLogicalRelPath(r'a\b.md'),
+        Platform.isWindows ? 'a/b.md' : r'a\b.md',
+      );
     });
 
     test('normalizes to NFC', () {
@@ -578,12 +595,16 @@ void main() {
     });
 
     test('keeps case and dot-files', () {
-      expect(toLogicalRelPath(r'Notes\.blink-private'), 'Notes/.blink-private');
+      expect(toLogicalRelPath('Notes/.blink-private'), 'Notes/.blink-private');
     });
 
     test('rejects .. segments', () {
       expect(() => toLogicalRelPath('a/../b.md'), throwsArgumentError);
-      expect(() => toLogicalRelPath(r'..\b.md'), throwsArgumentError);
+      expect(
+        () => toLogicalRelPath(r'..\b.md', windows: true),
+        throwsArgumentError,
+      );
+      expect(toLogicalRelPath(r'..\b.md', windows: false), r'..\b.md');
       expect(toLogicalRelPath('.../b.md'), '.../b.md');
     });
   });

@@ -7,6 +7,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:characters/characters.dart';
 import 'package:crypto/crypto.dart';
@@ -236,11 +237,16 @@ String stripExtendedLengthPrefix(String path) {
   return path;
 }
 
-/// Converts an on-disk relative path (any separators, any normalization) to
-/// the logical `rel_path`: `/`-separated, NFC, no leading/trailing slash.
-String toLogicalRelPath(String osRelPath) {
+/// Converts an on-disk relative path (any normalization) to the logical
+/// `rel_path`: `/`-separated, NFC, no leading/trailing slash.
+///
+/// `/` is always a separator; `\` is one only on Windows ([windows], default
+/// `Platform.isWindows`), where it cannot appear in a name. On POSIX it is a
+/// literal file-name character (cross-OS mapping is #72's job).
+String toLogicalRelPath(String osRelPath, {bool? windows}) {
+  final separator = (windows ?? Platform.isWindows) ? _anySeparator : '/';
   final segments = <String>[];
-  for (final segment in osRelPath.split(_anySeparator)) {
+  for (final segment in osRelPath.split(separator)) {
     if (segment.isEmpty || segment == '.') continue;
     if (segment == '..') {
       throw ArgumentError.value(
