@@ -7,6 +7,7 @@
 - **Windows 上 Python 调子进程必须显式 `encoding="utf-8", errors="replace"`。** 本机 Python 的 ANSI 代码页可能是 cp936 且 UTF-8 模式关闭，`text=True` 遇到 UTF-8 输出会抛异常并让 `stdout=None`。证据：#2（2026-11-23）。出现 1 次。
 - **在 Windows 上用 Python 改文本文件要保留原换行符。** `Path.write_text` 会把 `\n` 写成 `\r\n`，整个文件被改成 CRLF，`check_docs.py` 与源码匹配型测试随之失败。读写用字节（`read_bytes` / `write_bytes`）或 `newline=""`。证据：2026-11-24。出现 1 次。
 - **从 Agent 命令里启动常驻程序要先脱离作业对象。** Agent 的命令沙箱结束时会结束作业里的全部进程，托盘常驻的开发版会被一起关掉；先经 `explorer.exe` 的 `Shell.Application.ShellExecute` 启动，不行再 `CREATE_BREAKAWAY_FROM_JOB`（已写进[开发版自动安装](docs/dev-rules/engineering.md#dev-install)）。证据：#2。出现 1 次。
+- **同一个克隆里同时只跑一个门禁。** 两次 `flutter test` 会争用 `apps/blink_client/build/native_assets/windows/sqlite3.dll`，后一次报 “Flutter failed to delete file”。pre-push 钩子跑完整快速门禁，在 Agent 里要用工具自带的后台运行，不要在命令末尾加 `&`：外壳退出后原生门禁进程仍在跑，Git Bash 的 `ps` 看不到，要用 `tasklist` 查残留的 `python.exe` / `dart.exe`。另外钩子检查的是当前检出的工作区，不是被推送的分支，推送前先检出该分支。证据：#77（2026-12-04）。出现 1 次。
 
 ## CI
 
