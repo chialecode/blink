@@ -623,6 +623,16 @@ class VaultManager {
       );
     }
 
+    // SPK-FV-05 1K: never open (and populate) a vault.json claiming a
+    // format/schema below 1; refuse without renaming or writing anything.
+    if (formatVersion < 1 || schemaVersion < 1) {
+      throw BlinkException(
+        code: BlinkErrorCode.protocolMismatch,
+        message:
+            'Unsupported vault.json version (format=$formatVersion, schema=$schemaVersion)',
+      );
+    }
+
     final channel = BlinkChannel.tryParse(rawChannel);
     if (channel == null) {
       final preserved = await preserveCorruptFile(vaultJsonFile);
