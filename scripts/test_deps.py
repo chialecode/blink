@@ -474,6 +474,85 @@ class IntegrityAndOfflineTests(DepsFixtureCase):
         self.assertTrue(any("40-char SHA" in e for e in report["errors"]))
         self.assertTrue(any("not permitted" in e for e in report["errors"]))
 
+    def test_scans_all_workflows_including_release_yml(self) -> None:
+        upload_sha = "c" * 40
+        self.write(
+            ".github/actions-policy.json",
+            json.dumps(
+                {
+                    "permissions": {"sha_pinning_required": True},
+                    "selectedActions": {
+                        "patterns_allowed": [
+                            "actions/checkout@*",
+                            "actions/setup-python@*",
+                            "actions/upload-artifact@*",
+                        ]
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+        self.write(
+            ".github/workflows/release.yml",
+            (
+                "name: Release Build Check\n"
+                "jobs:\n"
+                "  build:\n"
+                "    steps:\n"
+                f"      - uses: actions/checkout@{CHECKOUT_SHA} # v7.0.1\n"
+                f"      - uses: actions/upload-artifact@{upload_sha} # v7.0.2\n"
+            ),
+        )
+        client = self.make_client()
+        client.get_map[f"{deps.GITHUB_API_BASE}/repos/actions/upload-artifact/git/ref/tags/v7.0.2"] = {
+            "object": {"type": "commit", "sha": upload_sha}
+        }
+        client.get_map[f"{deps.GITHUB_API_BASE}/repos/actions/upload-artifact/releases/latest"] = {
+            "tag_name": "v7.0.2",
+            "published_at": "2026-11-01T00:00:00Z",
+        }
+
+        rc, report = deps.run_audit(self.root, audit_mode=True, client=client, now_utc=NOW_UTC)
+        self.assertEqual(rc, 0)
+        workflows = {a["workflow"] for a in report["githubActions"]}
+        self.assertEqual(workflows, {".github/workflows/ci.yml", ".github/workflows/release.yml"})
+        self.assertTrue(
+            any(
+                a["workflow"] == ".github/workflows/release.yml"
+                and a["action"] == "actions/upload-artifact"
+                and a["shaMatch"]
+                and a["policyAllowed"]
+                for a in report["githubActions"]
+            )
+        )
+
+    def test_disallowed_action_in_secondary_workflow_fails(self) -> None:
+        self.write(
+            ".github/workflows/release.yml",
+            (
+                "name: Release Build Check\n"
+                "jobs:\n"
+                "  build:\n"
+                "    steps:\n"
+                f"      - uses: actions/upload-artifact@{'c' * 40} # v7.0.2\n"
+            ),
+        )
+        client = self.make_client()
+        client.get_map[f"{deps.GITHUB_API_BASE}/repos/actions/upload-artifact/git/ref/tags/v7.0.2"] = {
+            "object": {"type": "commit", "sha": "c" * 40}
+        }
+        client.get_map[f"{deps.GITHUB_API_BASE}/repos/actions/upload-artifact/releases/latest"] = {
+            "tag_name": "v7.0.2",
+            "published_at": "2026-11-01T00:00:00Z",
+        }
+
+        rc, report = deps.run_audit(self.root, audit_mode=True, client=client, now_utc=NOW_UTC)
+        self.assertEqual(rc, 1)
+        self.assertTrue(
+            any(".github/workflows/release.yml" in e and "not permitted" in e for e in report["errors"])
+        )
+
     def test_offline_network_failure_records_not_run_and_exits_nonzero(self) -> None:
         for label, prefix in (
             ("flutter", deps.FLUTTER_RELEASES_BASE),

@@ -1,10 +1,11 @@
-"""Two-tier quality gate and pinned Linux Flutter installer for BLINK.
+"""Two-tier quality gate and pinned Linux/Windows Flutter installers for BLINK.
 
 Usage:
     python -B scripts/check.py --quick
     python -B scripts/check.py --ci
     python -B scripts/check.py
     python -B scripts/check.py --install-linux-flutter <dest_dir>
+    python -B scripts/check.py --install-windows-flutter <dest_dir>
 
 Uses Python 3.12 standard library only. Runs quietly with zero popups.
 """
@@ -17,15 +18,17 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 sys.dont_write_bytecode = True
 
@@ -655,8 +658,12 @@ def verify_archive_sha256(archive_path: Path, expected_sha256: str) -> tuple[boo
     return actual == expected_sha256.strip().lower(), actual
 
 
-def load_linux_flutter_spec(root: Path) -> tuple[str, str, str]:
-    """Read and validate pinned Linux Flutter archive URL and SHA-256 from repo metadata."""
+def load_flutter_archive_spec(root: Path, platform_key: str) -> tuple[str, str, str]:
+    """Read and validate pinned Flutter archive URL and SHA-256 for linux or windows."""
+    if platform_key not in ("linux", "windows"):
+        raise ValueError(f"unsupported Flutter archive platform: {platform_key!r}")
+    label = "Linux" if platform_key == "linux" else "Windows"
+
     version_file = root / ".flutter-version"
     checksums_file = root / "scripts" / "flutter-checksums.json"
     if not version_file.is_file():
@@ -681,19 +688,33 @@ def load_linux_flutter_spec(root: Path) -> tuple[str, str, str]:
             f"flutter-checksums.json baseUrl ({base_url!r}) must equal {OFFICIAL_FLUTTER_BASE_URL!r}"
         )
 
-    linux = data.get("archives", {}).get("linux")
-    if not isinstance(linux, dict):
-        raise ValueError("flutter-checksums.json missing archives.linux entry")
+    entry = data.get("archives", {}).get(platform_key)
+    if not isinstance(entry, dict):
+        raise ValueError(f"flutter-checksums.json missing archives.{platform_key} entry")
 
-    archive_rel = str(linux.get("archive", "")).strip().lstrip("/")
-    expected_sha = str(linux.get("sha256", "")).strip().lower()
-    if not archive_rel or ".." in Path(archive_rel).parts:
-        raise ValueError(f"invalid Linux Flutter archive path: {archive_rel!r}")
+    archive_rel = str(entry.get("archive", "")).strip().lstrip("/")
+    expected_sha = str(entry.get("sha256", "")).strip().lower()
+    if (
+        not archive_rel
+        or "\\" in archive_rel
+        or any(part in ("..", "") or ":" in part for part in PurePosixPath(archive_rel).parts)
+    ):
+        raise ValueError(f"invalid {label} Flutter archive path: {archive_rel!r}")
     if not SHA64_RE.fullmatch(expected_sha):
-        raise ValueError(f"invalid Linux Flutter SHA-256 digest: {expected_sha!r}")
+        raise ValueError(f"invalid {label} Flutter SHA-256 digest: {expected_sha!r}")
 
     download_url = f"{base_url}/{archive_rel}"
     return pinned_version, download_url, expected_sha
+
+
+def load_linux_flutter_spec(root: Path) -> tuple[str, str, str]:
+    """Read and validate pinned Linux Flutter archive URL and SHA-256 from repo metadata."""
+    return load_flutter_archive_spec(root, "linux")
+
+
+def load_windows_flutter_spec(root: Path) -> tuple[str, str, str]:
+    """Read and validate pinned Windows Flutter archive URL and SHA-256 from repo metadata."""
+    return load_flutter_archive_spec(root, "windows")
 
 
 def default_download_file(url: str, dest_path: Path) -> None:
@@ -730,6 +751,70 @@ def _extract_tar_xz(archive_path: Path, dest_dir: Path) -> None:
         return
     with tarfile.open(archive_path, mode="r:xz") as tf:
         tf.extractall(dest_dir, filter="tar")
+
+
+def _validate_zip_member(info: zipfile.ZipInfo, dest_root: Path) -> tuple[Path | None, bool]:
+    """Validate a zip entry against path traversal, drive/absolute paths, and symlinks."""
+    raw_name = info.filename
+    if "\x00" in raw_name:
+        raise ValueError(f"unsafe NUL byte in zip archive entry: {raw_name!r}")
+
+    unix_mode = info.external_attr >> 16
+    if stat.S_ISLNK(unix_mode):
+        raise ValueError(f"symlink entry is not allowed in zip archive: {raw_name!r}")
+
+    if raw_name.startswith(("/", "\\")):
+        raise ValueError(f"unsafe absolute path in zip archive: {raw_name!r}")
+
+    win_path = PureWindowsPath(raw_name)
+    if win_path.is_absolute() or win_path.drive:
+        raise ValueError(f"unsafe Windows drive/absolute path in zip archive: {raw_name!r}")
+
+    norm_name = raw_name.replace("\\", "/")
+    posix_path = PurePosixPath(norm_name)
+    if posix_path.is_absolute():
+        raise ValueError(f"unsafe absolute path in zip archive: {raw_name!r}")
+
+    parts = [part for part in posix_path.parts if part not in ("", ".")]
+    if any(part == ".." or ":" in part for part in parts):
+        raise ValueError(f"unsafe path traversal in zip archive: {raw_name!r}")
+
+    is_dir = info.is_dir() or raw_name.endswith("\\")
+    if not parts:
+        return None, True
+
+    target = dest_root.joinpath(*parts).resolve()
+    if target == dest_root or not target.is_relative_to(dest_root):
+        raise ValueError(f"zip archive entry escapes destination directory: {raw_name!r}")
+    return target, is_dir
+
+
+def _extract_zip_safe(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    clean_subdir: Path | None = None,
+) -> None:
+    """Validate all entries in a zip archive for zip-slip before extracting into dest_dir."""
+    dest_root = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, mode="r") as zf:
+        validated: list[tuple[zipfile.ZipInfo, Path | None, bool]] = []
+        for info in zf.infolist():
+            target, is_dir = _validate_zip_member(info, dest_root)
+            validated.append((info, target, is_dir))
+
+        if clean_subdir is not None and clean_subdir.exists():
+            shutil.rmtree(clean_subdir)
+
+        for info, target, is_dir in validated:
+            if target is None:
+                continue
+            if is_dir:
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, mode="r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, DOWNLOAD_CHUNK_BYTES)
 
 
 def install_linux_flutter(
@@ -789,6 +874,61 @@ def install_linux_flutter(
     return 0
 
 
+def install_windows_flutter(
+    root: Path,
+    dest_dir: Path,
+    *,
+    downloader: DownloaderFn | None = None,
+    extract: bool = True,
+) -> int:
+    """Download pinned Windows Flutter zip, verify SHA-256 strictly, and extract safely."""
+    root = root.resolve()
+    dest_dir = dest_dir.resolve()
+    try:
+        pinned_version, download_url, expected_sha = load_windows_flutter_spec(root)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"FAIL: invalid Flutter checksum metadata: {exc}", file=sys.stderr)
+        return 1
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tmp_archive = dest_dir / f".flutter-windows-{pinned_version}.zip.part"
+    fetch = downloader if downloader is not None else default_download_file
+
+    try:
+        fetch(download_url, tmp_archive)
+        ok, actual_sha = verify_archive_sha256(tmp_archive, expected_sha)
+        if not ok:
+            print(
+                f"FAIL: Windows Flutter archive SHA-256 mismatch for {pinned_version}: "
+                f"expected {expected_sha}, got {actual_sha}",
+                file=sys.stderr,
+            )
+            return 1
+
+        if extract:
+            flutter_dir = dest_dir / "flutter"
+            _extract_zip_safe(tmp_archive, dest_dir, clean_subdir=flutter_dir)
+            flutter_bat = flutter_dir / "bin" / "flutter.bat"
+            if not flutter_bat.is_file():
+                print(
+                    "FAIL: extracted Windows Flutter archive did not contain flutter/bin/flutter.bat",
+                    file=sys.stderr,
+                )
+                return 1
+    except (urllib.error.URLError, OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+        print(f"FAIL: Windows Flutter installation error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if tmp_archive.exists():
+            try:
+                tmp_archive.unlink()
+            except OSError:
+                pass
+
+    print(f"PASS: verified Windows Flutter {pinned_version} archive (SHA-256 {expected_sha})")
+    return 0
+
+
 def print_gate_summary(mode: str, results: list[StepResult]) -> None:
     print(f"BLINK quality gate ({mode}):")
     for step in results:
@@ -832,6 +972,13 @@ def main(argv: list[str] | None = None) -> int:
         metavar="DEST_DIR",
         help="Download and SHA-256 verify the pinned official Linux Flutter archive into DEST_DIR.",
     )
+    mode_group.add_argument(
+        "--install-windows-flutter",
+        type=Path,
+        default=None,
+        metavar="DEST_DIR",
+        help="Download and SHA-256 verify the pinned official Windows Flutter zip into DEST_DIR.",
+    )
     parser.add_argument(
         "--root",
         type=Path,
@@ -842,6 +989,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.install_linux_flutter is not None:
         return install_linux_flutter(args.root, args.install_linux_flutter)
+    if args.install_windows_flutter is not None:
+        return install_windows_flutter(args.root, args.install_windows_flutter)
 
     mode = "quick" if args.quick else ("ci" if args.ci else "full")
     exit_code, results = run_gate(args.root, mode=mode)

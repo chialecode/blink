@@ -1175,6 +1175,23 @@ final class SqliteRawRepository implements RawRepository {
     return _watchQuery(() => listTasks(query));
   }
 
+  /// `editor_drafts.privacy_locked` tri-state (local-only table, no schema
+  /// change): `0` unlocked, `1` locked, `2` unlocked with explicit user
+  /// downgrade intent. Older builds read any non-zero value as locked, which
+  /// fails safe toward private.
+  static const int _draftPrivacyUnlocked = 0;
+  static const int _draftPrivacyLocked = 1;
+  static const int _draftPrivacyDowngradeIntent = 2;
+
+  static int _encodeDraftPrivacy(EditorDraft draft) {
+    if (draft.privacyLocked) {
+      return _draftPrivacyLocked;
+    }
+    return draft.privacyDowngradeIntent
+        ? _draftPrivacyDowngradeIntent
+        : _draftPrivacyUnlocked;
+  }
+
   @override
   Future<void> saveDraft(EditorDraft draft) async {
     if (draft.draftKey.trim().isEmpty) {
@@ -1201,7 +1218,7 @@ final class SqliteRawRepository implements RawRepository {
           draft.draftKey,
           draft.bodyMd,
           draft.entryKind.wireValue,
-          draft.privacyLocked ? 1 : 0,
+          _encodeDraftPrivacy(draft),
           jsonEncode(draft.imageBlobSha256s),
           draft.updatedAtUtc.toUtc().toIso8601String(),
         ],
@@ -1222,12 +1239,14 @@ final class SqliteRawRepository implements RawRepository {
       return null;
     }
     final row = rows.first;
+    final privacyState = row['privacy_locked'] as int;
     return EditorDraft(
       draftKey: row['draft_key'] as String,
       bodyMd: row['body_md'] as String,
       entryKind:
           EntryKind.tryParse(row['entry_kind'] as String?) ?? EntryKind.blink,
-      privacyLocked: (row['privacy_locked'] as int) != 0,
+      privacyLocked: privacyState == _draftPrivacyLocked,
+      privacyDowngradeIntent: privacyState == _draftPrivacyDowngradeIntent,
       imageBlobSha256s: decodeStringListJson(
         row['image_blob_sha256s'] as String?,
       ),
