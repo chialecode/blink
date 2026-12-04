@@ -121,7 +121,7 @@ final class FileVaultLayout {
 
   static List<String> _splitRel(String relPath) {
     final segments = relPath
-        .split(RegExp(r'[\\/]'))
+        .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
     for (final s in segments) {

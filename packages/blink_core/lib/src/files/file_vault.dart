@@ -7,14 +7,18 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../errors/blink_error.dart';
 import '../models/blink_models.dart';
+import '../utils/atomic_io.dart';
 import '../utils/uuid_v7.dart';
+import '../vault/vault_config.dart';
 import '../vault/vault_schema.dart';
 import 'echo_suppressor.dart';
+import 'file_hashing.dart';
 import 'file_vault_layout.dart';
 import 'file_vault_meta.dart';
 import 'file_vault_models.dart';
 import 'file_vault_schema.dart';
 import 'history_store.dart';
+import 'path_rules.dart' as rules;
 import 'trash_store.dart';
 import 'vault_file_index.dart';
 import 'vault_file_writer.dart';
@@ -66,10 +70,13 @@ final class FileVault {
     required this._ftsDb,
   }) {
     final clock = config.clock ?? DateTime.now;
-    echo = DefaultEchoSuppressor(clock: clock);
+    pathLock = VaultPathLock();
+    echo = DefaultEchoSuppressor(pathKey: _composedPathKey, clock: clock);
     index = VaultFileIndex(
       db: _requireMainDb,
       runWriteTx: _runWriteTx,
+      logicalPath: rules.toLogicalRelPath,
+      pathKey: _composedPathKey,
       clock: clock,
     );
     history = DefaultHistoryStore(
@@ -87,7 +94,9 @@ final class FileVault {
       history: history,
       echo: echo,
       deviceName: deviceName,
+      pathKey: _composedPathKey,
       clock: clock,
+      pathLock: pathLock,
     );
     trash = DefaultTrashStore(
       layout: layout,
@@ -95,7 +104,9 @@ final class FileVault {
       runWriteTx: _runWriteTx,
       index: index,
       echo: echo,
+      pathKey: _composedPathKey,
       clock: clock,
+      pathLock: pathLock,
     );
     scanner = DefaultVaultScanner(
       layout: layout,
@@ -106,6 +117,7 @@ final class FileVault {
       history: history,
       echo: echo,
       config: config.scannerConfig,
+      logicalPath: rules.toLogicalRelPath,
       clock: clock,
     );
     watcher = DefaultVaultWatcher(
@@ -116,6 +128,9 @@ final class FileVault {
     );
   }
 
+  static String _composedPathKey(String osRelPath) =>
+      rules.canonicalKey(rules.toLogicalRelPath(osRelPath));
+
   final FileVaultConfig config;
   final FileVaultLayout layout;
   final FileVaultMeta meta;
@@ -124,8 +139,10 @@ final class FileVault {
   final String deviceId;
   final String deviceName;
   final Database _mainDb;
-  final Database _ftsDb;
+  Database _ftsDb;
 
+  /// Shared per-`pathKey` lock serializing writer and trash operations.
+  late final VaultPathLock pathLock;
   late final EchoSuppressor echo;
   late final VaultFileIndex index;
   late final HistoryStore history;
@@ -214,12 +231,16 @@ final class FileVault {
     Database? mainDb;
     Database? ftsDb;
     try {
-      mainDb = sqlite3.open(layout.mainDbFile.path);
+      mainDb = sqlite3.open(
+        rules.toExtendedLengthPath(p.absolute(layout.mainDbFile.path)),
+      );
       applyBlinkSqlitePragmas(mainDb);
       _validateOrInitMainDb(mainDb, meta);
       final deviceId = _resolveOrPersistDeviceId(mainDb, config.deviceId);
 
-      ftsDb = sqlite3.open(layout.ftsDbFile.path);
+      ftsDb = sqlite3.open(
+        rules.toExtendedLengthPath(p.absolute(layout.ftsDbFile.path)),
+      );
       applyBlinkSqlitePragmas(ftsDb);
       initializeFileVaultFtsSchema(ftsDb);
 
@@ -283,6 +304,93 @@ final class FileVault {
     await _reconcileChain;
   }
 
+  /// Creates an atomic `VACUUM INTO` hot snapshot (`INV-07`) into [destFile]
+  /// (defaults to `.blink/db/backups/blink-<utc>.db`).
+  Future<VaultBackupResult> createHotBackup({File? destFile}) async {
+    final db = _requireMainDb();
+    final nowUtc = (config.clock ?? DateTime.now)().toUtc();
+    final target =
+        destFile ??
+        File(
+          p.join(
+            layout.backupsDir.path,
+            'blink-${formatCompactUtcStamp(nowUtc)}.db',
+          ),
+        );
+    await target.parent.create(recursive: true);
+    final tempFile = siblingTempFile(target);
+    try {
+      final tempSqlPath = rules
+          .toExtendedLengthPath(p.absolute(tempFile.path))
+          .replaceAll("'", "''");
+      db.execute("VACUUM INTO '$tempSqlPath';");
+
+      final raf = await tempFile.open(mode: FileMode.append);
+      try {
+        await raf.flush();
+      } finally {
+        await raf.close();
+      }
+
+      final byteSize = await tempFile.length();
+      final sha256Hex = sha256OfFileSync(tempFile);
+      await atomicRenameWithRetry(tempFile, target);
+
+      return VaultBackupResult(
+        backupFile: target,
+        byteSize: byteSize,
+        sha256: sha256Hex,
+        createdAtUtc: nowUtc,
+      );
+    } catch (error) {
+      try {
+        if (await tempFile.exists()) {
+          await tempFile.delete();
+        }
+      } catch (_) {}
+      if (error is BlinkException) {
+        rethrow;
+      }
+      throw BlinkException(
+        code: BlinkErrorCode.ioError,
+        message: 'VACUUM INTO hot backup failed: $error',
+        retryable: true,
+        cause: error,
+      );
+    }
+  }
+
+  /// Wipes only `.blink/index/` and re-initializes an empty `fts.db` schema
+  /// (`INV-09`), leaving `.blink/db/blink.db` (`vault_files`, `file_privacy`,
+  /// `file_revisions`, etc.) untouched.
+  Future<void> resetSearchIndex() async {
+    _requireMainDb();
+    try {
+      checkpointSqliteTruncate(_ftsDb);
+    } catch (_) {}
+    _ftsDb.close();
+    try {
+      if (await layout.indexDir.exists()) {
+        for (final entity in layout.indexDir.listSync(followLinks: false)) {
+          if (entity is Link) {
+            await entity.delete();
+          } else {
+            await entity.delete(recursive: true);
+          }
+        }
+      } else {
+        await layout.indexDir.create(recursive: true);
+      }
+    } finally {
+      final reopened = sqlite3.open(
+        rules.toExtendedLengthPath(p.absolute(layout.ftsDbFile.path)),
+      );
+      applyBlinkSqlitePragmas(reopened);
+      initializeFileVaultFtsSchema(reopened);
+      _ftsDb = reopened;
+    }
+  }
+
   /// Stops watching, checkpoints both databases (`TRUNCATE`), and closes them.
   Future<void> close() async {
     if (!_isOpen) {
@@ -303,6 +411,9 @@ final class FileVault {
       await _reports.close();
     }
   }
+
+  /// Parity alias for [close] (mirrors `VaultManager.checkpointAndClose`).
+  Future<void> checkpointAndClose() => close();
 
   /// Read-only handle for `.blink/index/fts.db` (#70 owns its content).
   Database get ftsDatabase {

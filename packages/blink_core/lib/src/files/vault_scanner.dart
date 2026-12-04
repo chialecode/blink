@@ -1245,16 +1245,6 @@ String _lastSegment(String path) {
 }
 
 /// Windows deep paths (SPK-FV-04: `Directory.list` breaks near 258 chars)
-/// go through the `\\?\` extended-length form; walked names are taken from
-/// the last segment, so the prefix never reaches a relative path.
-String _ioPath(String absolutePath) {
-  if (!Platform.isWindows ||
-      absolutePath.length < 240 ||
-      absolutePath.startsWith(r'\\?\')) {
-    return absolutePath;
-  }
-  if (absolutePath.startsWith(r'\\')) {
-    return '\\\\?\\UNC\\${absolutePath.substring(2)}';
-  }
-  return '\\\\?\\$absolutePath';
-}
+/// go through `toExtendedLengthPath`; walked names are taken from the last
+/// segment, so the prefix never reaches a relative path.
+String _ioPath(String absolutePath) => rules.toExtendedLengthPath(absolutePath);

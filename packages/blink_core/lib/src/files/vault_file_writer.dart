@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:characters/characters.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
@@ -108,9 +109,11 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
       bool Function(String candidate) isTaken,
     )?
     dedupe,
+    VaultPathLock? pathLock,
   }) : pathKey = pathKey ?? rules.canonicalKey,
        clock = clock ?? DateTime.now,
-       dedupe = dedupe ?? rules.dedupeName;
+       dedupe = dedupe ?? rules.dedupeName,
+       _pathLock = pathLock ?? VaultPathLock();
 
   final FileVaultLayout layout;
   final MainDbProvider db;
@@ -132,7 +135,7 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
   )
   dedupe;
 
-  final Map<String, Future<void>> _pathLocks = <String, Future<void>>{};
+  final VaultPathLock _pathLock;
 
   static final Random _nonceRng = Random.secure();
 
@@ -587,11 +590,7 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     final slash = rel.lastIndexOf('/');
     final parentRel = slash < 0 ? '' : rel.substring(0, slash);
     final name = slash < 0 ? rel : rel.substring(slash + 1);
-    final ext = vaultFileExtension(name);
-    final dotExt = ext.isEmpty
-        ? ''
-        : name.substring(name.length - ext.length - 1);
-    final stem = name.substring(0, name.length - dotExt.length);
+    final (:stem, :ext) = rules.splitStemAndExt(name);
 
     final now = clock();
     final local = now.isUtc ? now.toLocal() : now;
@@ -599,7 +598,11 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     final stamp =
         '${local.year.toString().padLeft(4, '0')}-${two(local.month)}-'
         '${two(local.day)} ${two(local.hour)}${two(local.minute)}';
-    final desired = '$stem (冲突副本 ${_deviceLabel()} $stamp)$dotExt';
+    final suffix = ' (冲突副本 ${_deviceLabel()} $stamp)$ext';
+    var desired = _fitConflictName(stem, suffix);
+    if (rules.isWindowsReservedName(desired)) {
+      desired = '_$desired';
+    }
 
     String relOf(String n) => parentRel.isEmpty ? n : '$parentRel/$n';
     final siblingKeys = <String>{};
@@ -617,17 +620,58 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     return _validateUserPath(relOf(finalName));
   }
 
-  /// Device name made safe for a file-name segment.
-  String _deviceLabel() {
-    final buffer = StringBuffer();
-    for (final unit in deviceName.runes) {
-      final illegal =
-          unit < 0x20 ||
-          unit == 0x7F ||
-          '<>:"/\\|?*'.contains(String.fromCharCode(unit));
-      buffer.write(illegal ? '_' : String.fromCharCode(unit));
+  /// Truncates [stem] by grapheme clusters with a `~<sha4>` collision guard
+  /// so `$stem$suffix` stays within the 180 UTF-8 byte / 180 UTF-16 unit
+  /// safe-segment budget (SPK-FV-04 §5.3).
+  static String _fitConflictName(String stem, String suffix) {
+    final full = '$stem$suffix';
+    if (utf8.encode(full).length <= rules.safeSegmentMaxUtf8Bytes &&
+        full.length <= rules.safeSegmentMaxUtf16Units) {
+      return full;
     }
-    final label = buffer.toString().trim().replaceAll(RegExp(r'[. ]+$'), '');
+    final hash4 = sha256OfBytes(utf8.encode(stem)).substring(0, 4);
+    final tail = '~$hash4$suffix';
+    final maxUtf8 = rules.safeSegmentMaxUtf8Bytes - utf8.encode(tail).length;
+    final maxUtf16 = rules.safeSegmentMaxUtf16Units - tail.length;
+    if (maxUtf8 <= 0 || maxUtf16 <= 0) {
+      return rules.sanitizeFileName(full);
+    }
+    final buf = StringBuffer();
+    var bytes = 0;
+    var units = 0;
+    for (final cluster in stem.characters) {
+      final clusterBytes = utf8.encode(cluster).length;
+      if (bytes + clusterBytes > maxUtf8 || units + cluster.length > maxUtf16) {
+        break;
+      }
+      buf.write(cluster);
+      bytes += clusterBytes;
+      units += cluster.length;
+    }
+    final prefix = buf.toString().replaceAll(RegExp(r' +$'), '');
+    return '$prefix$tail';
+  }
+
+  /// Device name cleaned via `sanitizeFileName` and capped to <= 32 UTF-8
+  /// bytes / <= 24 grapheme clusters (SPK-FV-04 §5.3).
+  String _deviceLabel() {
+    final cleaned = rules.sanitizeFileName(deviceName, fallback: 'BLINK');
+    final buf = StringBuffer();
+    var bytes = 0;
+    var clusters = 0;
+    for (final cluster in cleaned.characters) {
+      if (clusters >= 24) {
+        break;
+      }
+      final clusterBytes = utf8.encode(cluster).length;
+      if (bytes + clusterBytes > 32) {
+        break;
+      }
+      buf.write(cluster);
+      bytes += clusterBytes;
+      clusters += 1;
+    }
+    final label = buf.toString().trim().replaceAll(RegExp(r'[. ]+$'), '');
     return label.isEmpty ? 'BLINK' : label;
   }
 
@@ -635,22 +679,8 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
   // Helpers.
   // ---------------------------------------------------------------------------
 
-  Future<T> _withPathLock<T>(String rel, Future<T> Function() action) async {
-    final key = pathKey(rel);
-    final previous = _pathLocks[key] ?? Future<void>.value();
-    final done = Completer<void>();
-    final mine = done.future;
-    _pathLocks[key] = mine;
-    try {
-      await previous;
-      return await action();
-    } finally {
-      done.complete();
-      if (identical(_pathLocks[key], mine)) {
-        _pathLocks.remove(key);
-      }
-    }
-  }
+  Future<T> _withPathLock<T>(String rel, Future<T> Function() action) =>
+      _pathLock.run(pathKey(rel), action);
 
   FileDraft _requireDraft(String draftKey) {
     final draft = readDraft(draftKey);
@@ -703,11 +733,7 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     if (segment.endsWith('.') || segment.endsWith(' ')) {
       return true;
     }
-    final dot = segment.indexOf('.');
-    final stem = (dot < 0 ? segment : segment.substring(0, dot))
-        .replaceAll(RegExp(r' +$'), '')
-        .toUpperCase();
-    return rules.windowsReservedNames.contains(stem);
+    return rules.isWindowsReservedName(segment);
   }
 
   /// Refuses a target that is a link, or whose parent folders inside the

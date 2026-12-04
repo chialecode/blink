@@ -526,7 +526,7 @@ void main() {
         expect(result.outcome, DraftFlushOutcome.conflictCopy);
         expect(
           result.writtenOsRelPath,
-          '笔记/计划 (冲突副本 Test_Device 2026-12-04 1530).md',
+          '笔记/计划 (冲突副本 TestDevice 2026-12-04 1530).md',
         );
         expect(await fileAt('笔记/计划.md').readAsString(), 'theirs');
         expect(await fileAt(result.writtenOsRelPath).readAsString(), 'mine');
@@ -552,9 +552,43 @@ void main() {
         expect(again.outcome, DraftFlushOutcome.conflictCopy);
         expect(
           again.writtenOsRelPath,
-          '笔记/计划 (冲突副本 Test_Device 2026-12-04 1530) (2).md',
+          '笔记/计划 (冲突副本 TestDevice 2026-12-04 1530) (2).md',
         );
         expect(await fileAt('笔记/计划.md').readAsString(), 'theirs');
+      },
+    );
+
+    test(
+      'conflict copy preserves compound .tar.gz and fits 180 B/units budget',
+      () async {
+        // Compound archive extension stays intact.
+        final arch = await writer.writeString('archive.tar.gz', 'v1');
+        writer.saveDraft(
+          draft('arc', 'archive.tar.gz', 'mine', base: arch.sha256),
+        );
+        await fileAt('archive.tar.gz').writeAsString('theirs');
+        final arcRes = await writer.flushDraft('arc');
+        expect(arcRes.outcome, DraftFlushOutcome.conflictCopy);
+        expect(
+          arcRes.writtenOsRelPath,
+          'archive (冲突副本 TestDevice 2026-12-04 1530).tar.gz',
+        );
+
+        // Long CJK + ZWJ stem truncates cleanly inside 180 UTF-8 B / UTF-16 units.
+        final longName = '${'笔' * 55}👨‍👩‍👧‍👦.md';
+        final longV1 = await writer.writeString(longName, 'v1');
+        writer.saveDraft(draft('long', longName, 'mine', base: longV1.sha256));
+        await fileAt(longName).writeAsString('theirs');
+        final longRes = await writer.flushDraft('long');
+        expect(longRes.outcome, DraftFlushOutcome.conflictCopy);
+        final copyBase = p.basename(longRes.writtenOsRelPath);
+        expect(copyBase, endsWith('.md'));
+        expect(
+          utf8.encode(copyBase).length,
+          lessThanOrEqualTo(safeSegmentMaxUtf8Bytes),
+        );
+        expect(copyBase.length, lessThanOrEqualTo(safeSegmentMaxUtf16Units));
+        expect(isSafeFileName(copyBase), isTrue);
       },
     );
 

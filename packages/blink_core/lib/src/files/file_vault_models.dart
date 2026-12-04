@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
@@ -549,4 +550,45 @@ String formatOffsetTimestamp(DateTime time) {
   return '${local.year.toString().padLeft(4, '0')}-${two(local.month)}-'
       '${two(local.day)}T${two(local.hour)}:${two(local.minute)}:'
       '${two(local.second)}.${three(local.millisecond)}$sign$oh:$om';
+}
+
+/// Prefix-aware per-`pathKey` async lock shared between `VaultFileWriter` and
+/// `TrashStore` so concurrent writes, draft flushes, trash moves, and restores
+/// on the same path (or ancestor/descendant directory) serialize in FIFO order
+/// without deadlocking.
+final class VaultPathLock {
+  final List<_PathLockEntry> _active = <_PathLockEntry>[];
+
+  Future<T> run<T>(String key, Future<T> Function() action) async {
+    final blockers = <Future<void>>[
+      for (final entry in _active)
+        if (_conflicts(entry.key, key)) entry.done,
+    ];
+    final completer = Completer<void>();
+    final mine = _PathLockEntry(key, completer.future);
+    _active.add(mine);
+    try {
+      if (blockers.isNotEmpty) {
+        await Future.wait<void>(blockers);
+      }
+      return await action();
+    } finally {
+      _active.remove(mine);
+      completer.complete();
+    }
+  }
+
+  static bool _conflicts(String a, String b) =>
+      a == b ||
+      a.isEmpty ||
+      b.isEmpty ||
+      a.startsWith('$b/') ||
+      b.startsWith('$a/');
+}
+
+final class _PathLockEntry {
+  const _PathLockEntry(this.key, this.done);
+
+  final String key;
+  final Future<void> done;
 }

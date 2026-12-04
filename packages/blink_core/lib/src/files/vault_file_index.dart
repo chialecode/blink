@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:sqlite3/sqlite3.dart';
 
 import '../utils/uuid_v7.dart';
@@ -86,6 +88,42 @@ final class VaultFileIndex {
             'ORDER BY os_rel_path',
             <Object?>[dir, dir.length + 1, '$dir/'],
           );
+    return rows.map(_fromRow).toList(growable: false);
+  }
+
+  /// Tombstoned rows at or below [osRelDir] (`''` = whole vault), ordered by
+  /// path. Optionally filters to [deletedAtUtc] and excludes rows owned by
+  /// another live `trash_items` row ([excludeOtherLiveTrashId]).
+  List<VaultFileRecord> deletedUnder(
+    String osRelDir, {
+    DateTime? deletedAtUtc,
+    String? excludeOtherLiveTrashId,
+  }) {
+    final dir = _trim(osRelDir);
+    final where = <String>[
+      deletedAtUtc == null ? 'deleted_at IS NOT NULL' : 'deleted_at = ?',
+    ];
+    final args = <Object?>[
+      if (deletedAtUtc != null) deletedAtUtc.toUtc().toIso8601String(),
+    ];
+    if (dir.isNotEmpty) {
+      where.add('(os_rel_path = ? OR substr(os_rel_path, 1, ?) = ?)');
+      args.addAll(<Object?>[dir, dir.length + 1, '$dir/']);
+    }
+    if (excludeOtherLiveTrashId != null) {
+      where.add(
+        'file_id NOT IN ('
+        'SELECT file_id FROM trash_items '
+        'WHERE file_id IS NOT NULL AND trash_id != ? '
+        'AND restored_at IS NULL AND purged_at IS NULL)',
+      );
+      args.add(excludeOtherLiveTrashId);
+    }
+    final rows = _db().select(
+      'SELECT $_columns FROM vault_files WHERE ${where.join(' AND ')} '
+      'ORDER BY os_rel_path',
+      args,
+    );
     return rows.map(_fromRow).toList(growable: false);
   }
 
@@ -227,8 +265,10 @@ final class VaultFileIndex {
     );
   }
 
-  static String _trim(String relPath) =>
-      relPath.split(RegExp(r'[\\/]')).where((s) => s.isNotEmpty).join('/');
+  static String _trim(String relPath) => relPath
+      .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
+      .where((s) => s.isNotEmpty)
+      .join('/');
 
   static VaultFileRecord _fromRow(Row row) {
     final deletedAt = row['deleted_at'] as String?;

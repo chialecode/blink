@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'file_vault_layout.dart';
 import 'file_vault_meta.dart';
 import 'file_vault_models.dart';
+import 'path_rules.dart' as rules;
 
 /// Opens an OS watch stream; injectable so tests can feed synthetic events.
 typedef VaultWatchStreamFactory = Stream<FileSystemEvent> Function(
@@ -562,10 +563,15 @@ final class DefaultVaultWatcher implements VaultWatcher {
     }
     bool isRoot(String? path) =>
         path != null &&
-        (p.equals(p.normalize(p.absolute(_stripExtended(path))), _rootAbs) ||
+        (p.equals(
+              p.normalize(p.absolute(rules.stripExtendedLengthPrefix(path))),
+              _rootAbs,
+            ) ||
             (_rootReal != null &&
                 p.equals(
-                  p.normalize(p.absolute(_stripExtended(path))),
+                  p.normalize(
+                    p.absolute(rules.stripExtendedLengthPrefix(path)),
+                  ),
                   _rootReal!,
                 )));
     final concerned =
@@ -856,7 +862,7 @@ final class DefaultVaultWatcher implements VaultWatcher {
   }
 
   String? _relOf(String path) {
-    final abs = p.normalize(p.absolute(_stripExtended(path)));
+    final abs = p.normalize(p.absolute(rules.stripExtendedLengthPrefix(path)));
     for (final root in <String?>[_rootAbs, _rootReal]) {
       if (root != null && p.isWithin(root, abs)) {
         return p.split(p.relative(abs, from: root)).join('/');
@@ -921,19 +927,6 @@ final class DefaultVaultWatcher implements VaultWatcher {
 
   static bool _isNoSpace(Object error) =>
       error is FileSystemException && error.osError?.errorCode == 28;
-
-  static String _stripExtended(String path) {
-    if (!Platform.isWindows) {
-      return path;
-    }
-    if (path.startsWith(r'\\?\UNC\')) {
-      return '\\\\${path.substring(8)}';
-    }
-    if (path.startsWith(r'\\?\')) {
-      return path.substring(4);
-    }
-    return path;
-  }
 }
 
 // -----------------------------------------------------------------------------

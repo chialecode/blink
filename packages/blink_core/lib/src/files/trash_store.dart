@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
-import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/sqlite3.dart' show Row;
 
 import '../errors/blink_error.dart';
 import '../utils/uuid_v7.dart';
@@ -66,9 +66,11 @@ final class DefaultTrashStore implements TrashStore {
       bool Function(String candidate) isTaken,
     )?
     dedupe,
+    VaultPathLock? pathLock,
   }) : pathKey = pathKey ?? rules.canonicalKey,
        clock = clock ?? DateTime.now,
-       dedupe = dedupe ?? rules.dedupeName;
+       dedupe = dedupe ?? rules.dedupeName,
+       _pathLock = pathLock ?? VaultPathLock();
 
   final FileVaultLayout layout;
   final MainDbProvider db;
@@ -85,6 +87,7 @@ final class DefaultTrashStore implements TrashStore {
     bool Function(String candidate) isTaken,
   )
   dedupe;
+  final VaultPathLock _pathLock;
 
   static const String _columns =
       'trash_id, file_id, original_rel_path, trash_rel_path, is_directory, '
@@ -96,6 +99,10 @@ final class DefaultTrashStore implements TrashStore {
     TrashOrigin origin = TrashOrigin.app,
   }) async {
     final rel = _validateUserPath(osRelPath);
+    return _pathLock.run(pathKey(rel), () => _moveToTrashLocked(rel, origin));
+  }
+
+  Future<TrashItem> _moveToTrashLocked(String rel, TrashOrigin origin) async {
     _assertNoLinkedAncestors(rel);
     final sourcePath = layout.absolutePathOf(rel);
     final type = FileSystemEntity.typeSync(sourcePath, followLinks: false);
@@ -194,6 +201,14 @@ final class DefaultTrashStore implements TrashStore {
 
   @override
   Future<String> restore(String trashId) async {
+    final initial = _requireLive(trashId);
+    return _pathLock.run(
+      pathKey(initial.originalOsRelPath),
+      () => _restoreLocked(trashId),
+    );
+  }
+
+  Future<String> _restoreLocked(String trashId) async {
     final item = _requireLive(trashId);
     final source = layout.trashEntityFor(
       item.trashRelPath,
@@ -251,7 +266,7 @@ final class DefaultTrashStore implements TrashStore {
 
       final tickets = <SelfWriteTicket>[];
       for (final row in revived) {
-        final sha = row.sha256;
+        final sha = row.contentSha256;
         if (sha != null) {
           final target = _reroot(row.osRelPath, original, finalRel);
           tickets.add(
@@ -383,52 +398,31 @@ final class DefaultTrashStore implements TrashStore {
     ).isNotEmpty;
   }
 
-  /// Rows tombstoned by this trash operation (read-only; revived through
-  /// [VaultFileIndex.restore]).
-  List<_TombstonedRow> _tombstonedRowsOf(TrashItem item) {
-    final at = _iso(item.deletedAtUtc);
-    final ResultSet rows;
-    if (item.isDirectory) {
-      final dir = item.originalOsRelPath;
-      rows = db().select(
-        'SELECT file_id, os_rel_path, byte_size, content_sha256 '
-        'FROM vault_files WHERE deleted_at = ? '
-        'AND substr(os_rel_path, 1, ?) = ? '
-        'AND file_id NOT IN ('
-        '  SELECT file_id FROM trash_items '
-        '  WHERE file_id IS NOT NULL AND trash_id != ? '
-        '  AND restored_at IS NULL AND purged_at IS NULL'
-        ') ORDER BY os_rel_path',
-        <Object?>[at, dir.length + 1, '$dir/', item.trashId],
-      );
-    } else {
+  /// Rows tombstoned by this trash operation (read through [VaultFileIndex];
+  /// revived through [VaultFileIndex.restore]).
+  List<VaultFileRecord> _tombstonedRowsOf(TrashItem item) {
+    if (!item.isDirectory) {
       final fileId = item.fileId;
       if (fileId == null) {
-        return const <_TombstonedRow>[];
+        return const <VaultFileRecord>[];
       }
-      rows = db().select(
-        'SELECT file_id, os_rel_path, byte_size, content_sha256 '
-        'FROM vault_files WHERE file_id = ? AND deleted_at IS NOT NULL',
-        <Object?>[fileId],
-      );
+      final row = index.byId(fileId);
+      return row != null && row.isDeleted
+          ? <VaultFileRecord>[row]
+          : const <VaultFileRecord>[];
     }
-    final result = rows
-        .map(
-          (row) => _TombstonedRow(
-            fileId: row['file_id'] as String,
-            osRelPath: row['os_rel_path'] as String,
-            byteSize: row['byte_size'] as int,
-            sha256: row['content_sha256'] as String?,
-          ),
-        )
-        .toList(growable: false);
-    if (!item.isDirectory) {
-      return result;
-    }
+    final candidates = index.deletedUnder(
+      item.originalOsRelPath,
+      deletedAtUtc: item.deletedAtUtc,
+      excludeOtherLiveTrashId: item.trashId,
+    );
     // Only revive rows whose files actually live inside the trashed folder;
     // a sibling tombstoned externally in the same millisecond is absent here.
-    return result
+    return candidates
         .where((row) {
+          if (row.osRelPath == item.originalOsRelPath) {
+            return false;
+          }
           final trashedPath = _reroot(
             row.osRelPath,
             item.originalOsRelPath,
@@ -602,18 +596,4 @@ final class DefaultTrashStore implements TrashStore {
       purgedAtUtc: parse(row['purged_at']),
     );
   }
-}
-
-final class _TombstonedRow {
-  const _TombstonedRow({
-    required this.fileId,
-    required this.osRelPath,
-    required this.byteSize,
-    required this.sha256,
-  });
-
-  final String fileId;
-  final String osRelPath;
-  final int byteSize;
-  final String? sha256;
 }

@@ -61,6 +61,7 @@ export 'src/files/file_vault_models.dart'
         VaultClock,
         VaultFileKind,
         VaultFileRecord,
+        VaultPathLock,
         VaultPathMove,
         VaultPathTransform,
         VaultWatchState,

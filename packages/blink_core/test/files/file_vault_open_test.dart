@@ -427,12 +427,9 @@ void main() {
     tearDown(() => vault.close());
 
     test('insert derives path columns, kind, ext, and offset created_at', () {
+      final inputPath = Platform.isWindows ? r'笔记\Reading.MD' : '笔记/Reading.MD';
       final record = index.insert(
-        const NewVaultFile(
-          osRelPath: r'笔记\Reading.MD',
-          byteSize: 5,
-          mtimeMs: 10,
-        ),
+        NewVaultFile(osRelPath: inputPath, byteSize: 5, mtimeMs: 10),
       );
       expect(isValidUuidV7(record.fileId), isTrue);
       expect(record.osRelPath, '笔记/Reading.MD');
@@ -497,10 +494,29 @@ void main() {
         expect(index.byId(a.fileId)!.isDeleted, isTrue);
         expect(index.activeByOsRelPath('renamed/a.png'), isNull);
         expect(index.activeCount(), 2);
+        expect(index.deletedUnder('renamed').single.fileId, a.fileId);
+        expect(
+          index
+              .deletedUnder(
+                'renamed',
+                deletedAtUtc: DateTime.utc(2026, 12, 4, 7, 30, 12),
+              )
+              .single
+              .fileId,
+          a.fileId,
+        );
+        expect(
+          index.deletedUnder(
+            'renamed',
+            deletedAtUtc: DateTime.utc(2026, 12, 4, 7, 30, 13),
+          ),
+          isEmpty,
+        );
         index.restore(a.fileId, 'renamed/a (2).png');
         final restored = index.byId(a.fileId)!;
         expect(restored.isDeleted, isFalse);
         expect(restored.osRelPath, 'renamed/a (2).png');
+        expect(index.deletedUnder('renamed'), isEmpty);
       },
     );
   });
@@ -517,9 +533,18 @@ void main() {
       final at = DateTime.utc(2026, 12, 4, 15, 30, 12, 34);
       expect(FileVaultLayout.trashStampFor(at), '20261204T153012034Z');
       expect(
-        FileVaultLayout.trashRelPathFor(at, r'笔记\a.md'),
+        FileVaultLayout.trashRelPathFor(
+          at,
+          Platform.isWindows ? r'笔记\a.md' : '笔记/a.md',
+        ),
         '20261204T153012034Z/笔记/a.md',
       );
+      if (!Platform.isWindows) {
+        expect(
+          FileVaultLayout.trashRelPathFor(at, r'a\b.md'),
+          r'20261204T153012034Z/a\b.md',
+        );
+      }
       expect(
         layout.relPathOf(p.join(layout.root.path, '笔记', 'a.md')),
         '笔记/a.md',
