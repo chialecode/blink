@@ -81,42 +81,162 @@ final class DefaultEchoSuppressor implements EchoSuppressor {
   final Duration ttl;
   final Duration inFlightTimeout;
 
+  /// Live slots grouped by path key, oldest first.
+  final Map<String, List<_EchoSlot>> _slots = <String, List<_EchoSlot>>{};
+  int _nextId = 1;
+
   @override
   SelfWriteTicket beginSelfWrite(
     String osRelPath,
     String expectedSha256, {
     int? expectedByteSize,
   }) {
-    throw UnimplementedError('EchoSuppressor.beginSelfWrite (owner: D)');
+    final key = pathKey(osRelPath);
+    final now = clock();
+    _purgeKey(key, now);
+    final ticket = SelfWriteTicket(
+      id: _nextId++,
+      pathKey: key,
+      expectedSha256: expectedSha256,
+      expectedByteSize: expectedByteSize,
+    );
+    _slotsFor(key).add(
+      _EchoSlot(
+        id: ticket.id,
+        sha256: expectedSha256,
+        inFlight: true,
+        deadline: now.add(inFlightTimeout),
+      ),
+    );
+    return ticket;
   }
 
   @override
   void commitSelfWrite(SelfWriteTicket ticket) {
-    throw UnimplementedError('EchoSuppressor.commitSelfWrite (owner: D)');
+    final now = clock();
+    _purgeKey(ticket.pathKey, now);
+    final slots = _slotsFor(ticket.pathKey);
+    final index = slots.indexWhere((slot) => slot.id == ticket.id);
+    final committed = _EchoSlot(
+      id: ticket.id,
+      sha256: ticket.expectedSha256,
+      inFlight: false,
+      deadline: now.add(ttl),
+    );
+    if (index >= 0) {
+      slots[index] = committed;
+    } else {
+      // The in-flight slot timed out (very slow write); the bytes did land,
+      // so the echo is still ours for the TTL.
+      slots.add(committed);
+    }
   }
 
   @override
   void abortSelfWrite(SelfWriteTicket ticket) {
-    throw UnimplementedError('EchoSuppressor.abortSelfWrite (owner: D)');
+    final slots = _slots[ticket.pathKey];
+    if (slots == null) {
+      return;
+    }
+    slots.removeWhere((slot) => slot.id == ticket.id);
+    if (slots.isEmpty) {
+      _slots.remove(ticket.pathKey);
+    }
   }
 
   @override
   void expectAbsent(String osRelPath) {
-    throw UnimplementedError('EchoSuppressor.expectAbsent (owner: D)');
+    final key = pathKey(osRelPath);
+    final now = clock();
+    _purgeKey(key, now);
+    _slotsFor(key).add(
+      _EchoSlot(
+        id: _nextId++,
+        sha256: null,
+        inFlight: false,
+        deadline: now.add(ttl),
+      ),
+    );
   }
 
   @override
   bool hasExpectation(String osRelPath) {
-    throw UnimplementedError('EchoSuppressor.hasExpectation (owner: D)');
+    final key = pathKey(osRelPath);
+    _purgeKey(key, clock());
+    return _slots.containsKey(key);
   }
 
   @override
   bool consumeIfEcho(String osRelPath, {required String? diskSha256}) {
-    throw UnimplementedError('EchoSuppressor.consumeIfEcho (owner: D)');
+    final key = pathKey(osRelPath);
+    _purgeKey(key, clock());
+    final slots = _slots[key];
+    if (slots == null) {
+      return false;
+    }
+    _EchoSlot? hit;
+    for (final slot in slots.reversed) {
+      if (slot.sha256 == diskSha256) {
+        hit = slot;
+        break;
+      }
+    }
+    if (hit != null) {
+      // Our own echo: keep the hit (trailing duplicate MODIFY events) and
+      // drop older completed expectations that can no longer match.
+      final hitId = hit.id;
+      slots.removeWhere((slot) => slot.id < hitId && !slot.inFlight);
+      return true;
+    }
+    // A real external change: every completed expectation is stale now, so a
+    // later external revert to one of those hashes is still detected.
+    // In-flight writes stay armed.
+    slots.removeWhere((slot) => !slot.inFlight);
+    if (slots.isEmpty) {
+      _slots.remove(key);
+    }
+    return false;
   }
 
   @override
   void clear() {
-    throw UnimplementedError('EchoSuppressor.clear (owner: D)');
+    _slots.clear();
   }
+
+  List<_EchoSlot> _slotsFor(String key) =>
+      _slots.putIfAbsent(key, () => <_EchoSlot>[]);
+
+  void _purgeKey(String key, DateTime now) {
+    final slots = _slots[key];
+    if (slots == null) {
+      return;
+    }
+    slots.removeWhere((slot) => !now.isBefore(slot.deadline));
+    if (slots.isEmpty) {
+      _slots.remove(key);
+    }
+    // Opportunistic global sweep so abandoned paths do not accumulate.
+    if (_slots.length > 256) {
+      _slots.removeWhere((_, list) {
+        list.removeWhere((slot) => !now.isBefore(slot.deadline));
+        return list.isEmpty;
+      });
+    }
+  }
+}
+
+final class _EchoSlot {
+  _EchoSlot({
+    required this.id,
+    required this.sha256,
+    required this.inFlight,
+    required this.deadline,
+  });
+
+  final int id;
+
+  /// `null` = BLINK expects the path to be absent (own delete / move source).
+  final String? sha256;
+  final bool inFlight;
+  final DateTime deadline;
 }

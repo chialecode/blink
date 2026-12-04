@@ -1,6 +1,15 @@
-import 'package:meta/meta.dart';
+import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqlite3/sqlite3.dart' show Database;
+
+import '../utils/uuid_v7.dart';
 import 'echo_suppressor.dart';
+import 'file_hashing.dart';
 import 'file_vault_layout.dart';
 import 'file_vault_meta.dart';
 import 'file_vault_models.dart';
@@ -119,28 +128,1108 @@ final class DefaultVaultScanner implements VaultScanner {
   final VaultPathTransform logicalPath;
   final VaultClock clock;
 
-  @override
-  Future<ScanReport> fullScan() {
-    throw UnimplementedError('VaultScanner.fullScan (owner: D)');
-  }
+  /// Text files up to this size keep the bytes read for hashing so history
+  /// does not read them a second time (SPK-FV-02: one read per Markdown).
+  static const int _retainTextBytesLimit = 256 * 1024;
+
+  /// Serializes passes: a full scan never interleaves with a watcher batch.
+  Future<void> _tail = Future<void>.value();
+  Uint8List? _hashBuffer;
+
+  String get _rootAbs => p.normalize(p.absolute(layout.root.path));
 
   @override
-  Future<ScanReport> reconcileChanges(VaultChangeBatch batch) {
-    throw UnimplementedError('VaultScanner.reconcileChanges (owner: D)');
-  }
+  Future<ScanReport> fullScan() => _serialized(_fullScan);
+
+  @override
+  Future<ScanReport> reconcileChanges(VaultChangeBatch batch) => _serialized(
+    () => batch.requiresFullScan ? _fullScan() : _reconcileBatch(batch),
+  );
 
   @override
   List<PendingExternalDelete> listPendingDeletes({String? batchId}) {
-    throw UnimplementedError('VaultScanner.listPendingDeletes (owner: D)');
+    const columns = 'file_id, batch_id, os_rel_path, detected_at';
+    final rows = batchId == null
+        ? db().select(
+            'SELECT $columns FROM pending_external_deletes '
+            'ORDER BY batch_id, os_rel_path',
+          )
+        : db().select(
+            'SELECT $columns FROM pending_external_deletes '
+            'WHERE batch_id = ? ORDER BY os_rel_path',
+            <Object?>[batchId],
+          );
+    return rows
+        .map(
+          (row) => PendingExternalDelete(
+            fileId: row['file_id'] as String,
+            batchId: row['batch_id'] as String,
+            osRelPath: row['os_rel_path'] as String,
+            detectedAtUtc: DateTime.parse(row['detected_at'] as String).toUtc(),
+          ),
+        )
+        .toList(growable: false);
   }
 
   @override
-  Future<int> confirmPendingDeletes(String batchId) {
-    throw UnimplementedError('VaultScanner.confirmPendingDeletes (owner: D)');
-  }
+  Future<int> confirmPendingDeletes(String batchId) => _serialized(() async {
+    final pending = listPendingDeletes(batchId: batchId);
+    if (pending.isEmpty) {
+      return 0;
+    }
+    // INV-11: never tombstone while the vault itself is unreachable.
+    if (!isVaultAlive()) {
+      return 0;
+    }
+    final at = clock();
+    var tombstoned = 0;
+    for (final chunk in _chunks(pending)) {
+      if (!isVaultAlive()) {
+        break;
+      }
+      runWriteTx<void>((txDb) {
+        for (final item in chunk) {
+          final row = index.byId(item.fileId);
+          // A file that came back (or was moved and re-found) is not deleted.
+          if (row != null && _stillGone(row)) {
+            index.markDeleted(item.fileId, at: at);
+            tombstoned++;
+          }
+          txDb.execute(
+            'DELETE FROM pending_external_deletes WHERE file_id = ?',
+            <Object?>[item.fileId],
+          );
+        }
+      });
+      await _yield();
+    }
+    return tombstoned;
+  });
 
   @override
   bool isVaultAlive() {
-    throw UnimplementedError('VaultScanner.isVaultAlive (owner: D)');
+    try {
+      if (!layout.root.existsSync()) {
+        return false;
+      }
+      return FileVaultMetaStore.isLiveVaultSync(
+        layout.vaultJsonFile,
+        expectedMeta,
+      );
+    } catch (_) {
+      return false;
+    }
   }
+
+  // ---------------------------------------------------------------------------
+  // Passes
+  // ---------------------------------------------------------------------------
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<ScanReport> _fullScan() async {
+    final stopwatch = Stopwatch()..start();
+    if (!isVaultAlive()) {
+      return ScanReport(vaultUnavailable: true, elapsed: stopwatch.elapsed);
+    }
+    final walk = await _walkInIsolate(_rootAbs, '', config.includeHidden);
+    if (!walk.startReadable) {
+      return ScanReport(vaultUnavailable: true, elapsed: stopwatch.elapsed);
+    }
+    final disk = <String, _DiskEntry>{
+      for (final entry in walk.files) entry.osRelPath: entry,
+    };
+    final rows = <String, VaultFileRecord>{
+      for (final row in index.activeUnder('')) row.osRelPath: row,
+    };
+    final pass = _PassCounters();
+    await _reconcile(
+      pass,
+      disk: disk,
+      rows: rows,
+      protectedDirs: walk.unreadableDirs,
+      fullPass: true,
+    );
+    return pass.toReport(walk.nestedVaults, stopwatch.elapsed);
+  }
+
+  Future<ScanReport> _reconcileBatch(VaultChangeBatch batch) async {
+    final stopwatch = Stopwatch()..start();
+    if (!isVaultAlive()) {
+      return ScanReport(vaultUnavailable: true, elapsed: stopwatch.elapsed);
+    }
+    final pass = _PassCounters();
+    final nestedCache = <String, bool>{};
+    final dirty = <String>{
+      for (final path in batch.dirtyOsRelPaths)
+        if (_trim(path).isNotEmpty) _trim(path),
+    };
+
+    if (batch.moves.isNotEmpty) {
+      runWriteTx<void>((txDb) {
+        for (final move in batch.moves) {
+          _applyWatcherMove(move, dirty, pass, nestedCache);
+        }
+        _deletePending(txDb, pass.movedIds);
+      });
+    }
+
+    final disk = <String, _DiskEntry>{};
+    final rows = <String, VaultFileRecord>{};
+    final forceHash = <String>{};
+    final protectedDirs = <String>[];
+    final nested = <String>[];
+    final walkedDirs = <String>[];
+
+    void addRows(String rel) {
+      for (final row in index.activeUnder(rel)) {
+        rows[row.osRelPath] = row;
+      }
+    }
+
+    final ordered = dirty.toList()
+      ..sort((a, b) {
+        final depth = _depth(a).compareTo(_depth(b));
+        return depth != 0 ? depth : a.compareTo(b);
+      });
+    for (var rel in ordered) {
+      if (FileVaultLayout.isReservedRootEntry(rel)) {
+        continue;
+      }
+      if (p.posix.basename(rel) == FileVaultLayout.vaultJsonFileName &&
+          rel.contains('/')) {
+        // A sub-folder vault.json may have turned the folder into (or out of)
+        // a nested vault: re-walk the folder itself.
+        nestedCache.clear();
+        rel = p.posix.dirname(rel);
+      }
+      if (_isUnderAny(rel, walkedDirs)) {
+        if (disk.containsKey(rel)) {
+          forceHash.add(rel);
+        }
+        continue;
+      }
+      if (_hasNestedAncestor(rel, nestedCache)) {
+        addRows(rel);
+        continue;
+      }
+      if (!FileVaultLayout.shouldIndex(
+        rel,
+        includeHidden: config.includeHidden,
+      )) {
+        continue;
+      }
+      final type = _typeOf(rel);
+      if (type == FileSystemEntityType.file) {
+        final exact = _exactOnDiskRel(rel, type);
+        if (exact == rel) {
+          final entry = _statEntry(rel);
+          if (entry != null) {
+            disk[rel] = entry;
+            forceHash.add(rel);
+          }
+          addRows(rel);
+        } else {
+          // Case-only rename on Windows/macOS, or behind a symlink ancestor:
+          // [rel] itself is gone; if [exact] is a real indexable sibling,
+          // check it too so move-pairing can follow the file_id.
+          addRows(rel);
+          if (exact != null &&
+              !_isUnderAny(exact, walkedDirs) &&
+              !_hasNestedAncestor(exact, nestedCache) &&
+              FileVaultLayout.shouldIndex(
+                exact,
+                includeHidden: config.includeHidden,
+              )) {
+            final entry = _statEntry(exact);
+            if (entry != null) {
+              disk[exact] = entry;
+              forceHash.add(exact);
+            }
+            addRows(exact);
+          }
+        }
+      } else if (type == FileSystemEntityType.directory) {
+        final exact = _exactOnDiskRel(rel, type);
+        if (exact == rel) {
+          final walk = await _walkInIsolate(
+            _rootAbs,
+            rel,
+            config.includeHidden,
+          );
+          for (final entry in walk.files) {
+            disk[entry.osRelPath] = entry;
+          }
+          nested.addAll(walk.nestedVaults);
+          protectedDirs.addAll(walk.unreadableDirs);
+          if (!walk.startReadable) {
+            protectedDirs.add(rel);
+          }
+          walkedDirs.add(rel);
+          addRows(rel);
+        } else {
+          addRows(rel);
+        }
+      } else {
+        // Missing, or replaced by a link (never followed): whatever was
+        // indexed at or below it has vanished.
+        addRows(rel);
+      }
+    }
+
+    await _reconcile(
+      pass,
+      disk: disk,
+      rows: rows,
+      protectedDirs: protectedDirs,
+      fullPass: false,
+      forceHash: forceHash,
+    );
+    return pass.toReport(nested, stopwatch.elapsed);
+  }
+
+  /// Applies one watcher rename inside the caller's transaction. Anything it
+  /// cannot apply with certainty is left to the diff via the dirty set.
+  void _applyWatcherMove(
+    VaultPathMove move,
+    Set<String> dirty,
+    _PassCounters pass,
+    Map<String, bool> nestedCache,
+  ) {
+    final from = _trim(move.fromOsRelPath);
+    final to = _trim(move.toOsRelPath);
+    if (from.isNotEmpty) {
+      dirty.add(from);
+    }
+    if (to.isNotEmpty) {
+      dirty.add(to);
+    }
+    if (from.isEmpty || to.isEmpty || from == to) {
+      return;
+    }
+    final targetIndexable =
+        FileVaultLayout.shouldIndex(to, includeHidden: config.includeHidden) &&
+        !_hasNestedAncestor(to, nestedCache);
+    if (!targetIndexable) {
+      return;
+    }
+    final targetType = _typeOf(to);
+    final exactTo =
+        targetType == FileSystemEntityType.file ||
+            targetType == FileSystemEntityType.directory
+        ? _exactOnDiskRel(to, targetType)
+        : null;
+    final fromRow = index.activeByOsRelPath(from);
+    if (fromRow != null) {
+      if (targetType != FileSystemEntityType.file ||
+          exactTo != to ||
+          index.activeByOsRelPath(to) != null) {
+        // Rename over an existing indexed file: the diff tombstones the
+        // source and re-hashes the target (keeps the target's identity).
+        return;
+      }
+      index.move(fromRow.fileId, to);
+      pass.moved++;
+      pass.movedIds.add(fromRow.fileId);
+      return;
+    }
+    final under = index.activeUnder(from);
+    if (under.isEmpty ||
+        targetType != FileSystemEntityType.directory ||
+        exactTo != to ||
+        index.activeUnder(to).isNotEmpty) {
+      return;
+    }
+    pass.moved += index.movePrefix(from, to);
+    pass.movedIds.addAll(under.map((row) => row.fileId));
+  }
+
+  /// Shared diff core for full and incremental passes. [rows] are the active
+  /// index rows in scope; [disk] the files found in the same scope.
+  Future<void> _reconcile(
+    _PassCounters pass, {
+    required Map<String, _DiskEntry> disk,
+    required Map<String, VaultFileRecord> rows,
+    required List<String> protectedDirs,
+    required bool fullPass,
+    Set<String> forceHash = const <String>{},
+  }) async {
+    final activeBefore = fullPass ? rows.length : index.activeCount();
+    final changed = <(_DiskEntry, VaultFileRecord)>[];
+    final fresh = <_DiskEntry>[];
+    final vanished = <String, VaultFileRecord>{};
+    final presentIds = <String>{};
+
+    for (final entry in disk.values) {
+      final row = rows[entry.osRelPath];
+      if (row == null) {
+        fresh.add(entry);
+        continue;
+      }
+      presentIds.add(row.fileId);
+      if (row.byteSize == entry.size &&
+          row.mtimeMs == entry.mtimeMs &&
+          row.contentSha256 != null &&
+          !forceHash.contains(entry.osRelPath) &&
+          !echo.hasExpectation(entry.osRelPath)) {
+        pass.unchanged++;
+        continue;
+      }
+      changed.add((entry, row));
+    }
+    for (final row in rows.values) {
+      if (!disk.containsKey(row.osRelPath) &&
+          !_isUnderAny(row.osRelPath, protectedDirs)) {
+        vanished[row.osRelPath] = row;
+      }
+    }
+
+    // 1. Content changes of files that stayed in place.
+    for (final chunk in _chunks(changed)) {
+      final hashed = <(_DiskEntry, VaultFileRecord, _Hashed)>[];
+      for (final (entry, row) in chunk) {
+        final outcome = await _hash(entry);
+        switch (outcome) {
+          case _Hashed():
+            hashed.add((entry, row, outcome));
+          case _HashMissing():
+            presentIds.remove(row.fileId);
+            vanished[row.osRelPath] = row;
+          case _HashLocked():
+            // Left for the next pass; never reported as deleted.
+            break;
+        }
+      }
+      final updates = <(String, _DiskEntry, String)>[];
+      for (final (entry, row, h) in hashed) {
+        final previous = row.contentSha256;
+        if (previous == h.sha256 ||
+            (previous == null &&
+                row.byteSize == entry.size &&
+                row.mtimeMs == entry.mtimeMs)) {
+          // Metadata-only change (touch) or a lazily filled hash. If an echo
+          // slot is armed (writer already updated the row), consume it so
+          // older slots are cleared cleanly.
+          if (echo.hasExpectation(entry.osRelPath)) {
+            echo.consumeIfEcho(entry.osRelPath, diskSha256: h.sha256);
+          }
+          pass.unchanged++;
+        } else if (echo.consumeIfEcho(entry.osRelPath, diskSha256: h.sha256)) {
+          pass.unchanged++;
+        } else {
+          // History first: if we crash before the index update, the next
+          // pass re-detects the change and the history write is a no-op.
+          await _recordExternalVersion(row.fileId, entry.osRelPath, h);
+          pass.modified++;
+        }
+        updates.add((row.fileId, entry, h.sha256));
+      }
+      if (updates.isNotEmpty) {
+        runWriteTx<void>((_) {
+          for (final (fileId, entry, sha) in updates) {
+            index.updateContent(
+              fileId,
+              byteSize: entry.size,
+              mtimeMs: entry.mtimeMs,
+              contentSha256: sha,
+            );
+          }
+        });
+      }
+      await _yield();
+    }
+
+    // 2. New paths: pair with vanished rows (moves) or insert.
+    final vanishedBySignature = <String, List<VaultFileRecord>>{};
+    for (final row in vanished.values) {
+      final sha = row.contentSha256;
+      if (sha != null) {
+        vanishedBySignature
+            .putIfAbsent(_signature(row.byteSize, sha), () => [])
+            .add(row);
+      }
+    }
+    final claimed = <String>{};
+    for (final chunk in _chunks(fresh)) {
+      final hashed = <(_DiskEntry, _Hashed)>[];
+      for (final entry in chunk) {
+        final outcome = await _hash(entry);
+        if (outcome is _Hashed) {
+          hashed.add((entry, outcome));
+        }
+      }
+      final moves = <(VaultFileRecord, _DiskEntry, String)>[];
+      final inserts = <(_DiskEntry, _Hashed)>[];
+      for (final (entry, h) in hashed) {
+        final partner = _pickMovePartner(
+          entry,
+          h.sha256,
+          vanishedBySignature,
+          claimed,
+          disk,
+          protectedDirs,
+          fullPass: fullPass,
+        );
+        if (partner != null) {
+          claimed.add(partner.fileId);
+          vanished.remove(partner.osRelPath);
+          moves.add((partner, entry, h.sha256));
+        } else {
+          inserts.add((entry, h));
+        }
+      }
+      final inserted = <(VaultFileRecord, _DiskEntry, _Hashed)>[];
+      runWriteTx<void>((txDb) {
+        for (final (partner, entry, sha) in moves) {
+          final current = index.byId(partner.fileId);
+          if (current == null ||
+              current.isDeleted ||
+              index.activeByOsRelPath(entry.osRelPath) != null) {
+            continue;
+          }
+          index.move(partner.fileId, entry.osRelPath);
+          index.updateContent(
+            partner.fileId,
+            byteSize: entry.size,
+            mtimeMs: entry.mtimeMs,
+            contentSha256: sha,
+          );
+          pass.moved++;
+          pass.movedIds.add(partner.fileId);
+        }
+        for (final (entry, h) in inserts) {
+          // A BLINK write may have indexed the path while we were hashing.
+          if (index.activeByOsRelPath(entry.osRelPath) != null) {
+            pass.unchanged++;
+            continue;
+          }
+          final record = index.insert(
+            NewVaultFile(
+              osRelPath: entry.osRelPath,
+              byteSize: entry.size,
+              mtimeMs: entry.mtimeMs,
+              contentSha256: h.sha256,
+            ),
+          );
+          inserted.add((record, entry, h));
+        }
+        _deletePending(txDb, pass.movedIds);
+      });
+      for (final (record, entry, h) in inserted) {
+        if (echo.consumeIfEcho(entry.osRelPath, diskSha256: h.sha256)) {
+          pass.unchanged++;
+        } else {
+          await _recordExternalVersion(record.fileId, entry.osRelPath, h);
+          pass.added++;
+        }
+      }
+      await _yield();
+    }
+
+    // 3. Vanished rows: liveness gate, echo, bulk-delete guard.
+    final stillPending = <String>{};
+    if (vanished.isNotEmpty) {
+      if (!isVaultAlive()) {
+        pass.unavailable = true;
+      } else {
+        final alreadyPending = _pendingIds();
+        final echoGone = <VaultFileRecord>[];
+        final externalGone = <VaultFileRecord>[];
+        for (final row in vanished.values) {
+          if (echo.consumeIfEcho(row.osRelPath, diskSha256: null)) {
+            echoGone.add(row);
+          } else if (alreadyPending.contains(row.fileId)) {
+            stillPending.add(row.fileId);
+          } else {
+            externalGone.add(row);
+          }
+        }
+        final bulk =
+            externalGone.length > config.bulkDeleteAbsoluteThreshold ||
+            externalGone.length >
+                config.bulkDeleteRatioThreshold * activeBefore;
+        final at = clock();
+        for (final chunk in _chunks(echoGone)) {
+          if (!isVaultAlive()) {
+            pass.unavailable = true;
+            break;
+          }
+          runWriteTx<void>((_) {
+            for (final row in chunk) {
+              if (_stillGone(row)) {
+                index.markDeleted(row.fileId, at: at);
+              }
+            }
+          });
+          await _yield();
+        }
+        if (!pass.unavailable && externalGone.isNotEmpty) {
+          if (bulk) {
+            final batchId = generateUuidV7();
+            final detectedAt = at.toUtc().toIso8601String();
+            var count = 0;
+            for (final chunk in _chunks(externalGone)) {
+              if (!isVaultAlive()) {
+                pass.unavailable = true;
+                break;
+              }
+              runWriteTx<void>((txDb) {
+                for (final row in chunk) {
+                  if (!_stillGone(row)) {
+                    continue;
+                  }
+                  txDb.execute(
+                    'INSERT INTO pending_external_deletes '
+                    '(file_id, batch_id, os_rel_path, detected_at) '
+                    'VALUES (?, ?, ?, ?) ON CONFLICT(file_id) DO NOTHING',
+                    <Object?>[row.fileId, batchId, row.osRelPath, detectedAt],
+                  );
+                  stillPending.add(row.fileId);
+                  count++;
+                }
+              });
+              await _yield();
+            }
+            if (count > 0) {
+              pass.pendingDeleteBatchId = batchId;
+              pass.pendingDeleteCount = count;
+            }
+          } else {
+            for (final chunk in _chunks(externalGone)) {
+              if (!isVaultAlive()) {
+                pass.unavailable = true;
+                break;
+              }
+              runWriteTx<void>((_) {
+                for (final row in chunk) {
+                  if (_stillGone(row)) {
+                    index.markDeleted(row.fileId, at: at);
+                    pass.deleted++;
+                  }
+                }
+              });
+              await _yield();
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Pending rows whose file is present again are no longer pending.
+    if (!pass.unavailable) {
+      final pending = _pendingIds();
+      if (pending.isNotEmpty) {
+        final resolved = fullPass
+            ? pending.where((id) => !stillPending.contains(id))
+            : pending.where(presentIds.contains);
+        final ids = resolved.toList(growable: false);
+        if (ids.isNotEmpty) {
+          runWriteTx<void>((txDb) => _deletePending(txDb, ids));
+        }
+      }
+    }
+  }
+
+  VaultFileRecord? _pickMovePartner(
+    _DiskEntry entry,
+    String sha256,
+    Map<String, List<VaultFileRecord>> vanishedBySignature,
+    Set<String> claimed,
+    Map<String, _DiskEntry> disk,
+    List<String> protectedDirs, {
+    required bool fullPass,
+  }) {
+    final name = p.posix.basename(entry.osRelPath);
+    VaultFileRecord? choose(Iterable<VaultFileRecord> candidates) {
+      VaultFileRecord? first;
+      for (final row in candidates) {
+        if (claimed.contains(row.fileId)) {
+          continue;
+        }
+        if (p.posix.basename(row.osRelPath) == name) {
+          return row;
+        }
+        first ??= row;
+      }
+      return first;
+    }
+
+    final local = choose(
+      vanishedBySignature[_signature(entry.size, sha256)] ??
+          const <VaultFileRecord>[],
+    );
+    if (local != null || fullPass) {
+      return local;
+    }
+    // Incremental pass: the DELETE half of a cross-directory move may sit in
+    // another batch (or was lost); any active row with this content whose
+    // file no longer exists is the same file.
+    return choose(
+      index
+          .bySizeAndSha(entry.size, sha256)
+          .where(
+            (row) =>
+                !row.isDeleted &&
+                row.osRelPath != entry.osRelPath &&
+                !disk.containsKey(row.osRelPath) &&
+                !_isUnderAny(row.osRelPath, protectedDirs) &&
+                _stillGone(row),
+          ),
+    );
+  }
+
+  Future<void> _recordExternalVersion(
+    String fileId,
+    String osRelPath,
+    _Hashed hashed,
+  ) async {
+    final kind = VaultFileKind.fromExtension(vaultFileExtension(osRelPath));
+    if (!kind.isTextual) {
+      history.recordBinaryVersion(
+        fileId: fileId,
+        sha256: hashed.sha256,
+        byteSize: hashed.size,
+        origin: RevisionOrigin.external,
+        seenAt: clock(),
+      );
+      return;
+    }
+    var bytes = hashed.bytes;
+    if (bytes == null) {
+      bytes = await _readBytes(osRelPath);
+      // Changed again since hashing: the next pass records that version.
+      if (bytes == null || sha256OfBytes(bytes) != hashed.sha256) {
+        return;
+      }
+    }
+    await history.recordTextVersion(
+      fileId: fileId,
+      bytes: bytes,
+      origin: RevisionOrigin.external,
+      sha256: hashed.sha256,
+      seenAt: clock(),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Disk helpers
+  // ---------------------------------------------------------------------------
+
+  Future<_HashOutcome> _hash(_DiskEntry entry) async {
+    final path = _ioPath(_absOf(entry.osRelPath));
+    final file = File(path);
+    final textual = VaultFileKind.fromExtension(
+      vaultFileExtension(entry.osRelPath),
+    ).isTextual;
+    final delays = config.lockedFileRetryDelays;
+    for (var attempt = 0; ; attempt++) {
+      try {
+        if (textual && entry.size <= _retainTextBytesLimit) {
+          final bytes = file.readAsBytesSync();
+          return _Hashed(sha256OfBytes(bytes), bytes.length, bytes);
+        }
+        final buffer = _hashBuffer ??= Uint8List(fileHashBufferSize);
+        return _Hashed(
+          sha256OfFileSync(file, buffer: buffer),
+          entry.size,
+          null,
+        );
+      } on FileSystemException catch (error) {
+        if (_entityType(path) == FileSystemEntityType.notFound) {
+          return const _HashMissing();
+        }
+        if (!_isRetryableLock(error) || attempt >= delays.length) {
+          return const _HashLocked();
+        }
+        await Future<void>.delayed(delays[attempt]);
+      }
+    }
+  }
+
+  Future<Uint8List?> _readBytes(String osRelPath) async {
+    final file = File(_ioPath(_absOf(osRelPath)));
+    final delays = config.lockedFileRetryDelays;
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return file.readAsBytesSync();
+      } on FileSystemException catch (error) {
+        if (!_isRetryableLock(error) || attempt >= delays.length) {
+          return null;
+        }
+        await Future<void>.delayed(delays[attempt]);
+      }
+    }
+  }
+
+  _DiskEntry? _statEntry(String osRelPath) {
+    try {
+      final stat = File(_ioPath(_absOf(osRelPath))).statSync();
+      if (stat.type != FileSystemEntityType.file) {
+        return null;
+      }
+      return _DiskEntry(
+        osRelPath,
+        stat.size,
+        stat.modified.millisecondsSinceEpoch,
+      );
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// Re-check right before tombstoning (a BLINK write may have recreated the
+  /// file while this pass awaited): the row is still active at the same path
+  /// and the path holds no indexable file. Files that still exist but are no
+  /// longer indexable (now hidden, inside a nested vault, behind a link) are
+  /// gone from the index's point of view.
+  bool _stillGone(VaultFileRecord row) {
+    final current = index.byId(row.fileId);
+    if (current == null ||
+        current.isDeleted ||
+        current.osRelPath != row.osRelPath) {
+      return false;
+    }
+    if (_typeOf(row.osRelPath) != FileSystemEntityType.file) {
+      return true;
+    }
+    if (_exactOnDiskRel(row.osRelPath, FileSystemEntityType.file) !=
+        row.osRelPath) {
+      return true;
+    }
+    return !_indexableNow(row.osRelPath);
+  }
+
+  /// Returns the real on-disk relative path when [rel] exists with no symlink
+  /// or junction in any segment, or `null` when missing / linked.
+  ///
+  /// On case-insensitive filesystems (Windows NTFS, default macOS APFS),
+  /// `stat('note.md')` succeeds even after a case-only rename to `Note.md`;
+  /// comparing the resolved trailing segments distinguishes the two.
+  String? _exactOnDiskRel(String rel, FileSystemEntityType type) {
+    final segments = rel.split('/');
+    for (var i = 1; i < segments.length; i++) {
+      final ancestor = segments.sublist(0, i).join('/');
+      if (_typeOf(ancestor) != FileSystemEntityType.directory) {
+        return null;
+      }
+    }
+    if (!Platform.isWindows && !Platform.isMacOS) {
+      return rel;
+    }
+    try {
+      final abs = _ioPath(_absOf(rel));
+      final resolved = type == FileSystemEntityType.directory
+          ? Directory(abs).resolveSymbolicLinksSync()
+          : File(abs).resolveSymbolicLinksSync();
+      final parts = resolved
+          .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
+          .where((s) => s.isNotEmpty)
+          .toList(growable: false);
+      if (parts.length < segments.length) {
+        return rel;
+      }
+      return parts.sublist(parts.length - segments.length).join('/');
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  bool _indexableNow(String rel) {
+    if (!FileVaultLayout.shouldIndex(
+      rel,
+      includeHidden: config.includeHidden,
+    )) {
+      return false;
+    }
+    final segments = rel.split('/');
+    for (var i = 1; i < segments.length; i++) {
+      final dir = segments.sublist(0, i).join('/');
+      final dirAbs = _ioPath(_absOf(dir));
+      if (_entityType(dirAbs) != FileSystemEntityType.directory ||
+          _isNestedVaultDir(dirAbs)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  FileSystemEntityType _typeOf(String osRelPath) =>
+      _entityType(_ioPath(_absOf(osRelPath)));
+
+  String _absOf(String osRelPath) => _joinRel(_rootAbs, osRelPath);
+
+  bool _hasNestedAncestor(String rel, Map<String, bool> cache) {
+    final segments = rel.split('/');
+    for (var i = 1; i < segments.length; i++) {
+      final dir = segments.sublist(0, i).join('/');
+      final nested = cache.putIfAbsent(
+        dir,
+        () => _isNestedVaultDir(_ioPath(_absOf(dir))),
+      );
+      if (nested) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Set<String> _pendingIds() => db()
+      .select('SELECT file_id FROM pending_external_deletes')
+      .map((row) => row['file_id'] as String)
+      .toSet();
+
+  void _deletePending(Database txDb, Iterable<String> fileIds) {
+    for (final id in fileIds) {
+      txDb.execute(
+        'DELETE FROM pending_external_deletes WHERE file_id = ?',
+        <Object?>[id],
+      );
+    }
+  }
+
+  Iterable<List<T>> _chunks<T>(List<T> items) sync* {
+    final size = config.batchRows < 1 ? 1 : config.batchRows;
+    for (var start = 0; start < items.length; start += size) {
+      final end = start + size < items.length ? start + size : items.length;
+      yield items.sublist(start, end);
+    }
+  }
+
+  Future<void> _yield() => Future<void>.delayed(config.yieldInterval);
+
+  static String _signature(int size, String sha256) => '$size:$sha256';
+
+  static String _trim(String relPath) => relPath
+      .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
+      .where((s) => s.isNotEmpty)
+      .join('/');
+
+  static int _depth(String rel) => '/'.allMatches(rel).length;
+
+  static bool _isUnderAny(String rel, List<String> dirs) {
+    for (final dir in dirs) {
+      if (rel == dir || rel.startsWith('$dir/')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool _isRetryableLock(FileSystemException error) {
+    final code = error.osError?.errorCode;
+    if (Platform.isWindows) {
+      // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+      return code == 5 || code == 32 || code == 33;
+    }
+    // EACCES, EBUSY.
+    return code == 13 || code == 16;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Pass bookkeeping and disk walk (isolate-friendly: plain data only).
+// -----------------------------------------------------------------------------
+
+final class _PassCounters {
+  int added = 0;
+  int modified = 0;
+  int moved = 0;
+  int deleted = 0;
+  int unchanged = 0;
+  String? pendingDeleteBatchId;
+  int pendingDeleteCount = 0;
+  bool unavailable = false;
+  final Set<String> movedIds = <String>{};
+
+  ScanReport toReport(List<String> nested, Duration elapsed) => ScanReport(
+    added: added,
+    modified: modified,
+    moved: moved,
+    deleted: deleted,
+    unchanged: unchanged,
+    pendingDeleteBatchId: pendingDeleteBatchId,
+    pendingDeleteCount: pendingDeleteCount,
+    skippedNestedVaults: (nested.toSet().toList()..sort()),
+    vaultUnavailable: unavailable,
+    elapsed: elapsed,
+  );
+}
+
+sealed class _HashOutcome {
+  const _HashOutcome();
+}
+
+final class _Hashed extends _HashOutcome {
+  const _Hashed(this.sha256, this.size, this.bytes);
+
+  final String sha256;
+  final int size;
+
+  /// Retained bytes of small text files (history reuses them).
+  final Uint8List? bytes;
+}
+
+final class _HashMissing extends _HashOutcome {
+  const _HashMissing();
+}
+
+final class _HashLocked extends _HashOutcome {
+  const _HashLocked();
+}
+
+final class _DiskEntry {
+  const _DiskEntry(this.osRelPath, this.size, this.mtimeMs);
+
+  final String osRelPath;
+  final int size;
+  final int mtimeMs;
+}
+
+final class _WalkResult {
+  const _WalkResult({
+    required this.files,
+    required this.nestedVaults,
+    required this.unreadableDirs,
+    required this.startReadable,
+  });
+
+  final List<_DiskEntry> files;
+  final List<String> nestedVaults;
+  final List<String> unreadableDirs;
+
+  /// `false` when the start directory itself could not be listed.
+  final bool startReadable;
+}
+
+/// Runs [_walkTree] off the calling isolate (SPK-FV-02: pruned sync walk in a
+/// background isolate). Top-level so the closure captures only plain values.
+Future<_WalkResult> _walkInIsolate(
+  String rootAbs,
+  String startRel,
+  bool includeHidden,
+) => Isolate.run(() => _walkTree(rootAbs, startRel, includeHidden));
+
+/// Pruned, link-free walk below `rootAbs/startRel` (`INV-06`, `INV-12`).
+_WalkResult _walkTree(String rootAbs, String startRel, bool includeHidden) {
+  final files = <_DiskEntry>[];
+  final nested = <String>[];
+  final unreadable = <String>[];
+  var startReadable = true;
+  if (startRel.isNotEmpty &&
+      _isNestedVaultDir(_ioPath(_joinRel(rootAbs, startRel)))) {
+    return _WalkResult(
+      files: files,
+      nestedVaults: <String>[startRel],
+      unreadableDirs: unreadable,
+      startReadable: true,
+    );
+  }
+  final stack = <String>[startRel];
+  while (stack.isNotEmpty) {
+    final rel = stack.removeLast();
+    List<FileSystemEntity> children;
+    try {
+      children = Directory(_ioPath(_joinRel(rootAbs, rel)))
+          .listSync(followLinks: false);
+    } on FileSystemException {
+      if (rel == startRel) {
+        startReadable = false;
+      } else {
+        unreadable.add(rel);
+      }
+      continue;
+    }
+    for (final child in children) {
+      if (child is Link) {
+        continue;
+      }
+      final name = _lastSegment(child.path);
+      final childRel = rel.isEmpty ? name : '$rel/$name';
+      if (child is Directory) {
+        if (rel.isEmpty && name == FileVaultLayout.internalDirName) {
+          continue;
+        }
+        if (!includeHidden && FileVaultLayout.isHiddenName(name)) {
+          continue;
+        }
+        if (_isNestedVaultDir(child.path)) {
+          nested.add(childRel);
+          continue;
+        }
+        stack.add(childRel);
+      } else if (child is File) {
+        if (!FileVaultLayout.shouldIndex(
+          childRel,
+          includeHidden: includeHidden,
+        )) {
+          continue;
+        }
+        try {
+          final stat = child.statSync();
+          if (stat.type == FileSystemEntityType.file) {
+            files.add(
+              _DiskEntry(
+                childRel,
+                stat.size,
+                stat.modified.millisecondsSinceEpoch,
+              ),
+            );
+          }
+        } on FileSystemException {
+          // Vanished between list and stat: not indexed in this pass.
+        }
+      }
+    }
+  }
+  return _WalkResult(
+    files: files,
+    nestedVaults: nested,
+    unreadableDirs: unreadable,
+    startReadable: startReadable,
+  );
+}
+
+bool _isNestedVaultDir(String dirPath) => FileVaultMetaStore.probeSync(
+  File(p.join(dirPath, FileVaultLayout.vaultJsonFileName)),
+).marksVaultRoot;
+
+FileSystemEntityType _entityType(String path) {
+  try {
+    return FileSystemEntity.typeSync(path, followLinks: false);
+  } on FileSystemException {
+    return FileSystemEntityType.notFound;
+  }
+}
+
+String _joinRel(String rootAbs, String rel) {
+  if (rel.isEmpty) {
+    return rootAbs;
+  }
+  return p.joinAll(<String>[rootAbs, ...rel.split('/')]);
+}
+
+String _lastSegment(String path) {
+  final slash = Platform.isWindows
+      ? path.lastIndexOf(RegExp(r'[\\/]'))
+      : path.lastIndexOf('/');
+  return slash < 0 ? path : path.substring(slash + 1);
+}
+
+/// Windows deep paths (SPK-FV-04: `Directory.list` breaks near 258 chars)
+/// go through the `\\?\` extended-length form; walked names are taken from
+/// the last segment, so the prefix never reaches a relative path.
+String _ioPath(String absolutePath) {
+  if (!Platform.isWindows ||
+      absolutePath.length < 240 ||
+      absolutePath.startsWith(r'\\?\')) {
+    return absolutePath;
+  }
+  if (absolutePath.startsWith(r'\\')) {
+    return '\\\\?\\UNC\\${absolutePath.substring(2)}';
+  }
+  return '\\\\?\\$absolutePath';
 }
