@@ -160,6 +160,8 @@ DNS 解析后固定校验目标 IP：   按用户设置直连云端 OpenAI 兼�
 
 全部输入模态均在客户端离线先行采集并落盘本机 SQLite 与 `blobs/`，结构化解析全部运行在独立后台 Dart **`Isolate`** 中，绝不阻塞 UI 主线程帧率（`INV-02`、`INV-04`），亦无需任何外部 Python 解析服务（[DEC-023](../decisions.md#dec-023)）：
 
+> M5 文件即正本之后，下表中写入 `blobs/` 的原书、剪藏正文图片与快照改为数据文件夹中的真实文件（导入即复制进用户选择的文件夹），伴读阅读器作为 EPUB / PDF 的打开方式接入资源管理器，见[文件即正本设计](file-vault.md#openers)；M6 开工前按该设计核对本节存储细节。
+
 | 输入模态 | 端侧离线采集表现 | 纯 Dart 后台 `Isolate` 解析管线（`packages/blink_core`） | 落库正本与五端伴读形态 |
 | --- | --- | --- | --- |
 | **网页长文 URL**（M6） | 系统分享面板或粘贴链接秒存 `raw_sources(ingest_state='queued')`，可附随手批注 | 防 SSRF 抓取 → 基于 `package:html 0.15.7` 的 CJK 调优 Readability 抽正文 → 图片去重入 `blobs/` → `packages/blink_sanitizer` 净化为双轨 Block AST | `super_sliver_list` + `flutter_widget_from_html_core` 纯原生块阅读、合并单元格表格与图文离线复读、`ast_range`（`.runes`）零漂移边注 |
