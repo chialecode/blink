@@ -28,9 +28,10 @@
 | 流程、提 PR、审查、合并、与用户交流、依赖与每周维护 | [开发流程](docs/dev-rules/workflow.md#change-loop)、[高风险清单](docs/dev-rules/workflow.md#high-risk)、[审查口径](REVIEW.md) |
 | 工具链、双通道路径、两级门禁、安静测试、Git、CI 与发布 | [工程规则](docs/dev-rules/engineering.md#toolchain)、[门禁与安静测试](docs/dev-rules/engineering.md#gates)、[Git 与远端规则](docs/dev-rules/engineering.md#git-ci-release) |
 | 开源选型、许可证、原文层保护、纯 Dart HTML/CSS 净化与双表面 CSP、`#private` 四层隔离与公开内容卫生 | [来源与安全](docs/dev-rules/sources-and-safety.md#oss-policy)、[隐私与公开卫生](docs/dev-rules/sources-and-safety.md#privacy-hygiene)、[HTML/SVG 白名单红线](docs/dev-rules/sources-and-safety.md#html-sanitization-safety)、[纯 Dart 选型研究](docs/research/2026-11-22-pure-dart-pivot.md#overview) |
-| 产品定位、功能范围、非功能指标、阶段路线（`M1`～`M7`）与验收场景 | [需求定位](docs/requirements.md#product)、[功能范围](docs/requirements.md#scope)、[路线与验收](docs/delivery/roadmap.md#stages)、[有效决定](docs/decisions.md#product-decisions) |
+| 产品定位、功能范围、非功能指标、阶段路线（`M1`～`M8`）与验收场景 | [需求定位](docs/requirements.md#product)、[功能范围](docs/requirements.md#scope)、[路线与验收](docs/delivery/roadmap.md#stages)、[有效决定](docs/decisions.md#product-decisions) |
 | 纯 Dart 单仓拓扑、同步/IPC/CLI/MCP 契约、单文件夹便携库安全与系统不变量 | [系统架构](docs/design/architecture.md#topology)、[契约与目录](docs/design/architecture.md#contracts)、[存储与安全](docs/design/architecture.md#storage-security)、[不变量](docs/design/architecture.md#invariants) |
 | 原文层与派生层、BFM v1 与统一文档块 AST、双表面受控 HTML、直连/E2EE 同步与开放镜像 | [数据分层](docs/design/data-and-sync.md#layers)、[文档块 AST](docs/design/data-and-sync.md#document-ast)、[双表面受控 HTML](docs/design/data-and-sync.md#generative-html)、[离线同步与镜像](docs/design/data-and-sync.md#sync) |
+| 文件即正本数据文件夹、资源管理器首页、文件监视与版本历史、打开方式、文件级同步与迁移（M5） | [文件即正本设计](docs/design/file-vault.md#goals)、[界面：资源管理器首页](docs/ui.md#explorer)、[有效决定 DEC-037](docs/decisions.md#dec-037) |
 | 外置 AI（CLI/MCP/Skills）、可选内置直连 AI、`#private` 四层隐私边界与纯 Dart 伴读采集管线 | [双轨 AI 架构](docs/design/agent-and-reader.md#dual-speed-agent)、[隐私路由](docs/design/agent-and-reader.md#privacy-routing)、[阅读与采集管线](docs/design/agent-and-reader.md#reader-pipeline) |
 | 五端自适应布局、BFM v1 编辑器与中文排版、双表面受控 HTML 令牌与核心视图交互 | [界面布局](docs/ui.md#layout)、[视觉令牌](docs/ui.md#tokens)、[双表面 HTML 规范](docs/ui.md#semantic-html)、[核心视图](docs/ui.md#views) |
 | Windows 安装包、开发版自动安装、正式版更新与签名 | [工程规则：打包与安装](docs/dev-rules/engineering.md#packaging)、[开发版自动安装](docs/dev-rules/engineering.md#dev-install) |

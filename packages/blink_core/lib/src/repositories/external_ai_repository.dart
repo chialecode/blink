@@ -49,7 +49,7 @@ abstract interface class ExternalAiRepository {
     bool compileSurface2Refs = true,
   });
 
-  /// Derived-layer-only write (`ai_bfm_links`) for M3 verification & M6 MCP/CLI reuse (`INV-01`).
+  /// Derived-layer-only write (`ai_bfm_links`) for M3 verification & M7 MCP/CLI reuse (`INV-01`).
   Future<void> upsertBfmLinks(
     String srcType,
     String srcId,

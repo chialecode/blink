@@ -160,12 +160,14 @@ DNS 解析后固定校验目标 IP：   按用户设置直连云端 OpenAI 兼�
 
 全部输入模态均在客户端离线先行采集并落盘本机 SQLite 与 `blobs/`，结构化解析全部运行在独立后台 Dart **`Isolate`** 中，绝不阻塞 UI 主线程帧率（`INV-02`、`INV-04`），亦无需任何外部 Python 解析服务（[DEC-023](../decisions.md#dec-023)）：
 
+> M5 文件即正本之后，下表中写入 `blobs/` 的原书、剪藏正文图片与快照改为数据文件夹中的真实文件（导入即复制进用户选择的文件夹），伴读阅读器作为 EPUB / PDF 的打开方式接入资源管理器，见[文件即正本设计](file-vault.md#openers)；M6 开工前按该设计核对本节存储细节。
+
 | 输入模态 | 端侧离线采集表现 | 纯 Dart 后台 `Isolate` 解析管线（`packages/blink_core`） | 落库正本与五端伴读形态 |
 | --- | --- | --- | --- |
-| **网页长文 URL**（M5～M7） | 手机零切屏系统分享（`share_inbox/`）、桌面 MV3 扩展实时捕获或应用内粘贴，秒存 `raw_sources(ingest_state='queued')`，可附随手小记 | 纯 Dart 防 SSRF 抓取 + CJK Readability（或前端 MV3/WebView 实时 DOM 提取）→ 图片去重入 `blobs/` 并登记 `raw_source_blobs` → `packages/blink_sanitizer` 产出双轨 Block AST 与可选零 JS 离线快照 | `super_sliver_list` + `flutter_widget_from_html_core` 纯原生块阅读、可选 Surface 2 离线网页原貌查看、`ast_range`（`.runes`）零漂移边注 |
-| **重排 EPUB 电子书**（M5） | 选择本地 `.epub` 计算 `sha256` 入 `blobs/`，零等待建档 | `archive 4.6.0` 安全解压（防 Zip-Slip/Zip-Bomb）→ `xml 7.1.0` 读 OPF/NCX/Nav → `html 0.15.7` + `packages/blink_sanitizer` 逐章转双轨 Block AST | 五端像素级一致纯原生虚拟滚动阅读器、目录跳章、跨段划词与锚定伴读 |
-| **PDF 文献与书籍**（M5） | 本地立即用 `pdfrx 3.1.0` 打开阅读与划词高亮 | 无 UI 依赖的 `pdfrx_engine 0.9.6` 提取目录大纲、封面缩略图与逐页文本入 `index/fts.db`；扫描无字页诚实标 `missing_ocr` | 五端 `pdfrx` 原生分瓦硬件加速缩放、`pdf_bbox` 归一化矩形高亮、双栏/半屏边注与按需缓存释放 |
-| **语音闪念与纸质书页拍照**（M7） | `record 6.2.x` 按住说话离线直录 Opus/AAC；相机拍书页配语音感悟，0ms 入时间流 | 原件字节按 `sha256` 永久只读存入 `blobs/`；转写原稿（`verbatim_transcript_text`）、整理稿（`clean_transcript_md`）与书页 OCR 引文（`ocr_extracted_quote`）由外置 AI 经 CLI/MCP 或可选直连 API 写入派生表 `ai_entry_enrichments` | 离线立即可回放原声与查看原图；派生转写/引文就绪后无感呈现并支持一键对照原声与原图，绝不篡改原文层 |
+| **网页长文 URL**（M6～M8） | 手机零切屏系统分享（`share_inbox/`）、桌面 MV3 扩展实时捕获或应用内粘贴，秒存 `raw_sources(ingest_state='queued')`，可附随手小记 | 纯 Dart 防 SSRF 抓取 + CJK Readability（或前端 MV3/WebView 实时 DOM 提取）→ 图片去重入 `blobs/` 并登记 `raw_source_blobs` → `packages/blink_sanitizer` 产出双轨 Block AST 与可选零 JS 离线快照 | `super_sliver_list` + `flutter_widget_from_html_core` 纯原生块阅读、可选 Surface 2 离线网页原貌查看、`ast_range`（`.runes`）零漂移边注 |
+| **重排 EPUB 电子书**（M6） | 选择本地 `.epub` 计算 `sha256` 入 `blobs/`，零等待建档 | `archive 4.6.0` 安全解压（防 Zip-Slip/Zip-Bomb）→ `xml 7.1.0` 读 OPF/NCX/Nav → `html 0.15.7` + `packages/blink_sanitizer` 逐章转双轨 Block AST | 五端像素级一致纯原生虚拟滚动阅读器、目录跳章、跨段划词与锚定伴读 |
+| **PDF 文献与书籍**（M6） | 本地立即用 `pdfrx 3.1.0` 打开阅读与划词高亮 | 无 UI 依赖的 `pdfrx_engine 0.9.6` 提取目录大纲、封面缩略图与逐页文本入 `index/fts.db`；扫描无字页诚实标 `missing_ocr` | 五端 `pdfrx` 原生分瓦硬件加速缩放、`pdf_bbox` 归一化矩形高亮、双栏/半屏边注与按需缓存释放 |
+| **语音闪念与纸质书页拍照**（M8） | `record 6.2.x` 按住说话离线直录 Opus/AAC；相机拍书页配语音感悟，0ms 入时间流 | 原件字节按 `sha256` 永久只读存入 `blobs/`；转写原稿（`verbatim_transcript_text`）、整理稿（`clean_transcript_md`）与书页 OCR 引文（`ocr_extracted_quote`）由外置 AI 经 CLI/MCP 或可选直连 API 写入派生表 `ai_entry_enrichments` | 离线立即可回放原声与查看原图；派生转写/引文就绪后无感呈现并支持一键对照原声与原图，绝不篡改原文层 |
 
 <a id="web-clipping"></a>
 ### 3.1 网页长文剪藏管线（双层存档 + 桌面 MV3 扩展 + 手机四层捕获）
@@ -174,8 +176,8 @@ DNS 解析后固定校验目标 IP：   按用户设置直连云端 OpenAI 兼�
 
 1. **双层存档形态（`INV-01`、`INV-13`）**：采用“不可变离线视觉快照 + 派生清晰块级 AST”双层模型。可选整页离线快照剥离脚本、将图片全部重写为内容寻址 `blink-blob://<sha256>`（消除 Base64 膨胀与外链失效）并经 `SanitizeProfile.webSnapshot` 净化后存入 `blobs/`（由 `raw_sources.file_blob_sha256` 指向）；清晰阅读层存入 `raw_source_chapters`（`ch-001`、`ast_version: 1`）服务于五端原生阅读、`.runes` 批注、CJK FTS5 与开放镜像，所有正文与快照图片统一登记 `raw_source_blobs` 防 GC 误删并受 `#private` 云中继过滤保护（`INV-03`）。
 2. **纯 Dart 后台 `Isolate` 抓取与防 SSRF（全端基础）**：剪藏专用 HTTP 适配器在首次连接与每次重定向前（最多 5 跳、响应上限 15 MiB、仅放行 `https://` 与 `http://`）校验解析 IP，硬拒回环（`127.0.0.0/8`、`::1`）、RFC1918 私网、链路本地（`169.254.0.0/16`、`fe80::/10`）与 Tailscale（`100.64.0.0/10`）网段并锁定已验 IP 防 DNS 重绑定；绝不读取系统浏览器 Cookie 库。在后台 `Isolate` 中完成国内分享短链展开清洗（覆盖 `xhslink.(com|cn)`、`b23.tv` 并保留原始 `raw_share_text`）、基于 `package:html 0.15.7` 的 CJK 调优 Readability 与防盗链图片魔数校验本地化（含微信 `data-src` / `mmbiz.qpic.cn` 规范 `Referer` 拉取），经 `packages/blink_sanitizer` 生成双轨 Block AST。
-3. **电脑端 MV3 浏览器扩展与 `blink clip ingest-native`（M6）**：共享扩展包 `packages/blink_clipper_web`（宽松许可：`defuddle` MIT + `@mozilla/readability` Apache-2.0 + 自研 Apache-2.0 快照内联器）在用户已登录、已水合的实时标签页捕获 DOM、CSSOM 与防盗链原图（SW 临时作用域 DNR `Referer` + SHA-256 去重），经 Native Messaging 四步分块协议调用 `blink clip ingest-native` 落盘，复用 `ipc.json` 在线刷新与冷 WAL 写入双模路径，规避 Chrome Local Network Access 回环拦截（[电脑端细化方案](../research/2026-11-28-web-clipper-and-share.md#desktop-clipper)）。
-4. **手机端四层捕获、内置浏览器与诚实降级（M5/M7、`INV-11`、`INV-03`）**：
+3. **电脑端 MV3 浏览器扩展与 `blink clip ingest-native`（M7）**：共享扩展包 `packages/blink_clipper_web`（宽松许可：`defuddle` MIT + `@mozilla/readability` Apache-2.0 + 自研 Apache-2.0 快照内联器）在用户已登录、已水合的实时标签页捕获 DOM、CSSOM 与防盗链原图（SW 临时作用域 DNR `Referer` + SHA-256 去重），经 Native Messaging 四步分块协议调用 `blink clip ingest-native` 落盘，复用 `ipc.json` 在线刷新与冷 WAL 写入双模路径，规避 Chrome Local Network Access 回环拦截（[电脑端细化方案](../research/2026-11-28-web-clipper-and-share.md#desktop-clipper)）。
+4. **手机端四层捕获、内置浏览器与诚实降级（M6/M8、`INV-11`、`INV-03`）**：
    - **Tier 0（`<10ms` 零切屏秒存）**：Android 零额外插件透明 Kotlin `ShareReceiverActivity`（`ACTION_SEND`/`ACTION_PROCESS_TEXT`/`EXTRA_STREAM`）与 iOS 原生 Swift Share Extension（不启 Flutter 引擎、严守 ~120 MiB 内存红线）原子落盘各自隔离的 `share_inbox/`；
    - **Tier 1（分享/点击即抓实时 DOM）**：iOS 打包共享 TS 核心的 **iOS Safari Web Extension（`.appex`）** + Share Extension `NSExtensionJavaScriptPreprocessingFile` / `.webarchive`，Android 接收 Chrome 离线 `.mhtml`；
    - **Tier 2（端侧静默抓取）**：后台 `WorkManager`/Isolate 仅跑纯 Dart 防 SSRF HTTP；纯 CSR/SPA 由前台活跃态受控 `HeadlessInAppWebView`（`flutter_inappwebview 6.1.5`，10–15s 硬超时 + 强制 `.dispose()`）渲染提取，**并在加载前与 `shouldOverrideUrlLoading` / `shouldInterceptRequest` 补齐 WebView 层 SSRF 与 Scheme 拦截**（硬拒 `file://`/`content://`/回环/私网 IP，防恶意分享链接探测本机同步与 IPC 端口）；
@@ -193,7 +195,7 @@ DNS 解析后固定校验目标 IP：   按用户设置直连云端 OpenAI 兼�
 2. **扫描版无文本层诚实降级与外部回填（`INV-11`）**：当 `PdfPage.loadText()` 在整页位图 PDF 上提取有效字符低于阈值时，诚实将页面索引状态标为 `text_layer = "missing_ocr"`。用户无需等待即可直接在 `pdfrx` 上拉框高亮与写边注；后续可通过外置 OCR 工具经 `blink` CLI/MCP 将识别文字写入派生层恢复全文检索，而不修改原始 PDF 文件。
 3. **按需缓存回收（`INV-12`）**：移动端在存储紧张时可一键释放未置顶大体积书籍的本地 `blobs/` 副本，书目元数据与全部历史批注仍 100% 离线可读；再次点击阅读时经 M4 同步通道按 `Range` 断点重新拉取原件并原位恢复全部高亮。
 
-### 3.4 语音闪念与纸质书页拍照采集管线（M7）
+### 3.4 语音闪念与纸质书页拍照采集管线（M8）
 
 1. **离线零等待采集**：移动端按住说话与桌面端录音通过 `record 6.2.x`（BSD-3-Clause）直录单声道 16kHz/24kHz Opus/AAC 音频（每分钟约 200～400 KiB），松手瞬间校验 `sha256` 写入 `blobs/` 并 0ms 创建 `raw_entries(entry_kind = "voice_note")`；拍摄实体纸质书页（可同时附语音感悟）同理原图直存 `blobs/` 并生成 `photo_note` 关联至书库 `book_record`。
 2. **派生层转写与 OCR 开放回填槽**：核心五端应用不捆绑数百 MB 的本地语音/OCR 权重，而是为语音与书页在派生表 `ai_entry_enrichments` 中预留标准字段（`verbatim_transcript_text`、`clean_transcript_md`、`ocr_extracted_quote`）：

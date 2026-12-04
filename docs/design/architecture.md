@@ -12,7 +12,7 @@ BLINK 采用**“纯 Flutter/Dart 五端自包含本地优先应用 + 单文件�
 - **统一混合多端同步（`SyncTransport`，M4 已落地，[DEC-032](../decisions.md#dec-032)）**：
   1. **直连高速同步（`DirectShelfTransport`）**：桌面端内嵌纯 Dart `shelf` HTTP/SSE 同步服务，通过局域网纯 Dart `mdns_dart`（MIT，零传递依赖）自动发现优先高速直连，离家后无缝回退 Tailscale / Headscale（WireGuard，`100.64.0.0/10`）虚拟私网；若需 24/7 无头节点，可直接将同一套 `packages/blink_cli` 以 `dart build cli` 编译为单一原生目录包运行 `blink sync serve` 挂载便携库；
   2. **端到端加密异步中继（`EncryptedRelayTransport`）**：当主力电脑休眠时，支持经纯 Dart WebDAV 或 S3（SigV4）兼容存储同步不可变、按设备分前缀的追加式密文 OpLog 段与去重密文附件（客户端 `cryptography` `XChaCha20-Poly1305` 强制 E2EE，远端零明文，且默认开启“禁止经云中继同步 `#private`”）。
-- **双轨无服务端 AI 扩展（M6 交付）**：
+- **双轨无服务端 AI 扩展（M7 交付）**：
   1. **Track 1 外置 AI 主轨（CLI / MCP Server / `agentskills.io` Skills）**：由统一原生捆绑包 `packages/blink_cli`（`dart build cli` + `mcp_dart`）对外提供命令行、MCP Stdio 与回环 Streamable HTTP 接口；桌面运行态经 OS 运行目录 `0600` 令牌 `ipc.json` 向桌面回环端点提交衍生写入（毫秒级驱动 `drift.watch()` 刷新 UI 并分配单调 `seq_id`），桌面关闭态经 `BEGIN IMMEDIATE` WAL 冷写落库；默认强制 `--scope normal_only`；
   2. **Track 2 可选内置直连 OpenAI 兼容客户端（`OpenAiCompatClient`）**：在 `packages/blink_core` 基于既有 `dio` 预留轻量 `/v1/chat/completions` SSE 客户端，不依赖任何 BLINK 服务端即可从五端直连外部云 API、本地 `Ollama /v1` 或通用 AI 网关，按 `normal` / `private_local` 分流配置严格守卫 `#private`（`INV-03`）。
 
@@ -73,11 +73,11 @@ blink/
 │   ├── package.py                     # Windows 双通道打包、--install 静默更新本机 blink-dev 与 --rehearsal 演练（已实现；--cli 待实现）
 │   └── test_*.py                      # 上述门禁、依赖与打包脚本的零依赖 unittest 回归测试（已实现）
 ├── packages/
-│   ├── blink_sanitizer/               # 纯 Dart HTML5/SVG + W3C CSS Syntax L3 净化与诊断包（M3 核心已实现 / M6 完整）
-│   ├── blink_core/                    # 纯 Dart 唯一核心与契约包：sqlite3 WAL、BFM v1、CJK FTS5、BlobStore、Mirror、M4 因果同步/直连/E2EE 中继（M3～M4 已实现；文档解析 M5 待实现）
-│   ├── blink_cli/                     # 统一原生 CLI / 无头同步 (blink sync serve，M4 已实现) / 剪藏桥接 (blink clip ingest-native) 与 MCP Server（M6 待实现），由 dart build cli 捆绑 libsqlite3
-│   ├── blink_skills/                  # agentskills.io 规范的 5 项标准 SKILL.md、manifest.json 与多客户端一键安装/导出器（M6）
-│   └── blink_clipper_web/             # 共享 TypeScript MV3 浏览器扩展与 macOS/iOS Safari .appex 捕获核心（M6/M7，独立于纯 Dart 包 INV-02）
+│   ├── blink_sanitizer/               # 纯 Dart HTML5/SVG + W3C CSS Syntax L3 净化与诊断包（M3 核心已实现 / M7 完整）
+│   ├── blink_core/                    # 纯 Dart 唯一核心与契约包：sqlite3 WAL、BFM v1、CJK FTS5、BlobStore、Mirror、M4 因果同步/直连/E2EE 中继（M3～M4 已实现；文档解析 M6 待实现）
+│   ├── blink_cli/                     # 统一原生 CLI / 无头同步 (blink sync serve，M4 已实现) / 剪藏桥接 (blink clip ingest-native) 与 MCP Server（M7 待实现），由 dart build cli 捆绑 libsqlite3
+│   ├── blink_skills/                  # agentskills.io 规范的 5 项标准 SKILL.md、manifest.json 与多客户端一键安装/导出器（M7）
+│   └── blink_clipper_web/             # 共享 TypeScript MV3 浏览器扩展与 macOS/iOS Safari .appex 捕获核心（M7/M8，独立于纯 Dart 包 INV-02）
 └── apps/
     └── blink_client/                  # 五端 Flutter 本地优先应用（Windows + Android 工作区、OS 原生密钥库与 M4 同步/冲突界面已实现；伴读、AI 与其余三端待实现）
         ├── pubspec.yaml
@@ -105,7 +105,7 @@ blink/
 | **桌面回环 IPC 端点（本地派生写入）**<br>`POST http://127.0.0.1:<port>/ipc/v1/*`（含 `/ipc/v1/derived/*` 与显式启用的 `/ipc/v1/capture`） | 严格绑定 `127.0.0.1` 随机端口；每次桌面启动生成随机高熵令牌写入 OS 运行目录 `0600` 的 `ipc.json`（不在 `<BLINK_VAULT_DIR>` 内），请求须携带 `X-Blink-IPC-Token` 且硬性拒绝任何带 HTTP `Origin` 头的跨源请求 | 仅暴露 `ExternalAiRepository` 派生写入（`ai_*`）、校验动作及显式启用的只增收件箱采集；单事务 `BEGIN IMMEDIATE` 写入并分配 `seq_id`、实时刷新 UI | 桌面未运行时，`packages/blink_cli` 自动切换冷库 WAL `BEGIN IMMEDIATE` 直写路径，行为与安全校验 100% 一致 |
 | **外置 AI CLI 与 MCP Server（`packages/blink_cli`）**<br>Stdio & `POST http://127.0.0.1:<port>/mcp`（Streamable HTTP） | 默认硬锁定 `--scope normal_only`（查询 `v_normal_*` 视图与 `fts_normal`）；`local_with_private` 须经用户显式开启 + OS 密钥库独立令牌 + 本地回环三道门控 | 对 `raw_*` 严格只读（`blink_capture_entry` 仅在 `--allow-capture` 显式开启时允许只增不改）；写入 HTML 必经 `packages/blink_sanitizer` 净化与 `<blink-ref>` 校验，失败返回结构化诊断码供 AI 自修 | `normal_only` 模式下查询私密 ID 统一返回不透明 `not_found`，防止存在性侧信道探测（`INV-03`） |
 | **可选内置直连 OpenAI 兼容接口（`OpenAiCompatClient`）**<br>`POST <BaseURL>/v1/chat/completions`（SSE） | 客户端 `dio` 直接请求外部 API、内网 `Ollama /v1` 或通用网关；API Key 仅存单机 OS 密钥库 | 按 `normal` 与 `private_local` 两套独立端点画像分流；对话总结仅生成 `ai_*` 卡片或经用户确认的新建 `raw_entries` | `#private` 请求若未配置合规局域网/回环 `private_local` 端点，立即闭锁返回 `privacy_blocked`，绝不回退云端 |
-| **桌面浏览器扩展 Native Messaging 与移动端分享队列（M5～M7）**<br>`blink clip ingest-native` / `share_inbox/` | 桌面端走 OS 标准管道注册双通道无连字符主机名 `io.github.chialecode.blink` 与 `io.github.chialecode.blink_dev`（`INV-06`；Windows 集成 `blink.nsi` HKCU 零管理员注册，macOS Safari 用 `.appex`，零 Chrome LNA 与 `ipc.json` `Origin` 冲突；Linux Flatpak 可选独立隔离回环 HTTP 兜底）；移动端经各自隔离目录原子落盘（Android 透明 `ShareReceiverActivity` 写 `<filesDir>/<channel>/share_inbox/`，iOS Swift Share Extension / Safari `.appex` 写 App Group `group.io.github.chialecode.blink[.dev]`） | 桌面四步分块协议（`clip.begin`/`clip.need_blobs`/`clip.blob_chunk`/`clip.commit`）按 `SHA-256` 去重传图，复用 `blink_cli` 在线 `ipc.json` 与离线冷 WAL 双模写入；仅创建或升级 `raw_sources`/`raw_source_chapters`/`raw_source_blobs`，绝不覆写手写 `raw_entries`/`raw_annotations`（`INV-01`） | 桌面 GUI 关闭时仍可直接写 WAL 落盘（无需常驻同步助手）；移动端 `<10ms` 不切屏落盘队列，断网与登录墙均不丢链接（细化见[剪藏桥接与移动协议](../research/2026-11-28-web-clipper-and-share.md#desktop-clipper)） |
+| **桌面浏览器扩展 Native Messaging 与移动端分享队列（M6～M8）**<br>`blink clip ingest-native` / `share_inbox/` | 桌面端走 OS 标准管道注册双通道无连字符主机名 `io.github.chialecode.blink` 与 `io.github.chialecode.blink_dev`（`INV-06`；Windows 集成 `blink.nsi` HKCU 零管理员注册，macOS Safari 用 `.appex`，零 Chrome LNA 与 `ipc.json` `Origin` 冲突；Linux Flatpak 可选独立隔离回环 HTTP 兜底）；移动端经各自隔离目录原子落盘（Android 透明 `ShareReceiverActivity` 写 `<filesDir>/<channel>/share_inbox/`，iOS Swift Share Extension / Safari `.appex` 写 App Group `group.io.github.chialecode.blink[.dev]`） | 桌面四步分块协议（`clip.begin`/`clip.need_blobs`/`clip.blob_chunk`/`clip.commit`）按 `SHA-256` 去重传图，复用 `blink_cli` 在线 `ipc.json` 与离线冷 WAL 双模写入；仅创建或升级 `raw_sources`/`raw_source_chapters`/`raw_source_blobs`，绝不覆写手写 `raw_entries`/`raw_annotations`（`INV-01`） | 桌面 GUI 关闭时仍可直接写 WAL 落盘（无需常驻同步助手）；移动端 `<10ms` 不切屏落盘队列，断网与登录墙均不丢链接（细化见[剪藏桥接与移动协议](../research/2026-11-28-web-clipper-and-share.md#desktop-clipper)）；M5 文件即正本后，上述表与 `share_inbox/` 的落点在 M6 开工时按[文件即正本设计](file-vault.md#goals)重新确认 |
 
 ### 3.2 统一错误分类（Error Taxonomy）
 
@@ -123,6 +123,8 @@ blink/
 
 <a id="storage-security"></a>
 ## 4. 双通道存储路径、单文件夹便携库与密钥隔离
+
+M5 起数据文件夹改为文件即正本布局（内部数据收进 `.blink/`，`mirror/` 与 `blobs/` 退役），通道锁与密钥隔离规则不变，见[文件即正本设计](file-vault.md#layout)。
 
 ### 4.1 五端与无头模式 `blink` / `blink-dev` 物理隔离（`INV-06`）
 
@@ -189,3 +191,5 @@ blink/
 | <a id="inv-11"></a>`INV-11` | **诚实状态与错误暴露（Honest State & Error Reporting）**：离线待传、直连对端休眠（`peer_asleep`）、扫描页待识别（`missing_ocr`）、反爬受阻、Linux 缺少 WebKitGTK 降级 Surface 1、隐私阻断（`privacy_blocked`）与磁盘空间不足须以独立枚举如实呈现，绝不将失败伪装为“无内容”或“已完成”。 |
 | <a id="inv-12"></a>`INV-12` | **仅操作自有登记文件（Owned-File-Only Cleanup & Patching）**：端侧媒体缓存淘汰、桌面开放镜像更新、`blink skills` 目录安装卸载与一键 MCP 配置合并只允许读写自身清单登记或明确声明的 `"blink"` / `"blink-dev"` 条目（改写外部配置前自动留存 `.blink-bak`），严禁无白名单递归删除或破坏用户外部配置。 |
 | <a id="inv-13"></a>`INV-13` | **纯 Dart 净化、双表面沙盒与主题令牌硬契约（Pure-Dart Sanitization, Two-Tier Sandbox & Theme Binding）**：手写原文层采用 BFM v1（除 `<details>`/`<summary>` 外原生 HTML 一律转义）；所有外部阅读块 `html_sanitized` 与 AI 派生 `view_html` / `artifact_html` 落库及渲染前必经纯 Dart `packages/blink_sanitizer`（`package:html` HTML5 重建 + W3C CSS Syntax L3 词法器）白名单净化，物理阻断 `<script>`、`<iframe>`、`<foreignObject>`、`on*` 事件、CSS `url(...)`/转义绕过、外部网络资源及硬编码色值；Surface 1 由纯 Flutter 原生组件树高速渲染，Surface 2 在按需零脚本离线 CSP 沙盒视图中渲染且强制绑定宿主 Day/Sepia/Dark `var(--blink-*)` 语义令牌。 |
+
+**M5 文件即正本后的含义（待实现）**：`INV-01` 的原文层变为数据文件夹内 `.blink/` 以外的用户文件，BLINK 自身流程只在用户操作、同步与一次性迁移时写入，外部程序的改写由文本版本历史保证可恢复；`INV-04` 先写草稿槽再原子落文件；`INV-07` 覆盖全部用户文件写入；`INV-09` 的可重建派生为 `.blink/index/`、`.blink/cache/` 与 `ai_*`；`INV-12` 扩展为文件索引、扫描、监视与同步只覆盖数据文件夹之内（导入只读取用户选中的外部文件），不跟随符号链接出库，遇到嵌套的其他数据文件夹即停止。完整契约见[文件即正本设计](file-vault.md#ai)与 [DEC-037](../decisions.md#dec-037)。
