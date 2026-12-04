@@ -55,9 +55,9 @@
 | --- | --- | --- | --- |
 | 小记 | 小记根目录（默认 `小记/`，可设置）下的 `.md` | 文件、小记、搜索 | 小记模式里是聊天气泡；在文件模式里用 Markdown 编辑器打开 |
 | 笔记 | 其余 `.md`、`.markdown`，以及 `.txt` | 文件、笔记、搜索 | 所见即所得 / 源代码编辑器（`.txt` 只用源代码模式） |
-| 图片 | `png`、`jpg`、`jpeg`、`gif`、`webp`、`bmp`；`svg`、`heic`、`avif` 视平台解码能力 | 文件、媒体 | 图片查看器 |
-| 视频 | `mp4`、`m4v`、`mov`、`webm`、`mkv` | 文件、媒体 | 视频播放器（依赖待查证，`SPK-FV-03`） |
-| 音频 | `mp3`、`m4a`、`aac`、`ogg`、`opus`、`wav`、`flac` | 文件、媒体 | 音频播放器（依赖待查证，`SPK-FV-03`） |
+| 图片 | `png`、`jpg`、`jpeg`、`gif`、`webp`、`bmp`；`svg` 内置净化渲染、`heic`/`avif` 复用平台回退，缺失时交系统默认程序（[SPK-FV-03](../research/2026-12-05-file-vault.md#spk-fv-03)、[DEC-038](../decisions.md#dec-038)） | 文件、媒体 | 图片查看器 |
+| 视频 | `mp4`、`m4v`、`mov`、`webm`、`mkv` | 文件、媒体 | 视频播放器（Win/Android/macOS/iOS 内置，Linux 与缺系统解码器交系统默认程序，见 [SPK-FV-03](../research/2026-12-05-file-vault.md#spk-fv-03)） |
+| 音频 | `mp3`、`m4a`、`aac`、`ogg`、`opus`、`wav`、`flac` | 文件、媒体 | 音频播放器（四端内置，Linux 与缺系统解码器交系统默认程序，见 [SPK-FV-03](../research/2026-12-05-file-vault.md#spk-fv-03)） |
 | 电子书与文档 | `epub`、`pdf` | 文件、书库（伴读阶段加入） | 伴读阅读器；阅读器上线前用系统默认程序打开 |
 | 其他 | 其余扩展名 | 文件 | 文件信息面板 + 系统默认程序 |
 
@@ -82,7 +82,7 @@
 - **`file_revisions`**：`file_id`、`sha256`、`byte_size`、`seen_at`、`origin`（`app` | `external` | `sync` | `migration`）、`device_id`。文本文件的每个内容版本存一份到 `.blink/history/`（内容寻址去重）；二进制文件只记哈希、大小与时间，不复制内容。
 - **从 Markdown 派生**：标签、`#private`、链接边（`file_links`）、待办、标题大纲与 `fts_normal` / `fts_private`，全部可从文件重建。待办的“今日聚焦日期”这类不在正文里的规划信息，按待办指纹（`file_id` + 规范化清单文本 + 同文同序号）挂在数据库里，正文改动导致指纹变化时退回未规划状态，不影响正文。
 - **扫描与监视**：桌面端启动时全量对账（先比大小与修改时间，变化的才算哈希），运行中递归监视并 300 ms 防抖，窗口重新获得焦点时补扫；BLINK 自己写出的文件按预期哈希忽略回声事件。移动端数据文件夹在应用私有存储，只由 BLINK 与同步写入，不需要监视。
-- **性能目标**：`50,000` 个文件首扫在后台 `Isolate` 完成且不卡界面帧，目录树按需加载、长列表虚拟化（`SPK-FV-02` 实测定阈值）。
+- **性能目标**：`50,000` 个文件首扫在后台 `Isolate` 完成且不卡界面帧，目录树按需加载、长列表虚拟化（实测阈值见 [SPK-FV-02](../research/2026-12-05-file-vault.md#spk-fv-02)）。
 
 <a id="links"></a>
 ## 5. 链接与附件
@@ -188,9 +188,9 @@
 | 打开方式 | 能力 | 依赖 |
 | --- | --- | --- |
 | Markdown 编辑器 | 现有所见即所得 / 源代码双模式编辑器 | 无新增 |
-| 图片查看器 | 适应窗口 / 原始大小、滚轮与触控缩放平移、同文件夹上一张 / 下一张、仅视图旋转、复制图片、尺寸与大小信息 | Flutter 内置解码 + `InteractiveViewer`；SVG、HEIC、AVIF 支持随 `SPK-FV-03` 确认 |
-| 视频播放器 | 播放暂停、进度、音量、倍速、全屏、同文件夹连播 | 待六维查证（`SPK-FV-03`） |
-| 音频播放器 | 播放条、倍速、与笔记中 `@t[mm:ss]` 联动跳转 | 待六维查证（`SPK-FV-03`） |
+| 图片查看器 | 适应窗口 / 原始大小、滚轮与触控缩放平移、同文件夹上一张 / 下一张、仅视图旋转、复制图片、尺寸与大小信息 | Flutter 内置解码与平台回退（HEIC/AVIF）+ `InteractiveViewer` + `flutter_svg 2.5.1`（经 `standaloneSvg` 净化，见 [SPK-FV-03](../research/2026-12-05-file-vault.md#spk-fv-03)、[DEC-038](../decisions.md#dec-038)） |
+| 视频播放器 | 播放暂停、进度、音量、倍速、全屏、同文件夹连播 | `video_player 2.14.1` + `video_player_win 3.3.2`（封装于 `BlinkMediaController`，Linux 与缺解码器交系统默认程序，见 [DEC-038](../decisions.md#dec-038)） |
+| 音频播放器 | 播放条、倍速、与笔记中 `@t[mm:ss]` 联动跳转 | 复用 `BlinkMediaController`（预留全宽松 `just_audio` + `just_audio_windows` 替换槽，见 [SPK-FV-03](../research/2026-12-05-file-vault.md#spk-fv-03)） |
 | 伴读阅读器 | EPUB / PDF 阅读、高亮与边注 | 伴读阶段（`pdfrx` 等既定选型） |
 | 文件信息 | 类型、大小、修改时间、所在位置、“用系统默认程序打开”“在系统资源管理器中显示” | 无新增 |
 
@@ -199,12 +199,12 @@
 <a id="spikes"></a>
 ## 12. 开工前预研（SPK）
 
-结果写入 `docs/research/` 下带日期的研究记录（跟踪 [#68](https://github.com/chialecode/blink/issues/68)），再进入对应实现 issue：
+全部五项预研已完成并定案于[M5 文件即正本预研与六维选型研究（2026-12-05）](../research/2026-12-05-file-vault.md#overview)与 [DEC-038](../decisions.md#dec-038)（跟踪 [#68](https://github.com/chialecode/blink/issues/68)），作为 `#69`～`#76` 落地基线：
 
-| 编号 | 验证内容 |
+| 编号 | 验证内容与定案入口 |
 | --- | --- |
-| `SPK-FV-01` | 三端桌面递归文件监视（Windows、macOS、Linux 各自的系统机制与 Dart 封装能力差异）、事件风暴与网络盘降级、自身写入回声抑制 |
-| `SPK-FV-02` | `50,000` 个文件首扫与增量对账耗时、内存，目录树与媒体网格虚拟化帧率 |
-| `SPK-FV-03` | 视频与音频播放依赖六维查证（候选：官方 `video_player` 及其桌面端实现、随包携带原生播放库的方案——涉及 LGPL 时按[许可证红线](../dev-rules/sources-and-safety.md#license-boundary)专门登记或放弃、系统默认程序兜底）；SVG / HEIC / AVIF 解码 |
-| `SPK-FV-04` | 跨平台文件名与路径：Windows 保留名与长路径、macOS NFD、大小写不敏感判重、同步改名映射 |
-| `SPK-FV-05` | 迁移演练：合成 format 1 库（私密、回收站、附件、冲突副本、旧链接）→ format 2 → 逐项校验 → 回滚；提交阶段各点中断后前滚；旧版本打开已迁移数据文件夹必须拒绝且不改名、不新建库 |
+| [`SPK-FV-01`](../research/2026-12-05-file-vault.md#spk-fv-01) | 三端桌面递归文件监视（Windows、macOS、Linux 各自的系统机制与 Dart 封装能力差异）、事件风暴与网络盘降级、自身写入回声抑制 |
+| [`SPK-FV-02`](../research/2026-12-05-file-vault.md#spk-fv-02) | `50,000` 个文件首扫与增量对账耗时、内存，目录树与媒体网格虚拟化帧率 |
+| [`SPK-FV-03`](../research/2026-12-05-file-vault.md#spk-fv-03) | 视频与音频播放依赖六维查证与许可证红线审计、系统默认程序兜底；SVG / HEIC / AVIF 解码 |
+| [`SPK-FV-04`](../research/2026-12-05-file-vault.md#spk-fv-04) | 跨平台文件名与路径：Windows 保留名与长路径、macOS NFD、大小写不敏感判重、同步改名映射 |
+| [`SPK-FV-05`](../research/2026-12-05-file-vault.md#spk-fv-05) | 迁移演练：合成 format 1 库（私密、回收站、附件、冲突副本、旧链接）→ format 2 → 逐项校验 → 回滚；提交阶段各点中断后前滚；旧版本打开已迁移数据文件夹必须拒绝且不改名、不新建库 |
