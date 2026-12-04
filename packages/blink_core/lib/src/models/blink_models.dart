@@ -495,6 +495,7 @@ final class EditorDraft {
     required this.bodyMd,
     required this.entryKind,
     required this.privacyLocked,
+    this.privacyDowngradeIntent = false,
     List<String> imageBlobSha256s = const <String>[],
     required this.updatedAtUtc,
   }) : imageBlobSha256s = List<String>.unmodifiable(imageBlobSha256s);
@@ -503,6 +504,12 @@ final class EditorDraft {
   final String bodyMd;
   final EntryKind entryKind;
   final bool privacyLocked;
+
+  /// `true` only when the user explicitly turned privacy off in the UI while
+  /// editing an entry that was private (`DEC-034`). Restoring a draft without
+  /// this flag must never infer a downgrade: private wins (`INV-03`).
+  /// Ignored when [privacyLocked] is `true`.
+  final bool privacyDowngradeIntent;
   final List<String> imageBlobSha256s;
   final DateTime updatedAtUtc;
 
@@ -514,6 +521,7 @@ final class EditorDraft {
           bodyMd == other.bodyMd &&
           entryKind == other.entryKind &&
           privacyLocked == other.privacyLocked &&
+          privacyDowngradeIntent == other.privacyDowngradeIntent &&
           _stringListEquality.equals(
             imageBlobSha256s,
             other.imageBlobSha256s,
@@ -526,6 +534,7 @@ final class EditorDraft {
     bodyMd,
     entryKind,
     privacyLocked,
+    privacyDowngradeIntent,
     _stringListEquality.hash(imageBlobSha256s),
     updatedAtUtc.toUtc(),
   );

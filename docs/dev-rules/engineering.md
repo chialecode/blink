@@ -36,8 +36,8 @@
 
 | 命令 | 作用 | 状态 |
 | --- | --- | --- |
-| `python scripts/check_docs.py` | 零依赖检查必需文档布局、`CLAUDE.md` 单行引用、无 YAML 头（M6 起仅对 `packages/blink_skills/skills/**/SKILL.md` 豁免并做 Schema 校验）、相对链接与显式/标题锚点可达、禁止引用式链接、UTF-8 无 BOM 与 LF 行尾（仅 `.bat`/`.cmd` 允许 CRLF）、拦截本机绝对路径/敏感凭据/本机参考项目名与同级仓库名（自动跳过 Flutter Git 忽略的 `ephemeral`/`.symlinks`/`flutter_export_environment.sh`，覆盖 `.githooks/`、`.gitignore` 等无扩展名受控文本） | **已实现** |
-| `python -B scripts/test_check_docs.py` | 文档门禁自身的零依赖回归夹具（`unittest`，30 条，全部在系统临时目录构造正反例，不写工作区）：断链、缺锚点、引用式链接、YAML 头、BOM、CRLF、非 kebab-case、`CLAUDE.md` 契约、本机路径、Flutter 临时生成物豁免边界、密钥特征、禁止文件与参考/同级仓库名拦截 | **已实现** |
+| `python scripts/check_docs.py` | 零依赖检查必需文档布局、`CLAUDE.md` 单行引用、无 YAML 头（M6 起仅对 `packages/blink_skills/skills/**/SKILL.md` 豁免并做 Schema 校验）、相对链接与显式/标题锚点可达、禁止引用式链接、UTF-8 无 BOM 与 LF 行尾（仅 `.bat`/`.cmd` 允许 CRLF）、拦截本机绝对路径/敏感凭据/本机参考项目名与同级仓库名（参考索引、`reference/` 路径与含非字母字符的同级仓库名按严格词边界拦截；纯英文单词的同级仓库名只在软件/仓库/路径/项目提及的上下文中拦截，避免误伤普通变量名与技术短语；自动跳过 Flutter Git 忽略的 `ephemeral`/`.symlinks`/`flutter_export_environment.sh`，覆盖 `.githooks/`、`.gitignore` 等无扩展名受控文本） | **已实现** |
+| `python -B scripts/test_check_docs.py` | 文档门禁自身的零依赖回归夹具（`unittest`，52 条，全部在系统临时目录构造正反例，不写工作区）：断链、缺锚点、引用式链接、YAML 头、BOM、CRLF、非 kebab-case、`CLAUDE.md` 契约、本机路径、Flutter 临时生成物豁免边界、密钥特征、禁止文件与参考/同级仓库名拦截 | **已实现** |
 | `git config --local core.hooksPath .githooks` | 每个新克隆执行一次，启用 [`.githooks/pre-push`](../../.githooks/pre-push)：推送前运行 `python -B scripts/check.py --quick`。CI 上没有同级仓库与本机参考索引，参考名拦截只有在开发机上才有实际词表，因此本地 hook 是该项检查的主要执行点；hook 可被跳过，不能替代远端规则集 | **已实现** |
 | `git diff --check HEAD` | 检查受跟踪文件的尾随空白、行尾符与冲突标记（新增文件先 `git add`） | **已实现** |
 | `dart format --output=none --set-exit-if-changed .` | 全纯 Dart / Flutter 工作区（`apps/blink_client` 及后续 `packages/*`）统一代码格式校验 | **已实现** |

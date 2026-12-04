@@ -1411,8 +1411,35 @@ void main() {
           isNull,
         );
 
-        // P1 #2B (part 2): Restoring a saved draft (`privacyLocked: false`, `#private` stripped)
-        // for an existing private memo preserves explicit downgrade intent on Save!
+        // Stale-draft guard (INV-03, DEC-034): an unlocked draft that did NOT
+        // record explicit downgrade intent (e.g. saved before the memo became
+        // private via sync) must never downgrade the memo on Save.
+        await tester.runAsync(
+          () => fixture.vault.raw.saveDraft(
+            EditorDraft(
+              draftKey: 'entry:${m2.id}',
+              bodyMd: '过期草稿不应取消私密',
+              entryKind: EntryKind.blink,
+              privacyLocked: false,
+              updatedAtUtc: DateTime.now().toUtc(),
+            ),
+          ),
+        );
+        await tester.tap(find.byKey(Key('memo_bubble_${m2.id}')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(Key('memo_edit_${m2.id}')));
+        await _drainRealIo(tester);
+        await tester.tap(find.byKey(const Key('editor_submit_button')));
+        await _drainRealIo(tester);
+        final m2AfterStaleDraft = (await tester.runAsync(
+          () => fixture.vault.raw.getEntryById(m2.id),
+        ))!;
+        expect(m2AfterStaleDraft.isPrivate, isTrue);
+        expect(m2AfterStaleDraft.bodyMd, '过期草稿不应取消私密');
+
+        // P1 #2B (part 2): Restoring a saved draft that recorded the user's explicit
+        // downgrade intent (`privacyLocked: false`, `#private` stripped) for an existing
+        // private memo preserves that intent on Save.
         await tester.runAsync(
           () => fixture.vault.raw.saveDraft(
             EditorDraft(
@@ -1420,6 +1447,7 @@ void main() {
               bodyMd: '草稿取消私密测试',
               entryKind: EntryKind.blink,
               privacyLocked: false,
+              privacyDowngradeIntent: true,
               updatedAtUtc: DateTime.now().toUtc(),
             ),
           ),

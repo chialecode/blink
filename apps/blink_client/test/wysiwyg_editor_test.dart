@@ -923,6 +923,19 @@ void main() {
         );
         expect(find.byType(TextField), findsNothing);
 
+        // Permanent delete always asks first; cancelling keeps the note in trash.
+        await tester.tap(find.byKey(const Key('note_trash_purge_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('彻底删除这篇笔记？'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('trash_purge_cancel')));
+        await _drainIo(tester);
+        final stillTrashed = await tester.runAsync(
+          () =>
+              fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
+        );
+        expect(stillTrashed, isNotNull);
+        expect(stillTrashed!.isDeleted, isTrue);
+
         // Sidebar filter pills and new note button exist with expected keys.
         expect(find.byKey(const Key('new_note_button')), findsOneWidget);
         expect(find.byKey(const Key('notes_filter_all')), findsOneWidget);
@@ -939,6 +952,44 @@ void main() {
         expect(restored!.isDeleted, isFalse);
       },
     );
+
+    testWidgets('confirming permanent delete purges the trashed note', (
+      tester,
+    ) async {
+      final fixture = await createWorkspaceFixture(tester);
+      final created = (await tester.runAsync(
+        () => fixture.workspace.createNote(bodyMd: '# 彻底删除确认\n\n正文'),
+      ))!;
+      await tester.runAsync(
+        () => fixture.workspace.softDeleteEntry(created.id),
+      );
+      final trashed = (await tester.runAsync(
+        () => fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
+      ))!;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: BlinkTheme.day(),
+          home: Scaffold(
+            body: BlinkMarkdownEditor(
+              workspace: fixture.workspace,
+              entry: trashed,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('note_trash_purge_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('trash_purge_confirm')));
+      await _drainIo(tester);
+
+      final purged = await tester.runAsync(
+        () => fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
+      );
+      expect(purged, isNull);
+    });
 
     testWidgets(
       'P0 #1: disposed BlinkMarkdownEditor unregisters shutdown hook and never overwrites newer raw edits (INV-01)',

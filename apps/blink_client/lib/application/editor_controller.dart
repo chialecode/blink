@@ -984,7 +984,15 @@ class BlinkEditorController extends ChangeNotifier {
       return;
     }
     final loadedBody = draft?.bodyMd ?? entry.bodyMd;
-    final loadedPrivacyLocked = draft?.privacyLocked ?? entry.isPrivate;
+    // Private wins (`INV-03`, `DEC-034`): a restored draft may only downgrade
+    // a currently private entry when it recorded the user's explicit intent.
+    // A stale unlocked draft (saved before the entry became private, e.g. via
+    // sync) keeps the entry private.
+    final draftDowngradeIntent =
+        draft != null && !draft.privacyLocked && draft.privacyDowngradeIntent;
+    final loadedPrivacyLocked = draft == null
+        ? entry.isPrivate
+        : draft.privacyLocked || (entry.isPrivate && !draftDowngradeIntent);
     final loadedHasPrivate =
         loadedPrivacyLocked || _bfm.parse(loadedBody).hasPrivateToken;
     _applyLoadedState(
@@ -994,7 +1002,8 @@ class BlinkEditorController extends ChangeNotifier {
       privacyLocked: loadedPrivacyLocked,
       imageBlobSha256s: draft?.imageBlobSha256s ?? entry.imageBlobSha256s,
       editingEntryOriginallyPrivate: entry.isPrivate,
-      explicitPrivacyDowngrade: entry.isPrivate && !loadedHasPrivate,
+      explicitPrivacyDowngrade:
+          entry.isPrivate && draftDowngradeIntent && !loadedHasPrivate,
     );
   }
 
@@ -1246,6 +1255,7 @@ class BlinkEditorController extends ChangeNotifier {
         bodyMd: text,
         entryKind: _entryKind,
         privacyLocked: _privacyLocked,
+        privacyDowngradeIntent: !_privacyLocked && _explicitPrivacyDowngrade,
         imageBlobSha256s: _attachedBlobSha256s,
         updatedAtUtc: DateTime.now().toUtc(),
       ),

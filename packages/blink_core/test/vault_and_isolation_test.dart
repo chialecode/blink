@@ -362,6 +362,30 @@ void main() {
 
       await vault.raw.clearDraft('inbox');
       expect(await vault.raw.loadDraft('inbox'), isNull);
+
+      // Draft privacy tri-state round-trips: locked / unlocked / unlocked with
+      // explicit user downgrade intent (DEC-034); a plain unlocked draft never
+      // carries downgrade intent.
+      for (final (locked, intent) in <(bool, bool)>[
+        (true, false),
+        (false, false),
+        (false, true),
+      ]) {
+        await vault.raw.saveDraft(
+          EditorDraft(
+            draftKey: 'entry:privacy-roundtrip',
+            bodyMd: '草稿',
+            entryKind: EntryKind.blink,
+            privacyLocked: locked,
+            privacyDowngradeIntent: intent,
+            updatedAtUtc: DateTime.now().toUtc(),
+          ),
+        );
+        final roundTrip = await vault.raw.loadDraft('entry:privacy-roundtrip');
+        expect(roundTrip?.privacyLocked, locked);
+        expect(roundTrip?.privacyDowngradeIntent, intent);
+      }
+      await vault.raw.clearDraft('entry:privacy-roundtrip');
     });
 
     test('ExternalAiRepository blocks private records, redacts cross-privacy links, and validates HTML refs', () async {

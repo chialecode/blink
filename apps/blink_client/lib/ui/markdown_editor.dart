@@ -2595,6 +2595,59 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
 
   // ---- Trash Banner & Read-Only View ----
 
+  /// Permanent delete is irreversible (`DEC-034`): always confirm first,
+  /// matching the memo trash flow.
+  Future<void> _confirmAndPurgeNote(RawEntry entry) async {
+    if (!mounted) {
+      return;
+    }
+    final tokens = BlinkColorTokens.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          backgroundColor: tokens.canvas,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: tokens.borderHairline, width: 1),
+          ),
+          title: Text(
+            '彻底删除这篇笔记？',
+            style: BlinkTypography.sectionHeading(tokens),
+          ),
+          content: Text(
+            '彻底删除后将无法恢复，未被引用的附件也会一并清理。',
+            style: BlinkTypography.body(tokens, color: tokens.textSecondary),
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('trash_purge_cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('trash_purge_confirm'),
+              style: FilledButton.styleFrom(
+                backgroundColor: tokens.statusErr,
+                foregroundColor: Theme.of(dialogContext).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('彻底删除'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    await widget.workspace.purgeEntryPermanently(entry.id);
+    if (widget.isMobile) {
+      widget.onBack?.call();
+    }
+  }
+
   Widget _buildTrashBanner(BlinkColorTokens tokens, RawEntry entry) {
     return Container(
       key: const Key('note_trash_banner'),
@@ -2641,12 +2694,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
               const SizedBox(width: 8),
               TextButton(
                 key: const Key('note_trash_purge_button'),
-                onPressed: () async {
-                  await widget.workspace.purgeEntryPermanently(entry.id);
-                  if (widget.isMobile) {
-                    widget.onBack?.call();
-                  }
-                },
+                onPressed: () => unawaited(_confirmAndPurgeNote(entry)),
                 child: Text(
                   '彻底删除',
                   style: BlinkTypography.controlLabel(tokens)
