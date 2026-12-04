@@ -1,6 +1,16 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:path/path.dart' as p;
+import 'package:sqlite3/sqlite3.dart';
+
+import '../errors/blink_error.dart';
+import '../utils/atomic_io.dart';
 import 'echo_suppressor.dart';
+import 'file_hashing.dart';
 import 'file_vault_layout.dart';
 import 'file_vault_models.dart';
 import 'history_store.dart';
@@ -28,6 +38,11 @@ import 'vault_file_index.dart';
 ///    `updateContent`), then `history.recordTextVersion` for text kinds /
 ///    `recordBinaryVersion` otherwise, with [origin].
 ///
+/// Before a text file is overwritten, a disk version that history has not
+/// seen yet (an external edit the scanner has not reconciled) is recorded
+/// first with origin `external`, so an app write never makes it unrecoverable.
+/// Writes and draft flushes to the same `pathKey` are serialized.
+///
 /// Draft protocol: [saveDraft] is a synchronous single-row upsert into
 /// `file_drafts` (< 16 ms, no disk I/O on the target). [flushDraft]:
 /// - disk hash == `base_sha256` (or file absent and base `null`) → atomic
@@ -38,6 +53,9 @@ import 'vault_file_index.dart';
 ///   `<stem> (冲突副本 <device> <YYYY-MM-DD HHmm>)<ext>` deduped with
 ///   `dedupeName`, slot deleted → [DraftFlushOutcome.conflictCopy]. The
 ///   original file is never overwritten.
+/// A slot edited again while its flush was running is kept (only the flushed
+/// body is cleared); after a successful write its `base_sha256` advances to
+/// the hash just written.
 /// [recoverPendingDrafts] flushes every slot at startup (oldest first) and
 /// keeps going when one fails.
 abstract interface class VaultFileWriter {
@@ -85,8 +103,14 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     required this.deviceName,
     VaultPathTransform? pathKey,
     VaultClock? clock,
+    String Function(
+      String desiredName,
+      bool Function(String candidate) isTaken,
+    )?
+    dedupe,
   }) : pathKey = pathKey ?? rules.canonicalKey,
-       clock = clock ?? DateTime.now;
+       clock = clock ?? DateTime.now,
+       dedupe = dedupe ?? rules.dedupeName;
 
   final FileVaultLayout layout;
   final MainDbProvider db;
@@ -100,6 +124,21 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
   final VaultPathTransform pathKey;
   final VaultClock clock;
 
+  /// Picks a free sibling name for conflict copies (` (2)`, ` (3)`, …);
+  /// defaults to `path_rules.dedupeName`.
+  final String Function(
+    String desiredName,
+    bool Function(String candidate) isTaken,
+  )
+  dedupe;
+
+  final Map<String, Future<void>> _pathLocks = <String, Future<void>>{};
+
+  static final Random _nonceRng = Random.secure();
+
+  static const String _draftColumns =
+      'draft_key, file_id, rel_path, body, base_sha256, created_at, updated_at';
+
   @override
   Future<VaultWriteResult> writeBytes(
     String osRelPath,
@@ -108,8 +147,19 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     bool mustNotExist = false,
     RevisionOrigin origin = RevisionOrigin.app,
     String? createdAt,
-  }) {
-    throw UnimplementedError('VaultFileWriter.writeBytes (owner: C)');
+  }) async {
+    final rel = _validateUserPath(osRelPath);
+    return _withPathLock(
+      rel,
+      () => _writeLocked(
+        rel,
+        bytes,
+        expectedBaseSha256: expectedBaseSha256,
+        mustNotExist: mustNotExist,
+        origin: origin,
+        createdAt: createdAt,
+      ),
+    );
   }
 
   @override
@@ -120,37 +170,609 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     bool mustNotExist = false,
     RevisionOrigin origin = RevisionOrigin.app,
     String? createdAt,
-  }) {
-    throw UnimplementedError('VaultFileWriter.writeString (owner: C)');
-  }
+  }) => writeBytes(
+    osRelPath,
+    Uint8List.fromList(utf8.encode(content)),
+    expectedBaseSha256: expectedBaseSha256,
+    mustNotExist: mustNotExist,
+    origin: origin,
+    createdAt: createdAt,
+  );
 
   @override
   void saveDraft(FileDraft draft) {
-    throw UnimplementedError('VaultFileWriter.saveDraft (owner: C)');
+    final rel = _validateUserPath(draft.osRelPath);
+    final base = draft.baseSha256;
+    if (base != null && !isLowerHexSha256(base)) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message: 'baseSha256 must be 64 lowercase hex characters',
+      );
+    }
+    runWriteTx<void>((tx) {
+      tx.execute(
+        'INSERT INTO file_drafts ($_draftColumns) VALUES (?, ?, ?, ?, ?, ?, ?) '
+        'ON CONFLICT(draft_key) DO UPDATE SET file_id = excluded.file_id, '
+        'rel_path = excluded.rel_path, body = excluded.body, '
+        'base_sha256 = excluded.base_sha256, '
+        'created_at = COALESCE(excluded.created_at, file_drafts.created_at), '
+        'updated_at = excluded.updated_at',
+        <Object?>[
+          draft.draftKey,
+          draft.fileId,
+          rel,
+          draft.body,
+          base,
+          draft.createdAt,
+          _iso(draft.updatedAtUtc),
+        ],
+      );
+    });
   }
 
   @override
   FileDraft? readDraft(String draftKey) {
-    throw UnimplementedError('VaultFileWriter.readDraft (owner: C)');
+    final rows = db().select(
+      'SELECT $_draftColumns FROM file_drafts WHERE draft_key = ?',
+      <Object?>[draftKey],
+    );
+    return rows.isEmpty ? null : _draftFromRow(rows.first);
   }
 
   @override
   List<FileDraft> listDrafts() {
-    throw UnimplementedError('VaultFileWriter.listDrafts (owner: C)');
+    final rows = db().select(
+      'SELECT $_draftColumns FROM file_drafts '
+      'ORDER BY updated_at ASC, draft_key ASC',
+    );
+    return rows.map(_draftFromRow).toList(growable: false);
   }
 
   @override
   void discardDraft(String draftKey) {
-    throw UnimplementedError('VaultFileWriter.discardDraft (owner: C)');
+    runWriteTx<void>((tx) {
+      tx.execute('DELETE FROM file_drafts WHERE draft_key = ?', <Object?>[
+        draftKey,
+      ]);
+    });
   }
 
   @override
-  Future<DraftFlushResult> flushDraft(String draftKey) {
-    throw UnimplementedError('VaultFileWriter.flushDraft (owner: C)');
+  Future<DraftFlushResult> flushDraft(String draftKey) async {
+    while (true) {
+      final initial = _requireDraft(draftKey);
+      final rel = _validateUserPath(initial.osRelPath);
+      final result = await _withPathLock<DraftFlushResult?>(rel, () async {
+        // Re-read inside the lock: a concurrent flush may have cleared it,
+        // or the user may have typed more while we waited.
+        final draft = _requireDraft(draftKey);
+        if (_validateUserPath(draft.osRelPath) != rel) {
+          return null; // Retargeted meanwhile: retry under the new lock.
+        }
+        return _flushLocked(draft, rel);
+      });
+      if (result != null) {
+        return result;
+      }
+    }
   }
 
   @override
-  Future<List<DraftFlushResult>> recoverPendingDrafts() {
-    throw UnimplementedError('VaultFileWriter.recoverPendingDrafts (owner: C)');
+  Future<List<DraftFlushResult>> recoverPendingDrafts() async {
+    final results = <DraftFlushResult>[];
+    for (final draft in listDrafts()) {
+      try {
+        results.add(await flushDraft(draft.draftKey));
+      } on Exception {
+        // Keep the slot for the next start; one bad draft must not block the
+        // others (INV-04: nothing is dropped).
+      }
+    }
+    return results;
   }
+
+  // ---------------------------------------------------------------------------
+  // Write path.
+  // ---------------------------------------------------------------------------
+
+  Future<VaultWriteResult> _writeLocked(
+    String rel,
+    Uint8List bytes, {
+    required String? expectedBaseSha256,
+    required bool mustNotExist,
+    required RevisionOrigin origin,
+    required String? createdAt,
+  }) async {
+    _assertNoLinks(rel);
+    final target = layout.fileOf(rel);
+    final kind = VaultFileKind.fromExtension(vaultFileExtension(rel));
+    final targetType = FileSystemEntity.typeSync(
+      target.path,
+      followLinks: false,
+    );
+    final exists = targetType == FileSystemEntityType.file;
+
+    Uint8List? diskBytes;
+    String? diskSha;
+    if (exists && kind.isTextual) {
+      diskBytes = await _readWithRetry(target);
+      diskSha = sha256OfBytes(diskBytes);
+    } else if (exists && expectedBaseSha256 != null) {
+      diskSha = sha256OfFileSync(target);
+    }
+
+    if (mustNotExist &&
+        (targetType != FileSystemEntityType.notFound ||
+            index.activeByCanonicalKeyOf(rel).any((r) => r.osRelPath != rel))) {
+      throw _baseMismatch(rel, 'target already exists');
+    }
+    if (expectedBaseSha256 != null && diskSha != expectedBaseSha256) {
+      throw _baseMismatch(rel, 'disk content changed since base');
+    }
+
+    final newSha = sha256OfBytes(bytes);
+    var record = index.activeByOsRelPath(rel);
+
+    // Never let an app write bury an unrecorded disk version.
+    if (diskBytes != null && diskSha != null && diskSha != newSha) {
+      record ??= index.insert(
+        NewVaultFile(
+          osRelPath: rel,
+          byteSize: diskBytes.length,
+          mtimeMs: _mtimeMsOf(target),
+          contentSha256: diskSha,
+        ),
+      );
+      if (history.latestRevision(record.fileId)?.sha256 != diskSha) {
+        await history.recordTextVersion(
+          fileId: record.fileId,
+          bytes: diskBytes,
+          origin: RevisionOrigin.external,
+          sha256: diskSha,
+        );
+      }
+    }
+
+    try {
+      await target.parent.create(recursive: true);
+    } on FileSystemException catch (error) {
+      throw _ioError(rel, error);
+    }
+
+    final ticket = echo.beginSelfWrite(
+      rel,
+      newSha,
+      expectedByteSize: bytes.length,
+    );
+    final temp = _tempFileFor(target);
+    RandomAccessFile? raf;
+    try {
+      raf = await temp.open(mode: FileMode.writeOnly);
+      await raf.writeFrom(bytes);
+      await raf.flush();
+      await raf.close();
+      raf = null;
+      await atomicRenameWithRetry(temp, target);
+    } catch (error) {
+      if (raf != null) {
+        try {
+          await raf.close();
+        } catch (_) {}
+      }
+      await _bestEffortDelete(temp);
+      echo.abortSelfWrite(ticket);
+      if (error is BlinkException) {
+        rethrow;
+      }
+      throw _ioError(rel, error);
+    }
+    echo.commitSelfWrite(ticket);
+
+    final mtimeMs = _mtimeMsOf(target);
+    record ??= index.activeByOsRelPath(rel);
+    final String fileId;
+    if (record == null) {
+      fileId = index
+          .insert(
+            NewVaultFile(
+              osRelPath: rel,
+              byteSize: bytes.length,
+              mtimeMs: mtimeMs,
+              contentSha256: newSha,
+              createdAt: createdAt,
+            ),
+          )
+          .fileId;
+    } else {
+      fileId = record.fileId;
+      index.updateContent(
+        fileId,
+        byteSize: bytes.length,
+        mtimeMs: mtimeMs,
+        contentSha256: newSha,
+      );
+    }
+    if (kind.isTextual) {
+      await history.recordTextVersion(
+        fileId: fileId,
+        bytes: bytes,
+        origin: origin,
+        sha256: newSha,
+      );
+    } else {
+      history.recordBinaryVersion(
+        fileId: fileId,
+        sha256: newSha,
+        byteSize: bytes.length,
+        origin: origin,
+      );
+    }
+    return VaultWriteResult(
+      osRelPath: rel,
+      sha256: newSha,
+      byteSize: bytes.length,
+      mtimeMs: mtimeMs,
+      fileId: fileId,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draft flush.
+  // ---------------------------------------------------------------------------
+
+  Future<DraftFlushResult> _flushLocked(FileDraft draft, String rel) async {
+    final target = layout.fileOf(rel);
+    final type = FileSystemEntity.typeSync(target.path, followLinks: false);
+    final exists = type == FileSystemEntityType.file;
+    final bodyBytes = Uint8List.fromList(utf8.encode(draft.body));
+    final bodySha = sha256OfBytes(bodyBytes);
+
+    final diskSha = exists ? sha256OfBytes(await _readWithRetry(target)) : null;
+
+    if (diskSha == bodySha) {
+      final fileId = index.activeByOsRelPath(rel)?.fileId;
+      _clearSlot(draft, writtenSha: diskSha, fileId: fileId);
+      return DraftFlushResult(
+        draftKey: draft.draftKey,
+        outcome: DraftFlushOutcome.unchanged,
+        writtenOsRelPath: rel,
+        fileId: fileId,
+        sha256: diskSha,
+      );
+    }
+
+    final base = draft.baseSha256;
+    final baseMatches = base == null
+        ? type == FileSystemEntityType.notFound
+        : diskSha == base;
+    if (baseMatches) {
+      try {
+        final result = await _writeLocked(
+          rel,
+          bodyBytes,
+          expectedBaseSha256: base,
+          mustNotExist: base == null,
+          origin: RevisionOrigin.app,
+          createdAt: draft.createdAt,
+        );
+        _clearSlot(draft, writtenSha: result.sha256, fileId: result.fileId);
+        return DraftFlushResult(
+          draftKey: draft.draftKey,
+          outcome: DraftFlushOutcome.written,
+          writtenOsRelPath: rel,
+          fileId: result.fileId,
+          sha256: result.sha256,
+        );
+      } on BlinkException catch (error) {
+        if (error.code != BlinkErrorCode.conflictPreserved) {
+          rethrow;
+        }
+        // Lost a race (or a case twin is indexed): fall through to the
+        // conflict copy below; still never overwrite.
+      }
+    }
+
+    // Disk changed while BLINK was not looking: keep it, save ours beside it.
+    final currentBytes = exists ? await _readIfFile(target) : null;
+    if (currentBytes != null) {
+      final currentSha = sha256OfBytes(currentBytes);
+      final record =
+          index.activeByOsRelPath(rel) ??
+          index.insert(
+            NewVaultFile(
+              osRelPath: rel,
+              byteSize: currentBytes.length,
+              mtimeMs: _mtimeMsOf(target),
+              contentSha256: currentSha,
+            ),
+          );
+      final kind = VaultFileKind.fromExtension(vaultFileExtension(rel));
+      if (kind.isTextual) {
+        await history.recordTextVersion(
+          fileId: record.fileId,
+          bytes: currentBytes,
+          origin: RevisionOrigin.external,
+          sha256: currentSha,
+        );
+      } else {
+        history.recordBinaryVersion(
+          fileId: record.fileId,
+          sha256: currentSha,
+          byteSize: currentBytes.length,
+          origin: RevisionOrigin.external,
+        );
+      }
+    }
+
+    final copyRel = _conflictCopyPathFor(rel);
+    final result = await _writeLocked(
+      copyRel,
+      bodyBytes,
+      expectedBaseSha256: null,
+      mustNotExist: true,
+      origin: RevisionOrigin.app,
+      createdAt: null,
+    );
+    _clearSlot(draft, writtenSha: null, fileId: null);
+    return DraftFlushResult(
+      draftKey: draft.draftKey,
+      outcome: DraftFlushOutcome.conflictCopy,
+      writtenOsRelPath: copyRel,
+      fileId: result.fileId,
+      sha256: result.sha256,
+    );
+  }
+
+  /// Deletes the slot only if it still holds the flushed body; a newer body
+  /// typed meanwhile survives, rebased onto [writtenSha] when one was written
+  /// to the original path.
+  void _clearSlot(
+    FileDraft flushed, {
+    required String? writtenSha,
+    required String? fileId,
+  }) {
+    final updatedAt = _iso(flushed.updatedAtUtc);
+    runWriteTx<void>((tx) {
+      if (writtenSha != null) {
+        tx.execute(
+          'UPDATE file_drafts SET base_sha256 = ?, '
+          'file_id = COALESCE(?, file_id) '
+          'WHERE draft_key = ? AND rel_path = ? '
+          'AND NOT (updated_at = ? AND body = ?)',
+          <Object?>[
+            writtenSha,
+            fileId,
+            flushed.draftKey,
+            _validateUserPath(flushed.osRelPath),
+            updatedAt,
+            flushed.body,
+          ],
+        );
+      }
+      tx.execute(
+        'DELETE FROM file_drafts WHERE draft_key = ? '
+        'AND updated_at = ? AND body = ?',
+        <Object?>[flushed.draftKey, updatedAt, flushed.body],
+      );
+    });
+  }
+
+  /// `<stem> (冲突副本 <device> <YYYY-MM-DD HHmm>)<ext>` next to [rel],
+  /// deduped against disk siblings and active index rows on [pathKey].
+  String _conflictCopyPathFor(String rel) {
+    final slash = rel.lastIndexOf('/');
+    final parentRel = slash < 0 ? '' : rel.substring(0, slash);
+    final name = slash < 0 ? rel : rel.substring(slash + 1);
+    final ext = vaultFileExtension(name);
+    final dotExt = ext.isEmpty
+        ? ''
+        : name.substring(name.length - ext.length - 1);
+    final stem = name.substring(0, name.length - dotExt.length);
+
+    final now = clock();
+    final local = now.isUtc ? now.toLocal() : now;
+    String two(int v) => v.toString().padLeft(2, '0');
+    final stamp =
+        '${local.year.toString().padLeft(4, '0')}-${two(local.month)}-'
+        '${two(local.day)} ${two(local.hour)}${two(local.minute)}';
+    final desired = '$stem (冲突副本 ${_deviceLabel()} $stamp)$dotExt';
+
+    String relOf(String n) => parentRel.isEmpty ? n : '$parentRel/$n';
+    final siblingKeys = <String>{};
+    final dir = Directory(layout.absolutePathOf(parentRel));
+    if (dir.existsSync()) {
+      for (final entity in dir.listSync(followLinks: false)) {
+        siblingKeys.add(pathKey(relOf(p.basename(entity.path))));
+      }
+    }
+    final finalName = dedupe(desired, (candidate) {
+      final candidateRel = relOf(candidate);
+      return siblingKeys.contains(pathKey(candidateRel)) ||
+          index.activeByCanonicalKeyOf(candidateRel).isNotEmpty;
+    });
+    return _validateUserPath(relOf(finalName));
+  }
+
+  /// Device name made safe for a file-name segment.
+  String _deviceLabel() {
+    final buffer = StringBuffer();
+    for (final unit in deviceName.runes) {
+      final illegal =
+          unit < 0x20 ||
+          unit == 0x7F ||
+          '<>:"/\\|?*'.contains(String.fromCharCode(unit));
+      buffer.write(illegal ? '_' : String.fromCharCode(unit));
+    }
+    final label = buffer.toString().trim().replaceAll(RegExp(r'[. ]+$'), '');
+    return label.isEmpty ? 'BLINK' : label;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers.
+  // ---------------------------------------------------------------------------
+
+  Future<T> _withPathLock<T>(String rel, Future<T> Function() action) async {
+    final key = pathKey(rel);
+    final previous = _pathLocks[key] ?? Future<void>.value();
+    final done = Completer<void>();
+    final mine = done.future;
+    _pathLocks[key] = mine;
+    try {
+      await previous;
+      return await action();
+    } finally {
+      done.complete();
+      if (identical(_pathLocks[key], mine)) {
+        _pathLocks.remove(key);
+      }
+    }
+  }
+
+  FileDraft _requireDraft(String draftKey) {
+    final draft = readDraft(draftKey);
+    if (draft == null) {
+      throw BlinkException(
+        code: BlinkErrorCode.notFound,
+        message: 'Draft slot not found',
+      );
+    }
+    return draft;
+  }
+
+  String _validateUserPath(String osRelPath) {
+    final segments = osRelPath
+        .split(RegExp(r'[\\/]'))
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final rel = segments.join('/');
+    if (segments.isEmpty ||
+        segments.any((s) => s == '.' || s == '..') ||
+        FileVaultLayout.isReservedRootEntry(rel) ||
+        FileVaultLayout.isBlinkTempName(segments.last)) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message: 'Path is reserved or invalid for user files',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(code: 'write_path_refused', message: osRelPath),
+        ],
+      );
+    }
+    return rel;
+  }
+
+  /// Refuses a target that is a link, or whose parent folders inside the
+  /// vault are links / junctions (writes never leave the vault folder).
+  void _assertNoLinks(String rel) {
+    final segments = rel.split('/');
+    var current = '';
+    for (final segment in segments) {
+      current = current.isEmpty ? segment : '$current/$segment';
+      if (FileSystemEntity.isLinkSync(layout.absolutePathOf(current))) {
+        throw BlinkException(
+          code: BlinkErrorCode.invalidArgument,
+          message: 'Path goes through a symbolic link or junction',
+          diagnostics: <BlinkDiagnostic>[
+            BlinkDiagnostic(code: 'write_path_through_link', message: current),
+          ],
+        );
+      }
+    }
+  }
+
+  /// Same-directory temp file; short hashed name for long bases (SPK-FV-04).
+  static File _tempFileFor(File target) {
+    final base = p.basename(target.path);
+    final dir = target.parent.path;
+    final tooLong =
+        utf8.encode(base).length > rules.safeSegmentMaxUtf8Bytes ||
+        base.length > rules.safeSegmentMaxUtf16Units;
+    if (tooLong) {
+      final hash = sha256OfBytes(utf8.encode(base)).substring(0, 12);
+      final nonce = _nonceRng
+          .nextInt(0x7FFFFFFF)
+          .toRadixString(16)
+          .padLeft(8, '0');
+      return File(
+        p.join(dir, '.$hash.$nonce${FileVaultLayout.tempFileSuffix}'),
+      );
+    }
+    final micros = DateTime.now().toUtc().microsecondsSinceEpoch;
+    final nonce = _nonceRng.nextInt(0xFFFF).toRadixString(16).padLeft(4, '0');
+    return File(
+      p.join(dir, '.$base.$micros.$nonce${FileVaultLayout.tempFileSuffix}'),
+    );
+  }
+
+  /// Reads with the Windows sharing-violation backoff from SPK-FV-01.
+  static Future<Uint8List> _readWithRetry(File file) async {
+    const delays = <int>[200, 1000, 3000];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await file.readAsBytes();
+      } on FileSystemException catch (error) {
+        final code = error.osError?.errorCode;
+        final transient = code == 5 || code == 32 || code == 33;
+        if (!transient || attempt >= delays.length) {
+          throw BlinkException(
+            code: BlinkErrorCode.ioError,
+            message: 'Could not read ${p.basename(file.path)}: $error',
+            retryable: true,
+            cause: error,
+          );
+        }
+        await Future<void>.delayed(Duration(milliseconds: delays[attempt]));
+      }
+    }
+  }
+
+  static Future<Uint8List?> _readIfFile(File file) async {
+    if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+        FileSystemEntityType.file) {
+      return null;
+    }
+    return _readWithRetry(file);
+  }
+
+  static int _mtimeMsOf(File file) =>
+      file.statSync().modified.toUtc().millisecondsSinceEpoch;
+
+  static Future<void> _bestEffortDelete(File file) async {
+    try {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+  }
+
+  static BlinkException _baseMismatch(String rel, String detail) =>
+      BlinkException(
+        code: BlinkErrorCode.conflictPreserved,
+        message: 'Write refused: $detail',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: FileVaultDiagnosticCodes.draftBaseMismatch,
+            message: detail,
+            path: rel,
+          ),
+        ],
+      );
+
+  static BlinkException _ioError(String rel, Object error) => BlinkException(
+    code: BlinkErrorCode.ioError,
+    message: 'Atomic write failed for ${p.basename(rel)}: $error',
+    retryable: true,
+    cause: error,
+  );
+
+  static String _iso(DateTime time) => time.toUtc().toIso8601String();
+
+  static FileDraft _draftFromRow(Row row) => FileDraft(
+    draftKey: row['draft_key'] as String,
+    fileId: row['file_id'] as String?,
+    osRelPath: row['rel_path'] as String,
+    body: row['body'] as String,
+    baseSha256: row['base_sha256'] as String?,
+    createdAt: row['created_at'] as String?,
+    updatedAtUtc: DateTime.parse(row['updated_at'] as String).toUtc(),
+  );
 }
