@@ -107,6 +107,7 @@ final class DefaultVaultWatcher implements VaultWatcher {
     this.config = const VaultWatcherConfig(),
     this.watchFactory,
     VaultClock? clock,
+    @visibleForTesting this.perDirectoryOverride,
   }) : clock = clock ?? DateTime.now;
 
   final FileVaultLayout layout;
@@ -115,6 +116,10 @@ final class DefaultVaultWatcher implements VaultWatcher {
   /// `null` = real `Directory.watch`.
   final VaultWatchStreamFactory? watchFactory;
   final VaultClock clock;
+
+  /// Test hook forcing Linux per-directory (`inotify`) or recursive mode.
+  @visibleForTesting
+  final bool? perDirectoryOverride;
 
   /// Degraded polling cadence (SPK-FV-01 §2.4: foreground 15 s).
   static const Duration _degradedPollInterval = Duration(seconds: 15);
@@ -172,7 +177,7 @@ final class DefaultVaultWatcher implements VaultWatcher {
   DateTime? _lastFocusScan;
   final Map<String, bool> _nestedCache = <String, bool>{};
 
-  bool get _perDirectory => Platform.isLinux;
+  bool get _perDirectory => perDirectoryOverride ?? Platform.isLinux;
 
   @override
   VaultWatchState get state => _state;
@@ -286,6 +291,9 @@ final class DefaultVaultWatcher implements VaultWatcher {
     try {
       if (_perDirectory) {
         _watchTree('', gen);
+        // Yield a microtask so any immediate error queued during `listen()`
+        // runs before we evaluate `gen == _rootGen`, matching `await ready`.
+        await Future<void>.value();
         return gen == _rootGen && _running;
       }
       final ready = Completer<void>.sync();
@@ -382,12 +390,14 @@ final class DefaultVaultWatcher implements VaultWatcher {
         continue;
       }
       final dir = Directory(_absOf(rel));
+      var done = false;
       late final StreamSubscription<FileSystemEvent> sub;
       try {
         sub = _openDirect(dir, recursive: false).listen(
           (event) => _onEvent(event, gen),
           onError: (Object error, StackTrace _) => _onDirError(error, rel, gen),
           onDone: () {
+            done = true;
             if (_dirSubs[rel] == sub) {
               _dirSubs.remove(rel);
             }
@@ -406,7 +416,13 @@ final class DefaultVaultWatcher implements VaultWatcher {
         }
         continue;
       }
-      _dirSubs[rel] = sub;
+      if (gen != _rootGen || !_running) {
+        _track(sub.cancel());
+        return;
+      }
+      if (!done) {
+        _dirSubs[rel] = sub;
+      }
       List<FileSystemEntity> children;
       try {
         children = dir.listSync(followLinks: false);
