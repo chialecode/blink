@@ -232,29 +232,64 @@ final class DefaultTrashStore implements TrashStore {
       }
     }
 
-    final siblingKeys = _siblingKeys(parentRel);
     String relOf(String name) => parentRel.isEmpty ? name : '$parentRel/$name';
-    final finalName = dedupe(desiredName, (candidate) {
-      final candidateRel = relOf(candidate);
-      return siblingKeys.contains(pathKey(candidateRel)) ||
-          index.activeByCanonicalKeyOf(candidateRel).isNotEmpty;
-    });
-    final finalRel = relOf(finalName);
-    final destPath = layout.absolutePathOf(finalRel);
-
     final revived = _tombstonedRowsOf(item);
-    for (final row in revived) {
-      final sha = row.sha256;
-      if (sha != null) {
-        final target = _reroot(row.osRelPath, original, finalRel);
-        echo.commitSelfWrite(
-          echo.beginSelfWrite(target, sha, expectedByteSize: row.byteSize),
-        );
-      }
-    }
+    await Directory(layout.absolutePathOf(parentRel)).create(recursive: true);
 
-    await Directory(p.dirname(destPath)).create(recursive: true);
-    await _renameWithRetry(source.path, destPath, type);
+    late String finalRel;
+    late String destPath;
+    const maxDedupeAttempts = 5;
+    for (var attempt = 0; ; attempt++) {
+      final siblingKeys = _siblingKeys(parentRel);
+      final finalName = dedupe(desiredName, (candidate) {
+        final candidateRel = relOf(candidate);
+        return siblingKeys.contains(pathKey(candidateRel)) ||
+            index.activeByCanonicalKeyOf(candidateRel).isNotEmpty;
+      });
+      finalRel = relOf(finalName);
+      destPath = layout.absolutePathOf(finalRel);
+
+      final tickets = <SelfWriteTicket>[];
+      for (final row in revived) {
+        final sha = row.sha256;
+        if (sha != null) {
+          final target = _reroot(row.osRelPath, original, finalRel);
+          tickets.add(
+            echo.beginSelfWrite(target, sha, expectedByteSize: row.byteSize),
+          );
+        }
+      }
+
+      // Re-check right before rename so a file appearing after dedupe is
+      // never overwritten by Windows REPLACE_EXISTING rename.
+      if (FileSystemEntity.typeSync(destPath, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        for (final ticket in tickets) {
+          echo.abortSelfWrite(ticket);
+        }
+        if (attempt + 1 >= maxDedupeAttempts) {
+          throw BlinkException(
+            code: BlinkErrorCode.conflictPreserved,
+            message: 'Restore destination became occupied repeatedly',
+            retryable: true,
+          );
+        }
+        continue;
+      }
+
+      try {
+        await _renameWithRetry(source.path, destPath, type);
+      } catch (_) {
+        for (final ticket in tickets) {
+          echo.abortSelfWrite(ticket);
+        }
+        rethrow;
+      }
+      for (final ticket in tickets) {
+        echo.commitSelfWrite(ticket);
+      }
+      break;
+    }
 
     try {
       runWriteTx<void>((tx) {
@@ -358,8 +393,13 @@ final class DefaultTrashStore implements TrashStore {
       rows = db().select(
         'SELECT file_id, os_rel_path, byte_size, content_sha256 '
         'FROM vault_files WHERE deleted_at = ? '
-        'AND substr(os_rel_path, 1, ?) = ? ORDER BY os_rel_path',
-        <Object?>[at, dir.length + 1, '$dir/'],
+        'AND substr(os_rel_path, 1, ?) = ? '
+        'AND file_id NOT IN ('
+        '  SELECT file_id FROM trash_items '
+        '  WHERE file_id IS NOT NULL AND trash_id != ? '
+        '  AND restored_at IS NULL AND purged_at IS NULL'
+        ') ORDER BY os_rel_path',
+        <Object?>[at, dir.length + 1, '$dir/', item.trashId],
       );
     } else {
       final fileId = item.fileId;
@@ -372,7 +412,7 @@ final class DefaultTrashStore implements TrashStore {
         <Object?>[fileId],
       );
     }
-    return rows
+    final result = rows
         .map(
           (row) => _TombstonedRow(
             fileId: row['file_id'] as String,
@@ -381,6 +421,25 @@ final class DefaultTrashStore implements TrashStore {
             sha256: row['content_sha256'] as String?,
           ),
         )
+        .toList(growable: false);
+    if (!item.isDirectory) {
+      return result;
+    }
+    // Only revive rows whose files actually live inside the trashed folder;
+    // a sibling tombstoned externally in the same millisecond is absent here.
+    return result
+        .where((row) {
+          final trashedPath = _reroot(
+            row.osRelPath,
+            item.originalOsRelPath,
+            item.trashRelPath,
+          );
+          return FileSystemEntity.typeSync(
+                layout.trashEntityFor(trashedPath).path,
+                followLinks: false,
+              ) !=
+              FileSystemEntityType.notFound;
+        })
         .toList(growable: false);
   }
 
@@ -407,12 +466,18 @@ final class DefaultTrashStore implements TrashStore {
 
   String _validateUserPath(String osRelPath) {
     final segments = osRelPath
-        .split(RegExp(r'[\\/]'))
+        .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
     final rel = segments.join('/');
     if (segments.isEmpty ||
-        segments.any((s) => s == '.' || s == '..') ||
+        segments.any(
+          (s) =>
+              s == '.' ||
+              s == '..' ||
+              s.contains('\u0000') ||
+              (Platform.isWindows && s.contains(':')),
+        ) ||
         FileVaultLayout.isReservedRootEntry(rel)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,

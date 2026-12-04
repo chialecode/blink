@@ -286,6 +286,9 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     _assertNoLinks(rel);
     final target = layout.fileOf(rel);
     final kind = VaultFileKind.fromExtension(vaultFileExtension(rel));
+    // Snapshot before reading: re-checked right before the rename so an
+    // external save in between is never silently replaced.
+    final before = FileStat.statSync(target.path);
     final targetType = FileSystemEntity.typeSync(
       target.path,
       followLinks: false,
@@ -352,6 +355,17 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
       await raf.flush();
       await raf.close();
       raf = null;
+      final currentType = FileSystemEntity.typeSync(
+        target.path,
+        followLinks: false,
+      );
+      final now = FileStat.statSync(target.path);
+      if (currentType != targetType ||
+          now.type != before.type ||
+          now.size != before.size ||
+          now.modified != before.modified) {
+        throw _baseMismatch(rel, 'target changed during the write');
+      }
       await atomicRenameWithRetry(temp, target);
     } catch (error) {
       if (raf != null) {
@@ -473,7 +487,7 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
     }
 
     // Disk changed while BLINK was not looking: keep it, save ours beside it.
-    final currentBytes = exists ? await _readIfFile(target) : null;
+    final currentBytes = await _readIfFile(target);
     if (currentBytes != null) {
       final currentSha = sha256OfBytes(currentBytes);
       final record =
@@ -513,7 +527,12 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
       origin: RevisionOrigin.app,
       createdAt: null,
     );
-    _clearSlot(draft, writtenSha: null, fileId: null);
+    _clearSlot(
+      draft,
+      writtenSha: result.sha256,
+      fileId: result.fileId,
+      retargetRel: copyRel,
+    );
     return DraftFlushResult(
       draftKey: draft.draftKey,
       outcome: DraftFlushOutcome.conflictCopy,
@@ -524,26 +543,31 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
   }
 
   /// Deletes the slot only if it still holds the flushed body; a newer body
-  /// typed meanwhile survives, rebased onto [writtenSha] when one was written
-  /// to the original path.
+  /// typed meanwhile survives, rebased onto [writtenSha]. When the flushed
+  /// body went to a conflict copy, the surviving slot follows it
+  /// ([retargetRel]) so the next flush updates that copy instead of
+  /// producing another one.
   void _clearSlot(
     FileDraft flushed, {
     required String? writtenSha,
     required String? fileId,
+    String? retargetRel,
   }) {
     final updatedAt = _iso(flushed.updatedAtUtc);
+    final flushedRel = _validateUserPath(flushed.osRelPath);
     runWriteTx<void>((tx) {
       if (writtenSha != null) {
         tx.execute(
-          'UPDATE file_drafts SET base_sha256 = ?, '
+          'UPDATE file_drafts SET base_sha256 = ?, rel_path = ?, '
           'file_id = COALESCE(?, file_id) '
           'WHERE draft_key = ? AND rel_path = ? '
           'AND NOT (updated_at = ? AND body = ?)',
           <Object?>[
             writtenSha,
+            retargetRel ?? flushedRel,
             fileId,
             flushed.draftKey,
-            _validateUserPath(flushed.osRelPath),
+            flushedRel,
             updatedAt,
             flushed.body,
           ],
@@ -641,14 +665,15 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
 
   String _validateUserPath(String osRelPath) {
     final segments = osRelPath
-        .split(RegExp(r'[\\/]'))
+        .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
     final rel = segments.join('/');
     if (segments.isEmpty ||
         segments.any((s) => s == '.' || s == '..') ||
         FileVaultLayout.isReservedRootEntry(rel) ||
-        FileVaultLayout.isBlinkTempName(segments.last)) {
+        FileVaultLayout.isBlinkTempName(segments.last) ||
+        segments.any(_isUnwritableSegment)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Path is reserved or invalid for user files',
@@ -658,6 +683,31 @@ final class DefaultVaultFileWriter implements VaultFileWriter {
       );
     }
     return rel;
+  }
+
+  /// Segments the OS would reject or misinterpret (NTFS streams via `:`,
+  /// device names, trailing dot/space), refused up front instead of failing
+  /// later as a retryable I/O error. POSIX only forbids NUL.
+  static bool _isUnwritableSegment(String segment) {
+    if (segment.contains('\u0000')) {
+      return true;
+    }
+    if (!Platform.isWindows) {
+      return false;
+    }
+    for (final unit in segment.codeUnits) {
+      if (unit < 0x20 || '<>:"|?*'.codeUnits.contains(unit)) {
+        return true;
+      }
+    }
+    if (segment.endsWith('.') || segment.endsWith(' ')) {
+      return true;
+    }
+    final dot = segment.indexOf('.');
+    final stem = (dot < 0 ? segment : segment.substring(0, dot))
+        .replaceAll(RegExp(r' +$'), '')
+        .toUpperCase();
+    return rules.windowsReservedNames.contains(stem);
   }
 
   /// Refuses a target that is a link, or whose parent folders inside the

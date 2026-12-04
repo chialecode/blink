@@ -301,6 +301,95 @@ void main() {
       expect(history.listRevisions(results.first.fileId!), hasLength(5));
       expect(tempLeftovers(), isEmpty);
     });
+
+    test(
+      'target changing between check and rename aborts without overwriting',
+      () async {
+        final v1 = await writer.writeString('a.md', 'v1');
+        echo.begun.clear();
+        echo.committed.clear();
+        echo.aborted.clear();
+
+        // Simulate an external save right after beginSelfWrite, before rename.
+        echo.onBegin = () {
+          echo.onBegin = null;
+          fileAt('a.md').writeAsStringSync('external concurrent edit');
+        };
+        await expectLater(
+          writer.writeString('a.md', 'v2', expectedBaseSha256: v1.sha256),
+          throwsBlink(
+            BlinkErrorCode.conflictPreserved,
+            diagnostic: FileVaultDiagnosticCodes.draftBaseMismatch,
+          ),
+        );
+        expect(await fileAt('a.md').readAsString(), 'external concurrent edit');
+        expect(tempLeftovers(), isEmpty);
+        expect(echo.begun, hasLength(1));
+        expect(echo.aborted, hasLength(1));
+        expect(echo.committed, isEmpty);
+      },
+    );
+
+    test('refuses writing through a symlink or junction', () async {
+      final outside = Directory(p.join(tempRoot.path, 'outside'));
+      await outside.create();
+      final victim = File(p.join(outside.path, 'victim.md'));
+      await victim.writeAsString('must survive');
+      final link = Link(vault.layout.absolutePathOf('linked'));
+      try {
+        await link.create(outside.path);
+      } on FileSystemException {
+        markTestSkipped('cannot create links in this environment');
+        return;
+      }
+
+      echo.begun.clear();
+      await expectLater(
+        writer.writeString('linked/victim.md', 'overwritten'),
+        throwsBlink(BlinkErrorCode.invalidArgument),
+      );
+      await expectLater(
+        writer.writeString('linked/new.md', 'escaped'),
+        throwsBlink(BlinkErrorCode.invalidArgument),
+      );
+      await expectLater(
+        writer.writeString('linked', 'replace link'),
+        throwsBlink(BlinkErrorCode.invalidArgument),
+      );
+
+      expect(await victim.readAsString(), 'must survive');
+      expect(File(p.join(outside.path, 'new.md')).existsSync(), isFalse);
+      expect(echo.begun, isEmpty);
+      expect(tempLeftovers(), isEmpty);
+    });
+
+    test('rejects invalid path segments up front', () async {
+      echo.begun.clear();
+      await expectLater(
+        writer.writeString('bad\u0000name.md', 'x'),
+        throwsBlink(BlinkErrorCode.invalidArgument),
+      );
+      if (Platform.isWindows) {
+        final driveLike = '${String.fromCharCode(0x43)}:/x.md';
+        for (final bad in <String>[
+          driveLike,
+          'a.md:evil',
+          'CON.md',
+          'sub/LPT1',
+          'trailing.',
+          'trailing ',
+          'a<b>.md',
+        ]) {
+          await expectLater(
+            writer.writeString(bad, 'x'),
+            throwsBlink(BlinkErrorCode.invalidArgument),
+            reason: bad,
+          );
+        }
+      }
+      expect(echo.begun, isEmpty);
+      expect(tempLeftovers(), isEmpty);
+    });
   });
 
   group('draft slots', () {
@@ -542,6 +631,72 @@ void main() {
       expect(await fileAt('a.md').readAsString(), 'v3');
       expect(writer.readDraft('k'), isNull);
     });
+
+    test('a body typed during a conflict-copy flush follows the conflict copy', () async {
+      final v1 = await writer.writeString('笔记/计划.md', 'v1');
+      writer.saveDraft(
+        draft('k', '笔记/计划.md', 'mine 1', base: v1.sha256, fileId: v1.fileId),
+      );
+      await fileAt('笔记/计划.md').writeAsString('theirs');
+
+      echo.onBegin = () {
+        echo.onBegin = null;
+        writer.saveDraft(
+          draft(
+            'k',
+            '笔记/计划.md',
+            'mine 2',
+            base: v1.sha256,
+            fileId: v1.fileId,
+            updatedAt: now.toUtc().add(const Duration(seconds: 1)),
+          ),
+        );
+      };
+
+      final first = await writer.flushDraft('k');
+      expect(first.outcome, DraftFlushOutcome.conflictCopy);
+      final copyPath = first.writtenOsRelPath;
+      expect(await fileAt(copyPath).readAsString(), 'mine 1');
+      expect(await fileAt('笔记/计划.md').readAsString(), 'theirs');
+
+      final pending = writer.readDraft('k')!;
+      expect(pending.osRelPath, copyPath);
+      expect(pending.baseSha256, first.sha256);
+      expect(pending.body, 'mine 2');
+
+      // Next flush updates the conflict copy instead of creating a second one.
+      final second = await writer.flushDraft('k');
+      expect(second.outcome, DraftFlushOutcome.written);
+      expect(second.writtenOsRelPath, copyPath);
+      expect(await fileAt(copyPath).readAsString(), 'mine 2');
+      expect(await fileAt('笔记/计划.md').readAsString(), 'theirs');
+      expect(writer.readDraft('k'), isNull);
+    });
+
+    test(
+      'new-file draft whose path appears mid-write falls back to conflict copy',
+      () async {
+        writer.saveDraft(draft('k', 'fresh.md', 'my draft'));
+        echo.onBegin = () {
+          echo.onBegin = null;
+          fileAt('fresh.md').writeAsStringSync('external creation');
+        };
+
+        final result = await writer.flushDraft('k');
+        expect(result.outcome, DraftFlushOutcome.conflictCopy);
+        expect(await fileAt('fresh.md').readAsString(), 'external creation');
+        expect(
+          await fileAt(result.writtenOsRelPath).readAsString(),
+          'my draft',
+        );
+        // External file must also have been recorded in history.
+        final externalRec = index.activeByOsRelPath('fresh.md')!;
+        expect(
+          history.latestRevision(externalRec.fileId)!.sha256,
+          shaOf('external creation'),
+        );
+      },
+    );
   });
 }
 

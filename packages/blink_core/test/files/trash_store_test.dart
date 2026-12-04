@@ -204,6 +204,11 @@ void main() {
       '.blink/db',
       '../x',
       '',
+      'bad\u0000name.md',
+      if (Platform.isWindows) ...<String>[
+        '${String.fromCharCode(0x43)}:/x.md',
+        'a.md:evil',
+      ],
     ]) {
       await expectLater(
         trash.moveToTrash(bad),
@@ -244,6 +249,62 @@ void main() {
     await trash.purge(item.trashId);
     expect(await victim.readAsString(), 'must survive');
   });
+
+  test(
+    'restore re-dedupes if target appears before rename and commits echo after',
+    () async {
+      final id = await addFile('a/Note.md', 'old');
+      final item = await trash.moveToTrash('a/Note.md');
+      echo.begun.clear();
+      echo.committed.clear();
+      echo.aborted.clear();
+
+      var sawPreRenameAbsent = false;
+      var sawPostRenamePresent = false;
+      echo.onBegin = (ticket) {
+        if (ticket.pathKey == 'a/Note.md') {
+          // Another process creates the target right after dedupe / begin.
+          fileAt('a/Note.md').writeAsStringSync('concurrent arrival');
+        } else if (ticket.pathKey == 'a/Note (2).md') {
+          sawPreRenameAbsent = !fileAt('a/Note (2).md').existsSync();
+        }
+      };
+      echo.onCommit = (ticket) {
+        if (ticket.pathKey == 'a/Note (2).md') {
+          sawPostRenamePresent = fileAt('a/Note (2).md').existsSync();
+        }
+      };
+
+      final restoredTo = await trash.restore(item.trashId);
+      expect(restoredTo, 'a/Note (2).md');
+      expect(await fileAt('a/Note.md').readAsString(), 'concurrent arrival');
+      expect(await fileAt('a/Note (2).md').readAsString(), 'old');
+      expect(index.byId(id)!.osRelPath, 'a/Note (2).md');
+      expect(echo.aborted.map((t) => t.pathKey), <String>['a/Note.md']);
+      expect(echo.committed.map((t) => t.pathKey), <String>['a/Note (2).md']);
+      expect(sawPreRenameAbsent, isTrue);
+      expect(sawPostRenamePresent, isTrue);
+    },
+  );
+
+  test('folder restore does not revive a file tombstoned separately at the same ms', () async {
+    final externalGhost = await addFile('dir/ghost.md', 'gone');
+    final inFolder = await addFile('dir/inside.md', 'in');
+
+    // Simulate an external delete of dir/ghost.md in the exact same
+    // millisecond that dir/ is moved to trash.
+    await fileAt('dir/ghost.md').delete();
+    index.markDeleted(externalGhost, at: now);
+
+    final dirItem = await trash.moveToTrash('dir');
+    expect(dirItem.deletedAtUtc, now);
+
+    await trash.restore(dirItem.trashId);
+    expect(index.byId(inFolder)!.isDeleted, isFalse);
+    expect(index.byId(externalGhost)!.isDeleted, isTrue);
+    expect(fileAt('dir/inside.md').existsSync(), isTrue);
+    expect(fileAt('dir/ghost.md').existsSync(), isFalse);
+  });
 }
 
 /// `dedupeName` stand-in: ` (n)` before the last extension.
@@ -263,8 +324,12 @@ String _fakeDedupe(String name, bool Function(String candidate) isTaken) {
 }
 
 final class _RecordingEcho implements EchoSuppressor {
+  final List<SelfWriteTicket> begun = <SelfWriteTicket>[];
   final List<SelfWriteTicket> committed = <SelfWriteTicket>[];
+  final List<SelfWriteTicket> aborted = <SelfWriteTicket>[];
   final List<String> absent = <String>[];
+  void Function(SelfWriteTicket ticket)? onBegin;
+  void Function(SelfWriteTicket ticket)? onCommit;
   var _nextId = 0;
 
   @override
@@ -272,18 +337,26 @@ final class _RecordingEcho implements EchoSuppressor {
     String osRelPath,
     String expectedSha256, {
     int? expectedByteSize,
-  }) => SelfWriteTicket(
-    id: _nextId++,
-    pathKey: osRelPath,
-    expectedSha256: expectedSha256,
-    expectedByteSize: expectedByteSize,
-  );
+  }) {
+    final ticket = SelfWriteTicket(
+      id: _nextId++,
+      pathKey: osRelPath,
+      expectedSha256: expectedSha256,
+      expectedByteSize: expectedByteSize,
+    );
+    begun.add(ticket);
+    onBegin?.call(ticket);
+    return ticket;
+  }
 
   @override
-  void commitSelfWrite(SelfWriteTicket ticket) => committed.add(ticket);
+  void commitSelfWrite(SelfWriteTicket ticket) {
+    committed.add(ticket);
+    onCommit?.call(ticket);
+  }
 
   @override
-  void abortSelfWrite(SelfWriteTicket ticket) {}
+  void abortSelfWrite(SelfWriteTicket ticket) => aborted.add(ticket);
 
   @override
   void expectAbsent(String osRelPath) => absent.add(osRelPath);
