@@ -7,7 +7,7 @@
 
 ### 1.1 单文件夹便携库布局（`<BLINK_VAULT_DIR>`）与 SQLite 事务纪律
 
-> 本节是已实现的数据库正本布局。M5 起改为文件即正本（真实文件为原文、数据库降为索引与派生、`blobs/` 与 `mirror/` 退役、同步改为文件级操作），迁移完成前本节继续有效，见[文件即正本设计](file-vault.md#layout)与 [DEC-037](../decisions.md#dec-037)。
+> 本节是已实现的数据库正本布局。M5 起改为文件即正本（真实文件为原文、数据库降为索引与派生、`blobs/` 与 `mirror/` 退役、同步改为文件级操作），迁移完成前本节继续有效，见[文件即正本设计](file-vault.md#layout)与 [DEC-037](../decisions.md#dec-037)。本文其余各处标注 M6～M8 的 Schema v3 新列、`raw_source_blobs`、`blobs/` 网页快照与文献/章节按行同步都是按数据库正本写的规划，M6 开工时按[文件即正本设计](file-vault.md#goals)重新确认（见[路线 §2](../delivery/roadmap.md#stages)）。
 
 BLINK 采用零 Docker、零外部数据库服务、零 Python 运行时的纯 Dart 自包含架构（[DEC-022](../decisions.md#dec-022)、[DEC-031](../decisions.md#dec-031)）。桌面三端（`Windows / macOS / Linux`）将全部用户知识资产收敛于单个用户可控的便携目录 `<BLINK_VAULT_DIR>`（已安装端默认位于系统“文档”目录：Windows 经 `SHGetKnownFolderPath(FOLDERID_Documents)` 解析的 `<Documents>\blink`、macOS `~/Documents/blink`、Linux `${XDG_DOCUMENTS_DIR:-~/Documents}/blink`，开发通道为 `blink-dev`；源码构建默认隔离于 `<repoRoot>/.local/blink-dev/vault`），应用本地设置、运行期 `ipc.json`、缓存与凭据独立存放于 OS 应用本地目录（如 `%LOCALAPPDATA%\blink[-dev]`），**复制这一个便携目录即可完成 100% 知识资产备份与跨机/NAS 迁移**；移动端（`Android / iOS`）在应用私有沙盒中运行完全一致的 `packages/blink_core` SQLite 模式并按需 LRU 缓存大体积 `blobs/`（不产出桌面 `mirror/`）：
 
