@@ -7,6 +7,8 @@
 
 ### 1.1 单文件夹便携库布局（`<BLINK_VAULT_DIR>`）与 SQLite 事务纪律
 
+> 本节是已实现的数据库正本布局。M5 起改为文件即正本（真实文件为原文、数据库降为索引与派生、`blobs/` 与 `mirror/` 退役、同步改为文件级操作），迁移完成前本节继续有效，见[文件即正本设计](file-vault.md#layout)与 [DEC-037](../decisions.md#dec-037)。
+
 BLINK 采用零 Docker、零外部数据库服务、零 Python 运行时的纯 Dart 自包含架构（[DEC-022](../decisions.md#dec-022)、[DEC-031](../decisions.md#dec-031)）。桌面三端（`Windows / macOS / Linux`）将全部用户知识资产收敛于单个用户可控的便携目录 `<BLINK_VAULT_DIR>`（已安装端默认位于系统“文档”目录：Windows 经 `SHGetKnownFolderPath(FOLDERID_Documents)` 解析的 `<Documents>\blink`、macOS `~/Documents/blink`、Linux `${XDG_DOCUMENTS_DIR:-~/Documents}/blink`，开发通道为 `blink-dev`；源码构建默认隔离于 `<repoRoot>/.local/blink-dev/vault`），应用本地设置、运行期 `ipc.json`、缓存与凭据独立存放于 OS 应用本地目录（如 `%LOCALAPPDATA%\blink[-dev]`），**复制这一个便携目录即可完成 100% 知识资产备份与跨机/NAS 迁移**；移动端（`Android / iOS`）在应用私有沙盒中运行完全一致的 `packages/blink_core` SQLite 模式并按需 LRU 缓存大体积 `blobs/`（不产出桌面 `mirror/`）：
 
 ```text
@@ -84,7 +86,7 @@ BLINK 采用零 Docker、零外部数据库服务、零 Python 运行时的纯 D
 | **6. 提示块（Callout）** | `> [!note\|insight\|tension\|quote\|warning] 标题`<br>折叠态：`> [!insight]- 标题`（默认收起）/ `> [!insight]+` | `<aside class="callout callout-insight">...</aside>` 或 `<details class="callout callout-insight"><summary>标题</summary>...</details>` | 剥离 `[!insight]` 标记，保留标题与正文 |
 | **7. 折叠块** | `:::fold 折叠标题`<br>`内容...`<br>`:::`（兼容 `<details><summary>`） | `<details><summary>折叠标题</summary>...</details>` | 剥离 `:::fold` 围栏，保留标题与内容 |
 | **8. 高亮与脚注** | `==重点高亮==`<br>`正文[^1]` + `[^1]: 注释` | `<mark>重点高亮</mark>`<br>`<sup><a href="#fn-1">[1]</a></sup>` + `<section class="footnotes">` | 剥离 `==` 与角标，脚注正文归入末尾可检索段落 |
-| **9. 可选数学与只读 AI 嵌入槽** | 数学（v1 保留语法，M5/LOOP 可选原生排版）：`$E=mc^2$`（严格非空白边界，不误触 `$5`）/ `$$...$$`<br>AI 只读嵌入槽：`![[ai:<uuidv7>\|可选说明]]` | `<blink-math display="inline\|block">...</blink-math>`<br>`<blink-embed kind="ai" id="<uuid>">可选说明</blink-embed>` | 数学剥离 `$` 保留表达式；**`![[ai:...]]` 严禁把 AI 生成内容混入原文层 FTS/向量块**，仅登记指针边，防止派生反馈污染与守护 `INV-01`/`INV-09` |
+| **9. 可选数学与只读 AI 嵌入槽** | 数学（v1 保留语法，M6/LOOP 可选原生排版）：`$E=mc^2$`（严格非空白边界，不误触 `$5`）/ `$$...$$`<br>AI 只读嵌入槽：`![[ai:<uuidv7>\|可选说明]]` | `<blink-math display="inline\|block">...</blink-math>`<br>`<blink-embed kind="ai" id="<uuid>">可选说明</blink-embed>` | 数学剥离 `$` 保留表达式；**`![[ai:...]]` 严禁把 AI 生成内容混入原文层 FTS/向量块**，仅登记指针边，防止派生反馈污染与守护 `INV-01`/`INV-09` |
 
 **手写原文与外置/直连 AI 产物的不可逾越边界（`INV-01` & `INV-03`）**：
 
@@ -208,7 +210,7 @@ BLINK 采用零 Docker、零外部数据库服务、零 Python 运行时的纯 D
 | **`<blink-embed>`** | `kind`（必填枚举：`ai`）；`id`（必填小写 UUIDv7，指向 `ai_syntheses` / `ai_user_principles`） | **仅用户 BFM**（**严禁**外置 AI 输出，杜绝递归嵌入循环） | 仅纯文本说明 | Surface 1 目标：行内渲染 `surface.aiDerived` 只读卡；Surface 2 目标：行内渲染紧凑预览横幅 + “打开完整页面”按钮；镜像：`> ✦ AI 派生视图：[说明](../../insights/<path>.html)（[纯文本摘要](../../insights/<path>.md)）` |
 | **`<blink-tag>`** | `name`（必填 1～64 字符路径，无空白/控制符）；`data-privacy`（仅当 `name == "private"` 时输出 `private`） | **仅用户 BFM** | 仅纯文本 `#<name>` | 原生标签胶囊（私密态采用 `privacy.private` 青绿锁标）；镜像原样保留 `#<name>` |
 | **`<blink-time>`** | `sec`（必填非负整数 `^[0-9]{1,7}$`） | **仅用户 BFM** | 仅纯文本 `mm:ss`/`hh:mm:ss` | `tabular-nums` 时间胶囊（语音条点击跳转播放进度）；镜像降级为行内代码 `` `14:25` `` |
-| **`<blink-math>`** | `display`（必填枚举：`inline` \| `block`） | **用户 BFM** 与 **AI 派生视图**（共享） | HTML 转义后的纯 LaTeX 文本 | M3～M5 呈现等宽 `<code class="math">`；可选后续接入纯 Dart 原生公式排版（`val_latex_flutter` / `flutter_math_fork_fork`）；镜像原样保留 `$...$` / `$$...$$` |
+| **`<blink-math>`** | `display`（必填枚举：`inline` \| `block`） | **用户 BFM** 与 **AI 派生视图**（共享） | HTML 转义后的纯 LaTeX 文本 | M3～M6 呈现等宽 `<code class="math">`；可选后续接入纯 Dart 原生公式排版（`val_latex_flutter` / `flutter_math_fork_fork`）；镜像原样保留 `$...$` / `$$...$$` |
 | **`<blink-grid>` / `<blink-card>` / `<blink-metric>` / `<blink-timeline>` / `<blink-compare>` / `<blink-chart>`** | 受控布局与数据属性（如 `cols`、`tone`、`label`、`value`、`chart-type`、`data-json` 经严格数值/结构校验） | **仅 AI Surface 1 `view_html`**（不从用户手写 BFM 解析） | 按对应原生组件子结构约束 | 由 `BlinkHtmlWidgetFactory` 直接映射为自适应双栏 Bento 网格、指标卡、演进时间轴、对比卡与原生 `fl_chart` 图表（零 WebView、动态绑定三态主题令牌） |
 
 <a id="sync"></a>
@@ -256,6 +258,8 @@ BLINK 采用零 Docker、零外部数据库服务、零 Python 运行时的纯 D
 | 派生层 `ai_*`（综述、回响、富化）并发写入 | 同业务键并发重算 | 按 `(computed_at, hlc_ts)` 幂等覆盖派生投影，不产生干扰性正文冲突副本 |
 
 ### 5.3 桌面端 Dart 后台 Isolate 实时开放镜像（BFM 降级 `.md` + 独立自适应 `insights/*.html`）
+
+> M5 文件即正本后笔记本身就是开放文件，下述 `markdown/` 镜像退役，只保留 AI 综述的 `insights/` 导出（M8），见[文件即正本设计](file-vault.md#migration)。
 
 为确保十年后即便不再运行本软件，用户的全部思考、书摘、批注与 AI 综述依然是任何文本编辑器与本地浏览器可直接阅读检索的开放资产（[DEC-024](../decisions.md#dec-024)、[Q-004](https://github.com/chialecode/blink/issues/6)），`packages/blink_core` 内置纯 Dart `MirrorExporter`（桌面端运行于独立后台 Isolate，亦可经 `blink mirror sync` 手动触发）：
 

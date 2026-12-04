@@ -41,7 +41,7 @@ BlinkFilePicker createDefaultBlinkFilePicker({
   return const NoopBlinkFilePicker();
 }
 
-/// Safe no-op picker used in quiet runs and non-Windows fallback until M4/M5.
+/// Safe no-op picker used in quiet runs and non-Windows fallback until M4/M6.
 class NoopBlinkFilePicker implements BlinkFilePicker {
   const NoopBlinkFilePicker();
 
