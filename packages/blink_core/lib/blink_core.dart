@@ -26,6 +26,85 @@ export 'src/bfm/bfm_engine.dart'
         MirrorLinkResolver;
 export 'src/errors/blink_error.dart'
     show BlinkDiagnostic, BlinkErrorCode, BlinkException;
+export 'src/files/echo_suppressor.dart'
+    show DefaultEchoSuppressor, EchoSuppressor, SelfWriteTicket;
+export 'src/files/file_hashing.dart'
+    show fileHashBufferSize, sha256OfBytes, sha256OfFileSync;
+export 'src/files/file_vault.dart' show FileVault, FileVaultConfig;
+export 'src/files/file_vault_layout.dart'
+    show FileVaultLayout, isLowerHexSha256;
+export 'src/files/file_vault_meta.dart'
+    show
+        FileVaultMeta,
+        FileVaultMetaStore,
+        VaultJsonKind,
+        VaultJsonProbe,
+        fileVaultFormatVersion,
+        fileVaultSchemaVersion;
+export 'src/files/file_vault_models.dart'
+    show
+        DraftFlushOutcome,
+        DraftFlushResult,
+        FileDraft,
+        FilePrivacySource,
+        FileRevision,
+        FileVaultDiagnosticCodes,
+        HashedBytes,
+        MainDbProvider,
+        NewVaultFile,
+        PendingExternalDelete,
+        RevisionOrigin,
+        ScanReport,
+        TrashItem,
+        TrashOrigin,
+        VaultChangeBatch,
+        VaultClock,
+        VaultFileKind,
+        VaultFileRecord,
+        VaultPathLock,
+        VaultPathMove,
+        VaultPathTransform,
+        VaultWatchState,
+        VaultWriteResult,
+        WriteTransactionRunner,
+        formatOffsetTimestamp,
+        vaultFileExtension;
+export 'src/files/file_vault_schema.dart'
+    show
+        fileVaultMainTables,
+        initializeFileVaultFtsSchema,
+        initializeFileVaultMainSchema;
+export 'src/files/history_store.dart' show DefaultHistoryStore, HistoryStore;
+export 'src/files/path_rules.dart'
+    show
+        canonicalKey,
+        compoundArchiveExtensions,
+        dedupeName,
+        exceedsWindowsPathBudget,
+        isSafeFileName,
+        isWindowsReservedName,
+        safeSegmentMaxUtf16Units,
+        safeSegmentMaxUtf8Bytes,
+        sanitizeFileName,
+        splitStemAndExt,
+        stripExtendedLengthPrefix,
+        toExtendedLengthPath,
+        toLogicalRelPath,
+        toNfc,
+        windowsPathBudget,
+        windowsReservedNames;
+export 'src/files/trash_store.dart' show DefaultTrashStore, TrashStore;
+export 'src/files/vault_file_index.dart' show VaultFileIndex;
+export 'src/files/vault_file_writer.dart'
+    show DefaultVaultFileWriter, VaultFileWriter;
+export 'src/files/vault_scanner.dart'
+    show DefaultVaultScanner, VaultScanner, VaultScannerConfig;
+export 'src/files/vault_watcher.dart'
+    show
+        DefaultVaultWatcher,
+        VaultWatchStreamFactory,
+        VaultWatcher,
+        VaultWatcherConfig;
 export 'src/mirror/mirror_exporter.dart' show MirrorExporter, MirrorStatus;
 export 'src/models/blink_models.dart'
     show

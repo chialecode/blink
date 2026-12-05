@@ -22,6 +22,7 @@ dependencies:
   shelf: 1.4.3
   shelf_router: 1.1.5
   sqlite3: 3.9.1
+  unorm_dart: 0.3.4
   xml: 7.1.0
 
 dev_dependencies:
