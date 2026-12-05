@@ -467,6 +467,7 @@ final class FileDirectShelfServer {
     }
 
     final ingest = await engine.ingestRemoteOps(envelopes);
+    engine.markFormat2SyncOccurred();
     final result = PushOpsResult(
       acceptedCount: ingest.acceptedCount,
       duplicateCount: ingest.duplicateCount,
@@ -497,6 +498,7 @@ final class FileDirectShelfServer {
       sinceSeq: since,
       limit: limit.clamp(1, maxBatchSize),
     );
+    engine.markFormat2SyncOccurred();
     return _jsonResponse(200, result.toJson());
   }
 

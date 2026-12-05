@@ -143,7 +143,8 @@ void main() {
         ),
       );
 
-      // Valid v3 <-> v3 sync succeeds, supports chunked Range download & SSE, and sets format2_sync_occurred.
+      // Valid v3 <-> v3 sync succeeds, supports chunked Range download & SSE, and sets format2_sync_occurred on BOTH client AND pull-only server host!
+      expect(host.engine.hasFormat2SyncOccurred, isFalse);
       expect(peer.engine.hasFormat2SyncOccurred, isFalse);
       final link = await pairDirect(host.engine, peer.engine);
       final sseCompleter = Completer<int>();
@@ -173,6 +174,9 @@ void main() {
       expect(run.appliedOps, equals(1));
       expect(run.blobsDownloaded, equals(1));
       expect(peer.engine.hasFormat2SyncOccurred, isTrue);
+      // Regression #7: migration host serving only as FileDirectShelfServer MUST
+      // also lock format 1 rollback (`format2_sync_occurred = '1'`).
+      expect(host.engine.hasFormat2SyncOccurred, isTrue);
       expect(
         await peer.vault.layout.fileOf('附件/sample.bin').readAsBytes(),
         equals(bigBytes),
@@ -1078,6 +1082,576 @@ void main() {
         nodeB.vault.layout.fileOf('非空保护目录/local_only.txt').existsSync(),
         isTrue,
       );
+    });
+
+    test('regression #1: moving a non-private parent folder preserves nested .blink-private subfolder protection on both peers', () async {
+      final nodeA = await openNode('move-priv-sub-a', deviceName: 'Desktop-A');
+      final nodeB = await openNode('move-priv-sub-b', deviceName: 'Laptop-B');
+      final link = await pairDirect(nodeB.engine, nodeA.engine);
+
+      await nodeA.engine.createAndRecordFolder('Parent', isPrivate: false);
+      await nodeA.engine.createAndRecordFolder(
+        'Parent/SecretSub',
+        isPrivate: true,
+      );
+      final initialSecret = await nodeA.engine.writeAndRecordString(
+        osRelPath: 'Parent/SecretSub/secret.md',
+        content: '原始私密文档',
+      );
+      await nodeA.engine.syncWithTransport(link.transport);
+
+      expect(
+        nodeB.vault.layout
+            .fileOf('Parent/SecretSub/.blink-private')
+            .existsSync(),
+        isTrue,
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(initialSecret.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+
+      // Move non-private Parent -> Archive.
+      await nodeA.engine.moveAndRecordFolder(
+        oldLogicalRelPath: 'Parent',
+        newLogicalRelPath: 'Archive',
+      );
+      await nodeA.engine.syncWithTransport(link.transport);
+
+      // Both A and B must have migrated `.blink-private` & cleaned up old dirs!
+      for (final node in [nodeA, nodeB]) {
+        expect(
+          node.vault.layout
+              .fileOf('Archive/SecretSub/.blink-private')
+              .existsSync(),
+          isTrue,
+        );
+        expect(
+          node.vault.layout
+              .fileOf('Parent/SecretSub/.blink-private')
+              .existsSync(),
+          isFalse,
+        );
+        expect(node.vault.layout.directoryOf('Parent').existsSync(), isFalse);
+        expect(
+          node.vault.index.byId(initialSecret.file.fileId)!.relPath,
+          equals('Archive/SecretSub/secret.md'),
+        );
+        expect(
+          node.engine.getFilePrivacy(initialSecret.file.fileId).level,
+          equals(PrivacyLevel.private),
+        );
+      }
+
+      // Newly created files under `Archive/SecretSub/` on BOTH A and B MUST be private!
+      final newOnA = await nodeA.engine.writeAndRecordString(
+        osRelPath: 'Archive/SecretSub/after_move_a.md',
+        content: '迁移后新建文件 A',
+      );
+      final newOnB = await nodeB.engine.writeAndRecordString(
+        osRelPath: 'Archive/SecretSub/after_move_b.md',
+        content: '迁移后新建文件 B',
+      );
+      expect(
+        nodeA.engine.getFilePrivacy(newOnA.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+      expect(
+        nodeA.engine.getFilePrivacy(newOnA.file.fileId).source,
+        equals(FilePrivacySource.folder),
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(newOnB.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(newOnB.file.fileId).source,
+        equals(FilePrivacySource.folder),
+      );
+
+      // Non-BMP emoji parent + private subfolder (`📁工作/🔒机密` -> `📦归档`)
+      // also migrates cleanly without SQLite UTF-16 vs codepoint `substr()` skew!
+      await nodeA.engine.createAndRecordFolder('📁工作', isPrivate: false);
+      await nodeA.engine.createAndRecordFolder('📁工作/🔒机密', isPrivate: true);
+      final emojiSecret = await nodeA.engine.writeAndRecordString(
+        osRelPath: '📁工作/🔒机密/note.md',
+        content: 'emoji 私密文件',
+      );
+      await nodeA.engine.syncWithTransport(link.transport);
+      await nodeA.engine.moveAndRecordFolder(
+        oldLogicalRelPath: '📁工作',
+        newLogicalRelPath: '📦归档',
+      );
+      await nodeA.engine.syncWithTransport(link.transport);
+      for (final node in [nodeA, nodeB]) {
+        expect(
+          node.vault.layout.fileOf('📦归档/🔒机密/.blink-private').existsSync(),
+          isTrue,
+        );
+        expect(
+          node.vault.index.byId(emojiSecret.file.fileId)!.relPath,
+          equals('📦归档/🔒机密/note.md'),
+        );
+        expect(
+          node.engine.getFilePrivacy(emojiSecret.file.fileId).level,
+          equals(PrivacyLevel.private),
+        );
+      }
+      final emojiAfter = await nodeB.engine.writeAndRecordString(
+        osRelPath: '📦归档/🔒机密/after.md',
+        content: 'emoji 迁移后新私密',
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(emojiAfter.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+    });
+
+    test('regression #2: sticky-private concurrent edit vs explicit privacy.downgrade converges to private under both T2 > T1 and T2 < T1', () async {
+      for (final editLaterThanDowngrade in const <bool>[true, false]) {
+        final tag = editLaterThanDowngrade ? 't2_gt_t1' : 't2_lt_t1';
+        var clockA = DateTime.utc(2026, 12, 5, 14, 0, 0);
+        var clockB = DateTime.utc(2026, 12, 5, 14, 0, 0);
+        final nodeA = await openNode(
+          'priv-race-a-$tag',
+          deviceName: 'Desktop-A',
+          config: FileSyncConfig(clock: () => clockA),
+        );
+        final nodeB = await openNode(
+          'priv-race-b-$tag',
+          deviceName: 'Laptop-B',
+          config: FileSyncConfig(clock: () => clockB),
+        );
+        final link = await pairDirect(nodeB.engine, nodeA.engine);
+
+        // 1. Create `#private` file, then remove tag so it becomes sticky-private on both A & B.
+        final f1 = await nodeA.engine.writeAndRecordString(
+          osRelPath: '笔记/粘性私密.md',
+          content: '初始带标签 #private',
+        );
+        clockA = DateTime.utc(2026, 12, 5, 14, 1, 0);
+        await nodeA.engine.writeAndRecordString(
+          osRelPath: '笔记/粘性私密.md',
+          content: '已去标签但粘性私密',
+        );
+        await nodeA.engine.syncWithTransport(link.transport);
+        expect(
+          nodeA.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.private),
+        );
+        expect(
+          nodeB.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.private),
+        );
+
+        // 2. Offline concurrent race: A explicitly downgrades at T1 while B edits offline at T2.
+        clockA = DateTime.utc(2026, 12, 5, 14, 10, 0);
+        clockB = editLaterThanDowngrade
+            ? DateTime.utc(2026, 12, 5, 14, 15, 0) // T2 > T1
+            : DateTime.utc(2026, 12, 5, 14, 5, 0); // T2 < T1
+
+        await nodeA.engine.downgradeFilePrivacy(
+          f1.file.fileId,
+          allowPrivacyDowngrade: true,
+        );
+        expect(
+          nodeA.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.normal),
+        );
+
+        await nodeB.engine.writeAndRecordString(
+          osRelPath: '笔记/粘性私密.md',
+          content: 'B 端离线私密编辑 ($tag)',
+        );
+        expect(
+          nodeB.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.private),
+        );
+
+        // 3. Sync -> BOTH A and B MUST converge to `private` (concurrent private wins!).
+        await nodeA.engine.syncWithTransport(link.transport);
+        expect(
+          nodeA.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.private),
+          reason: 'A must converge to private ($tag)',
+        );
+        expect(
+          nodeB.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.private),
+          reason: 'B must converge to private ($tag)',
+        );
+
+        // 4. Subsequent explicit downgrade AFTER observing B's edit cleanly downgrades BOTH!
+        clockA = DateTime.utc(2026, 12, 5, 14, 20, 0);
+        await nodeA.engine.downgradeFilePrivacy(
+          f1.file.fileId,
+          allowPrivacyDowngrade: true,
+        );
+        await nodeA.engine.syncWithTransport(link.transport);
+        expect(
+          nodeA.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.normal),
+          reason: 'A must downgrade after observing edit ($tag)',
+        );
+        expect(
+          nodeB.engine.getFilePrivacy(f1.file.fileId).level,
+          equals(PrivacyLevel.normal),
+          reason: 'B must downgrade after observing edit ($tag)',
+        );
+      }
+    });
+
+    test('regression #3: ingestRemoteOps does not poison sync_oplog on invalid rel_path or transient disk I/O error', () async {
+      final node = await openNode('ingest-atomic', deviceName: 'Desktop');
+      final remoteDeviceId = generateUuidV7();
+      final hlc = HlcClock(nodeId: remoteDeviceId);
+
+      // 1. Invalid `../escape.md` throws BEFORE inserting into `sync_oplog`.
+      final badFileId = generateUuidV7();
+      final badBytes = Uint8List.fromList(utf8.encode('escape'));
+      final badSha = sha256OfBytes(badBytes);
+      await node.engine.stageIncomingContent(badSha, badBytes);
+
+      final beforeSeq = node.engine.getLatestSeqId();
+      await expectLater(
+        () => node.engine.ingestRemoteOps(<SyncOpEnvelope>[
+          SyncOpEnvelope(
+            deviceId: remoteDeviceId,
+            deviceName: 'Rogue',
+            clientOpId: generateUuidV7(),
+            hlcTs: hlc.next(),
+            baseRevision: 0,
+            entityLayer: SyncEntityLayer.raw,
+            entityType: FileSyncEntityTypes.vaultFile,
+            entityId: badFileId,
+            opType: FileSyncOpTypes.filePut,
+            opOrigin: 'app',
+            privacyLevel: PrivacyLevel.normal,
+            payload: <String, Object?>{
+              'file_id': badFileId,
+              'rel_path': '../escape.md',
+              'sha256': badSha,
+              'byte_size': badBytes.length,
+              'privacy_level': 'normal',
+            },
+            createdAtUtc: DateTime.utc(2026, 12, 5, 15, 0),
+          ),
+        ]),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      expect(node.engine.getLatestSeqId(), equals(beforeSeq));
+
+      // 2. Transient disk write failure (directory occupying target file path)
+      //    does NOT insert op into `sync_oplog`, so retry after clearing succeeds!
+      final retryFileId = generateUuidV7();
+      final retryBytes = Uint8List.fromList(utf8.encode('重试后成功写入'));
+      final retrySha = sha256OfBytes(retryBytes);
+      await node.engine.stageIncomingContent(retrySha, retryBytes);
+
+      final blockingDir = node.vault.layout.directoryOf('笔记/blocked.md');
+      await blockingDir.create(recursive: true);
+
+      final retryOp = SyncOpEnvelope(
+        deviceId: remoteDeviceId,
+        deviceName: 'Peer',
+        clientOpId: generateUuidV7(),
+        hlcTs: hlc.next(),
+        baseRevision: 0,
+        entityLayer: SyncEntityLayer.raw,
+        entityType: FileSyncEntityTypes.vaultFile,
+        entityId: retryFileId,
+        opType: FileSyncOpTypes.filePut,
+        opOrigin: 'app',
+        privacyLevel: PrivacyLevel.normal,
+        payload: <String, Object?>{
+          'file_id': retryFileId,
+          'rel_path': '笔记/blocked.md',
+          'sha256': retrySha,
+          'byte_size': retryBytes.length,
+          'privacy_level': 'normal',
+        },
+        createdAtUtc: DateTime.utc(2026, 12, 5, 15, 1),
+      );
+
+      await expectLater(
+        () => node.engine.ingestRemoteOps(<SyncOpEnvelope>[retryOp]),
+        throwsA(anything),
+      );
+      expect(node.engine.getLatestSeqId(), equals(beforeSeq));
+      expect(node.vault.index.byId(retryFileId), isNull);
+
+      // Clear obstruction and replay the exact same op -> succeeds!
+      await blockingDir.delete(recursive: true);
+      final replay = await node.engine.ingestRemoteOps(<SyncOpEnvelope>[
+        retryOp,
+      ]);
+      expect(replay.acceptedCount, equals(1));
+      expect(
+        await node.vault.layout.fileOf('笔记/blocked.md').readAsString(),
+        equals('重试后成功写入'),
+      );
+    });
+
+    test('regression #5: push_seq_normal does not skip past a deletesBlocked file.delete when later file.put pushes', () async {
+      final nodeA = await openNode('cursor-block-a', deviceName: 'Desktop-A');
+      final nodeB = await openNode('cursor-block-b', deviceName: 'Laptop-B');
+      final link = await pairDirect(nodeB.engine, nodeA.engine);
+
+      // Create 25 files on A (including target to delete) and sync to B.
+      final files = <VaultFileRecord>[];
+      for (var i = 0; i < 25; i++) {
+        final res = await nodeA.engine.writeAndRecordString(
+          osRelPath: '游标/f_${i.toString().padLeft(2, '0')}.md',
+          content: '内容 $i',
+        );
+        files.add(res.file);
+      }
+      await nodeA.engine.syncWithTransport(link.transport);
+      expect(nodeB.vault.index.activeCount(), equals(25));
+
+      // Record a normal `file.delete` (seq N) BEFORE syncing, then trigger
+      // unconfirmed bulk external deletes AND write a newer `file.put` (seq N+1)!
+      final deletedTarget = files[24];
+      await nodeA.engine.deleteAndRecordFile(deletedTarget.fileId);
+
+      for (var i = 0; i < 22; i++) {
+        await nodeA.vault.layout
+            .fileOf('游标/f_${i.toString().padLeft(2, '0')}.md')
+            .delete();
+      }
+      final scan = await nodeA.vault.scanner.fullScan();
+      expect(scan.pendingDeleteBatchId, isNotNull);
+      expect(nodeA.engine.hasPendingBulkExternalDeletes(), isTrue);
+
+      await nodeA.engine.writeAndRecordString(
+        osRelPath: '游标/newer_put.md',
+        content: '排在被拦截删除之后的新文件',
+      );
+
+      // Sync while bulk deletes are unconfirmed:
+      // - `newer_put.md` (seq N+1) MUST push to B!
+      // - `deletedTarget` `file.delete` (seq N) MUST be blocked (NOT sent, NOT skipped permanently)!
+      final syncBlocked = await nodeA.engine.syncWithTransport(link.transport);
+      expect(syncBlocked.pushedOps, equals(1));
+      expect(syncBlocked.skippedBlockedDeleteOps, equals(1));
+      expect(
+        await nodeB.vault.layout.fileOf('游标/newer_put.md').readAsString(),
+        equals('排在被拦截删除之后的新文件'),
+      );
+      expect(nodeB.vault.index.byId(deletedTarget.fileId)!.isDeleted, isFalse);
+
+      // Restore the 22 externally deleted files on disk and run confirm so
+      // `pending_external_deletes` clears with 0 tombstones -> now ONLY the
+      // earlier pending `file.delete` (seq N) must push without duplicating `newer_put.md`!
+      for (var i = 0; i < 22; i++) {
+        await nodeA.vault.layout
+            .fileOf('游标/f_${i.toString().padLeft(2, '0')}.md')
+            .writeAsString('内容 $i');
+      }
+      final tombstoned = await nodeA.vault.scanner.confirmPendingDeletes(
+        scan.pendingDeleteBatchId!,
+      );
+      expect(tombstoned, equals(0));
+      expect(nodeA.engine.hasPendingBulkExternalDeletes(), isFalse);
+
+      final syncAfterClear = await nodeA.engine.syncWithTransport(
+        link.transport,
+      );
+      expect(syncAfterClear.pushedOps, equals(1));
+      expect(syncAfterClear.duplicateOps, equals(0));
+      expect(nodeB.vault.index.byId(deletedTarget.fileId)!.isDeleted, isTrue);
+      expect(
+        nodeB.vault.trash.listItems().any(
+          (t) => t.fileId == deletedTarget.fileId,
+        ),
+        isTrue,
+      );
+    });
+
+    test('regression #8: resurrected file syncs subsequent external delete & trash.restore, while stale ancestor V0 never falsely resurrects deleted V1', () async {
+      var clockA = DateTime.utc(2026, 12, 5, 16, 0, 0);
+      var clockB = DateTime.utc(2026, 12, 5, 16, 0, 0);
+      final nodeA = await openNode(
+        'resurrect-redelete-a',
+        deviceName: 'Desktop-A',
+        config: FileSyncConfig(clock: () => clockA),
+      );
+      final nodeB = await openNode(
+        'resurrect-redelete-b',
+        deviceName: 'Laptop-B',
+        config: FileSyncConfig(clock: () => clockB),
+      );
+      final link = await pairDirect(nodeB.engine, nodeA.engine);
+
+      // 1. Baseline V0 + 10 companion files (so deleting 1 file externally is
+      //    below VaultScanner's 10% bulk-delete threshold) synced to both A & B.
+      final f1 = await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/再删测试.md',
+        content: '版本 V0',
+      );
+      for (var i = 0; i < 10; i++) {
+        await nodeA.engine.writeAndRecordString(
+          osRelPath: '笔记/背景_$i.md',
+          content: '背景笔记 $i',
+        );
+      }
+      await nodeA.engine.syncWithTransport(link.transport);
+
+      // 2. Concurrent edit V1 on A vs delete on B -> resurrects on B!
+      clockA = DateTime.utc(2026, 12, 5, 16, 2, 0);
+      await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/再删测试.md',
+        content: '版本 V1（复活）',
+      );
+      clockB = DateTime.utc(2026, 12, 5, 16, 3, 0);
+      await nodeB.engine.deleteAndRecordFile(f1.file.fileId);
+      await nodeA.engine.syncWithTransport(link.transport);
+      expect(nodeB.vault.index.byId(f1.file.fileId)!.isDeleted, isFalse);
+
+      // 3. Subsequent trash delete on B MUST be captured by `captureLocalChanges` and synced to A!
+      clockB = DateTime.utc(2026, 12, 5, 16, 5, 0);
+      await nodeB.vault.trash.moveToTrash(
+        '笔记/再删测试.md',
+        origin: TrashOrigin.app,
+      );
+      final delOps = await nodeB.engine.captureLocalChanges(
+        opOrigin: 'external',
+      );
+      expect(delOps, hasLength(1));
+      expect(delOps.single.opType, equals(FileSyncOpTypes.fileDelete));
+
+      await nodeA.engine.syncWithTransport(link.transport);
+      expect(nodeA.vault.index.byId(f1.file.fileId)!.isDeleted, isTrue);
+
+      // 4. Local `vault.trash.restore` on B MUST be captured as a fresh `file.put`
+      //    and resurrect on A even though content SHA is unchanged!
+      clockB = DateTime.utc(2026, 12, 5, 16, 8, 0);
+      final trashItem = nodeB.vault.trash.listItems().firstWhere(
+        (t) => t.fileId == f1.file.fileId,
+      );
+      await nodeB.vault.trash.restore(trashItem.trashId);
+      final restoreOps = await nodeB.engine.captureLocalChanges(
+        opOrigin: 'app',
+      );
+      expect(restoreOps, hasLength(1));
+      expect(restoreOps.single.opType, equals(FileSyncOpTypes.filePut));
+
+      await nodeA.engine.syncWithTransport(link.transport);
+      expect(nodeA.vault.index.byId(f1.file.fileId)!.isDeleted, isFalse);
+      expect(
+        await nodeA.vault.layout.fileOf('笔记/再删测试.md').readAsString(),
+        equals('版本 V1（复活）'),
+      );
+
+      // 4b. Pure external disk delete (`rm` + `fullScan`) on B also syncs!
+      clockB = DateTime.utc(2026, 12, 5, 16, 10, 0);
+      await nodeB.vault.layout.fileOf('笔记/再删测试.md').delete();
+      await nodeB.vault.scanner.fullScan();
+      expect(nodeB.vault.index.byId(f1.file.fileId)!.isDeleted, isTrue);
+      final extDelOps = await nodeB.engine.captureLocalChanges(
+        opOrigin: 'external',
+      );
+      expect(extDelOps, hasLength(1));
+      expect(extDelOps.single.opType, equals(FileSyncOpTypes.fileDelete));
+      await nodeA.engine.syncWithTransport(link.transport);
+      expect(nodeA.vault.index.byId(f1.file.fileId)!.isDeleted, isTrue);
+
+      // 5. Out-of-order stale ancestor V0 arriving AFTER `V0 -> V1 -> delete(V1)`
+      //    MUST NOT falsely resurrect the deleted file!
+      final nodeC = await openNode('stale-ancestor-c', deviceName: 'Node-C');
+      final remoteDev = generateUuidV7();
+      final hlc = HlcClock(nodeId: remoteDev);
+      final fileId = generateUuidV7();
+      final v0Bytes = Uint8List.fromList(utf8.encode('旧版 V0'));
+      final v1Bytes = Uint8List.fromList(utf8.encode('新版 V1'));
+      final v0Sha = sha256OfBytes(v0Bytes);
+      final v1Sha = sha256OfBytes(v1Bytes);
+      await nodeC.engine.stageIncomingContent(v0Sha, v0Bytes);
+      await nodeC.engine.stageIncomingContent(v1Sha, v1Bytes);
+
+      final hlcV0 = hlc.next(nowUtc: DateTime.utc(2026, 12, 5, 17, 0));
+      final hlcV1 = hlc.next(nowUtc: DateTime.utc(2026, 12, 5, 17, 1));
+      final hlcDel = hlc.next(nowUtc: DateTime.utc(2026, 12, 5, 17, 2));
+
+      // Node C receives V1 and delete(base=V1) first, then stale ancestor V0 arrives late!
+      await nodeC.engine.ingestRemoteOps(<SyncOpEnvelope>[
+        SyncOpEnvelope(
+          deviceId: remoteDev,
+          deviceName: 'Peer',
+          clientOpId: generateUuidV7(),
+          hlcTs: hlcV1,
+          baseRevision: 0,
+          entityLayer: SyncEntityLayer.raw,
+          entityType: FileSyncEntityTypes.vaultFile,
+          entityId: fileId,
+          opType: FileSyncOpTypes.filePut,
+          opOrigin: 'app',
+          privacyLevel: PrivacyLevel.normal,
+          payload: <String, Object?>{
+            'file_id': fileId,
+            'rel_path': '笔记/已删.md',
+            'sha256': v1Sha,
+            'byte_size': v1Bytes.length,
+            'base_sha256': v0Sha,
+            'privacy_level': 'normal',
+          },
+          createdAtUtc: DateTime.utc(2026, 12, 5, 17, 1),
+        ),
+        SyncOpEnvelope(
+          deviceId: remoteDev,
+          deviceName: 'Peer',
+          clientOpId: generateUuidV7(),
+          hlcTs: hlcDel,
+          baseRevision: 0,
+          entityLayer: SyncEntityLayer.raw,
+          entityType: FileSyncEntityTypes.vaultFile,
+          entityId: fileId,
+          opType: FileSyncOpTypes.fileDelete,
+          opOrigin: 'app',
+          privacyLevel: PrivacyLevel.normal,
+          payload: <String, Object?>{
+            'file_id': fileId,
+            'rel_path': '笔记/已删.md',
+            'base_sha256': v1Sha,
+            'deleted_at': '2026-12-05T17:02:00.000Z',
+          },
+          createdAtUtc: DateTime.utc(2026, 12, 5, 17, 2),
+        ),
+      ]);
+      expect(nodeC.vault.index.byId(fileId)!.isDeleted, isTrue);
+
+      await nodeC.engine.ingestRemoteOps(<SyncOpEnvelope>[
+        SyncOpEnvelope(
+          deviceId: remoteDev,
+          deviceName: 'Peer',
+          clientOpId: generateUuidV7(),
+          hlcTs: hlcV0,
+          baseRevision: 0,
+          entityLayer: SyncEntityLayer.raw,
+          entityType: FileSyncEntityTypes.vaultFile,
+          entityId: fileId,
+          opType: FileSyncOpTypes.filePut,
+          opOrigin: 'app',
+          privacyLevel: PrivacyLevel.normal,
+          payload: <String, Object?>{
+            'file_id': fileId,
+            'rel_path': '笔记/已删.md',
+            'sha256': v0Sha,
+            'byte_size': v0Bytes.length,
+            'base_sha256': null,
+            'privacy_level': 'normal',
+          },
+          createdAtUtc: DateTime.utc(2026, 12, 5, 17, 0),
+        ),
+      ]);
+      expect(nodeC.vault.index.byId(fileId)!.isDeleted, isTrue);
+      expect(nodeC.vault.layout.fileOf('笔记/已删.md').existsSync(), isFalse);
     });
   });
 }

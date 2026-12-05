@@ -123,6 +123,33 @@ void main() {
       );
       expect(allDots.remapReason, equals('trailing_dot_space'));
       expect(allDots.localRelPath, startsWith('_unnamed ['));
+
+      // Regression #6a: leading/trailing spaces MUST NOT be stripped by `.trim()`.
+      final trailingSpace = FileSyncPathMapper.mapLogicalPathForTarget(
+        'Notes/todo ',
+        capabilities: winCaps,
+      );
+      expect(trailingSpace.relPath, equals('Notes/todo '));
+      expect(trailingSpace.remapReason, equals('trailing_dot_space'));
+      expect(trailingSpace.localRelPath, startsWith('Notes/todo ['));
+      expect(trailingSpace.localRelPath.endsWith(' '), isFalse);
+
+      final mixedTrailing = FileSyncPathMapper.mapLogicalPathForTarget(
+        'a. . ',
+        capabilities: winCaps,
+      );
+      expect(mixedTrailing.relPath, equals('a. . '));
+      expect(mixedTrailing.remapReason, equals('trailing_dot_space'));
+      expect(mixedTrailing.localRelPath.endsWith(' '), isFalse);
+      expect(mixedTrailing.localRelPath.endsWith('.'), isFalse);
+
+      final leadingSpace = FileSyncPathMapper.mapLogicalPathForTarget(
+        'Notes/ draft.md',
+        capabilities: winCaps,
+      );
+      expect(leadingSpace.relPath, equals('Notes/ draft.md'));
+      expect(leadingSpace.localRelPath, equals('Notes/ draft.md'));
+      expect(leadingSpace.remapReason, isNull);
     });
 
     test('PT-12: deterministic cross-timezone conflict copy naming, grapheme truncation, and UUIDv7 derivation', () {
@@ -211,6 +238,37 @@ void main() {
       expect(
         deepWinCaps.vaultRootLength + 1 + winLongMapped.localRelPath.length,
         lessThanOrEqualTo(deepWinCaps.targetWindowsFullPathBudget),
+      );
+
+      // Regression #6b: Windows long path with long extension (`abcdef.markdown`,
+      // where `~<sha6>.markdown` > segment length) must NEVER throw ArgumentError!
+      const nearLimitWinCaps = SyncTargetPlatformCapabilities.windowsNtfs(
+        vaultRootLength: 230,
+      );
+      final longExtLeaf = FileSyncPathMapper.mapLogicalPathForTarget(
+        'dir/subdir/abcdef.markdown',
+        capabilities: nearLimitWinCaps,
+      );
+      expect(longExtLeaf.relPath, equals('dir/subdir/abcdef.markdown'));
+      expect(longExtLeaf.remapReason, equals('path_too_long'));
+      expect(
+        nearLimitWinCaps.vaultRootLength + 1 + longExtLeaf.localRelPath.length,
+        lessThanOrEqualTo(nearLimitWinCaps.maxWindowsFullPathLength),
+      );
+
+      // When a directory segment can shrink, preserve the file's `.markdown` ext.
+      const dirShrinkCaps = SyncTargetPlatformCapabilities.windowsNtfs(
+        vaultRootLength: 215,
+      );
+      final dirShrinkMapped = FileSyncPathMapper.mapLogicalPathForTarget(
+        'very_long_directory_name_here/abcdef.markdown',
+        capabilities: dirShrinkCaps,
+      );
+      expect(dirShrinkMapped.remapReason, equals('path_too_long'));
+      expect(dirShrinkMapped.localRelPath, endsWith('/abcdef.markdown'));
+      expect(
+        dirShrinkCaps.vaultRootLength + 1 + dirShrinkMapped.localRelPath.length,
+        lessThanOrEqualTo(dirShrinkCaps.targetWindowsFullPathBudget),
       );
     });
 

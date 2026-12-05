@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS file_sync_meta (
   last_delete_device_id TEXT NOT NULL DEFAULT '',
   last_delete_client_op_id TEXT NOT NULL DEFAULT '',
   last_delete_base_sha256 TEXT NULL CHECK(last_delete_base_sha256 IS NULL OR length(last_delete_base_sha256) = 64),
+  last_known_deleted INTEGER NOT NULL DEFAULT 0 CHECK(last_known_deleted IN (0, 1)),
   last_privacy_hlc_ts TEXT NOT NULL DEFAULT '',
   last_privacy_device_id TEXT NOT NULL DEFAULT '',
   last_privacy_client_op_id TEXT NOT NULL DEFAULT '',
@@ -110,6 +111,18 @@ CREATE TABLE IF NOT EXISTS file_sync_meta (
 );
 CREATE INDEX IF NOT EXISTS idx_file_sync_meta_download
   ON file_sync_meta (download_state);
+
+CREATE TABLE IF NOT EXISTS file_privacy_clears (
+  file_id TEXT NOT NULL,
+  cleared_op_id TEXT NOT NULL,
+  PRIMARY KEY (file_id, cleared_op_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_transport_sent (
+  transport_id TEXT NOT NULL,
+  seq_id INTEGER NOT NULL,
+  PRIMARY KEY (transport_id, seq_id)
+);
 
 CREATE TABLE IF NOT EXISTS sync_folders (
   rel_path TEXT PRIMARY KEY,
@@ -158,6 +171,20 @@ CREATE TABLE IF NOT EXISTS sync_row_entities (
 CREATE INDEX IF NOT EXISTS idx_sync_row_entities_file
   ON sync_row_entities (file_id, entity_type);
 ''');
+
+  // Idempotent additive column check for existing dev DBs created before
+  // `last_known_deleted` was added to `file_sync_meta`.
+  final metaCols = db
+      .select('PRAGMA table_info(file_sync_meta)')
+      .map((r) => r['name'] as String)
+      .toSet();
+  if (!metaCols.contains('last_known_deleted')) {
+    db.execute(
+      'ALTER TABLE file_sync_meta '
+      'ADD COLUMN last_known_deleted INTEGER NOT NULL DEFAULT 0 '
+      'CHECK(last_known_deleted IN (0, 1))',
+    );
+  }
 }
 
 /// Table names managed by [initializeFileSyncSchema].
@@ -168,6 +195,8 @@ const List<String> fileSyncTables = <String>[
   'sync_conflicts',
   'sync_state',
   'file_sync_meta',
+  'file_privacy_clears',
+  'sync_transport_sent',
   'sync_folders',
   'sync_notices',
   'sync_row_entities',

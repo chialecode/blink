@@ -109,7 +109,7 @@ abstract final class FileSyncPathMapper {
         message: 'Sync rel_path must not contain U+0000',
       );
     }
-    final normalizedSlashes = rawRelPath.trim();
+    final normalizedSlashes = rawRelPath;
     if (normalizedSlashes.isEmpty ||
         normalizedSlashes.startsWith('/') ||
         normalizedSlashes.endsWith('/')) {
@@ -493,20 +493,45 @@ abstract final class FileSyncPathMapper {
 
     var changed = false;
     final targetBudget = capabilities.targetWindowsFullPathBudget;
+    final uncompressibleIndices = <int>{};
 
-    for (var round = 0; round < segments.length * 2; round++) {
+    for (var round = 0; round < segments.length * 4; round++) {
       final excess = fullLength() - targetBudget;
       if (excess <= 0) {
         break;
       }
-      // Pick the longest segment that can still be shortened.
-      var bestIdx = -1;
-      var bestLen = 14;
-      for (var i = 0; i < segments.length; i++) {
-        if (segments[i].length > bestLen) {
-          bestLen = segments[i].length;
-          bestIdx = i;
+
+      // First try picking a segment that can be shortened while preserving its
+      // file extension; only drop long extensions as a fallback if nothing else
+      // can shrink and the path still exceeds target budget.
+      int pickBest({required bool preserveExt}) {
+        var bestIdx = -1;
+        var bestGain = 0;
+        for (var i = 0; i < segments.length; i++) {
+          if (uncompressibleIndices.contains(i)) {
+            continue;
+          }
+          final seg = segments[i];
+          final segIsDir = isDirectory || i < segments.length - 1;
+          final ext = (!preserveExt || segIsDir)
+              ? ''
+              : rules.splitStemAndExt(seg).ext;
+          // Compressed format is `<prefix>~<sha6><ext>`, minimum 1 char prefix.
+          final minLen = 1 + 7 + ext.length;
+          final maxGain = seg.length - minLen;
+          if (maxGain > bestGain) {
+            bestGain = maxGain;
+            bestIdx = i;
+          }
         }
+        return bestIdx;
+      }
+
+      var preserveExt = true;
+      var bestIdx = pickBest(preserveExt: true);
+      if (bestIdx < 0) {
+        preserveExt = false;
+        bestIdx = pickBest(preserveExt: false);
       }
       if (bestIdx < 0) {
         break;
@@ -518,17 +543,21 @@ abstract final class FileSyncPathMapper {
           .convert(utf8.encode(seg))
           .toString()
           .substring(0, 6);
-      final (:stem, :ext) = segIsDir
+      final (:stem, :ext) = (!preserveExt || segIsDir)
           ? (stem: seg, ext: '')
           : rules.splitStemAndExt(seg);
       final tail = '~$sha6$ext';
-      final desiredLen = (seg.length - excess).clamp(
-        tail.length + 1,
-        seg.length - 1,
-      );
+      final minLen = tail.length + 1;
+      final maxLen = seg.length - 1;
+      if (minLen > maxLen) {
+        uncompressibleIndices.add(bestIdx);
+        continue;
+      }
+      final desiredLen = (seg.length - excess).clamp(minLen, maxLen);
       final maxStemUnits = desiredLen - tail.length;
       if (maxStemUnits <= 0) {
-        break;
+        uncompressibleIndices.add(bestIdx);
+        continue;
       }
       final prefix = _trimTrailingDotsAndSpaces(
         _truncateGraphemes(
@@ -542,7 +571,8 @@ abstract final class FileSyncPathMapper {
         compressed = '_$compressed';
       }
       if (compressed.length >= seg.length) {
-        break;
+        uncompressibleIndices.add(bestIdx);
+        continue;
       }
       segments[bestIdx] = compressed;
       changed = true;

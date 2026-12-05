@@ -75,6 +75,14 @@ final class FileSyncEngine implements SyncStateStore {
   /// (`SPK-FV-05` §6.6 rollback gate ③).
   bool get hasFormat2SyncOccurred => read(_format2SyncOccurredKey) == '1';
 
+  /// Permanently marks that a format 2 sync exchange has occurred
+  /// (`SPK-FV-05` §6.6 rollback gate ③), locking format 1 rollback.
+  void markFormat2SyncOccurred({DateTime? atUtc}) {
+    final iso = (atUtc ?? _now()).toUtc().toIso8601String();
+    write(_format2SyncOccurredKey, '1');
+    write(_lastFormat2SyncAtKey, iso);
+  }
+
   /// Binds a default [SyncTransport] used by [downloadFileContent] when no
   /// explicit transport override is supplied.
   void attachDefaultTransport(SyncTransport? transport) {
@@ -713,9 +721,12 @@ final class FileSyncEngine implements SyncStateStore {
       }
       final isFirstPathClaim =
           prevMeta == null || prevMeta.lastPathHlcTs.isEmpty;
-      final escalatedPrivacy =
-          mergedPrivacy.level == PrivacyLevel.private &&
-          existingPrivacy.level != PrivacyLevel.private;
+      final nextPrivacyTriple = mergedPrivacy.level == PrivacyLevel.private
+          ? _maxTriple(
+              _privacyTripleOf(prevMeta),
+              _CausalTriple(hlcTs, vault.deviceId, clientOpId),
+            )
+          : _privacyTripleOf(prevMeta);
       _upsertFileSyncMetaInTx(
         db,
         fileId: record.fileId,
@@ -738,15 +749,10 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId: prevMeta?.lastDeleteDeviceId ?? '',
         lastDeleteClientOpId: prevMeta?.lastDeleteClientOpId ?? '',
         lastDeleteBaseSha256: prevMeta?.lastDeleteBaseSha256,
-        lastPrivacyHlcTs: escalatedPrivacy
-            ? hlcTs
-            : (prevMeta?.lastPrivacyHlcTs ?? ''),
-        lastPrivacyDeviceId: escalatedPrivacy
-            ? vault.deviceId
-            : (prevMeta?.lastPrivacyDeviceId ?? ''),
-        lastPrivacyClientOpId: escalatedPrivacy
-            ? clientOpId
-            : (prevMeta?.lastPrivacyClientOpId ?? ''),
+        lastKnownDeleted: false,
+        lastPrivacyHlcTs: nextPrivacyTriple.hlcTs,
+        lastPrivacyDeviceId: nextPrivacyTriple.deviceId,
+        lastPrivacyClientOpId: nextPrivacyTriple.clientOpId,
         migrationBaseSha256: effectiveMigrationBase,
         downloadState: FileDownloadState.downloaded,
         remoteMimeType: mimeType,
@@ -851,9 +857,12 @@ final class FileSyncEngine implements SyncStateStore {
         source: mergedPrivacy.source,
         nowIso: nowIso,
       );
-      final escalatedPrivacy =
-          mergedPrivacy.level == PrivacyLevel.private &&
-          existingPrivacy.level != PrivacyLevel.private;
+      final nextPrivacyTriple = mergedPrivacy.level == PrivacyLevel.private
+          ? _maxTriple(
+              _privacyTripleOf(prevMeta),
+              _CausalTriple(hlcTs, vault.deviceId, clientOpId),
+            )
+          : _privacyTripleOf(prevMeta);
       _upsertFileSyncMetaInTx(
         db,
         fileId: fileId,
@@ -872,15 +881,10 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId: prevMeta?.lastDeleteDeviceId ?? '',
         lastDeleteClientOpId: prevMeta?.lastDeleteClientOpId ?? '',
         lastDeleteBaseSha256: prevMeta?.lastDeleteBaseSha256,
-        lastPrivacyHlcTs: escalatedPrivacy
-            ? hlcTs
-            : (prevMeta?.lastPrivacyHlcTs ?? ''),
-        lastPrivacyDeviceId: escalatedPrivacy
-            ? vault.deviceId
-            : (prevMeta?.lastPrivacyDeviceId ?? ''),
-        lastPrivacyClientOpId: escalatedPrivacy
-            ? clientOpId
-            : (prevMeta?.lastPrivacyClientOpId ?? ''),
+        lastKnownDeleted: prevMeta?.lastKnownDeleted ?? false,
+        lastPrivacyHlcTs: nextPrivacyTriple.hlcTs,
+        lastPrivacyDeviceId: nextPrivacyTriple.deviceId,
+        lastPrivacyClientOpId: nextPrivacyTriple.clientOpId,
         migrationBaseSha256: prevMeta?.migrationBaseSha256,
         downloadState: prevMeta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType:
@@ -1039,7 +1043,7 @@ final class FileSyncEngine implements SyncStateStore {
         _isPathInPrivateFolder(oldClean) ||
         _isPathInPrivateFolder(newClean);
 
-    await _relocateFolderSubtreeOnDiskAndDb(
+    final migratedSubfolders = await _relocateFolderSubtreeOnDiskAndDb(
       oldLogicalDir: oldClean,
       oldOsDir: oldMapped.osRelPath,
       newMappedDir: newMapped,
@@ -1072,10 +1076,14 @@ final class FileSyncEngine implements SyncStateStore {
     );
 
     final seqId = vault.writeTransaction<int>((db) {
-      db.execute(
-        'UPDATE sync_folders SET deleted_at = ?, updated_at = ? WHERE rel_path = ?',
-        <Object?>[nowIso, nowIso, oldClean],
-      );
+      if (oldClean != newMapped.relPath) {
+        final oldPrefix = '$oldClean/';
+        db.execute(
+          'UPDATE sync_folders SET deleted_at = ?, updated_at = ? '
+          'WHERE rel_path = ? OR substr(rel_path, 1, length(?)) = ?',
+          <Object?>[nowIso, nowIso, oldClean, oldPrefix, oldPrefix],
+        );
+      }
       _upsertSyncFolderInTx(
         db,
         mapped: newMapped,
@@ -1086,6 +1094,24 @@ final class FileSyncEngine implements SyncStateStore {
         deletedAtIso: null,
         nowIso: nowIso,
       );
+      if (wasPrivate) {
+        _markSubtreePrivateInTx(db, newMapped.relPath, nowIso: nowIso);
+      }
+      for (final sub in migratedSubfolders) {
+        _upsertSyncFolderInTx(
+          db,
+          mapped: sub.mapped,
+          isPrivate: sub.isPrivate,
+          hlcTs: hlcTs,
+          deviceId: vault.deviceId,
+          clientOpId: clientOpId,
+          deletedAtIso: null,
+          nowIso: nowIso,
+        );
+        if (sub.isPrivate) {
+          _markSubtreePrivateInTx(db, sub.mapped.relPath, nowIso: nowIso);
+        }
+      }
       return _appendLocalOpInTx(db, op);
     });
 
@@ -1208,6 +1234,14 @@ final class FileSyncEngine implements SyncStateStore {
     final hlcTs = _hlcClock.next(nowUtc: nowUtc);
     final clientOpId = generateUuidV7(timestamp: nowUtc);
 
+    // Snapshot every private op observed for this file so concurrent unobserved
+    // private edits/moves on offline peers deterministically beat this downgrade
+    // regardless of clock skew (`INV-03`, `INV-05`, OR-Set privacy).
+    final observedPrivateOpIds = _readObservedPrivateOpIds(
+      vault.mainDatabase,
+      fileId,
+    );
+
     final op = SyncOpEnvelope(
       deviceId: vault.deviceId,
       deviceName: vault.deviceName,
@@ -1227,18 +1261,24 @@ final class FileSyncEngine implements SyncStateStore {
         'from_privacy_level': PrivacyLevel.private.wireValue,
         'to_privacy_level': PrivacyLevel.normal.wireValue,
         'explicit_user_action': true,
+        'cleared_private_op_ids': observedPrivateOpIds,
         'updated_at': nowIso,
       },
       createdAtUtc: nowUtc,
     );
 
     final seqId = vault.writeTransaction<int>((db) {
+      _recordClearedPrivateOpIdsInTx(db, fileId, observedPrivateOpIds);
       _upsertFilePrivacyInTx(
         db,
         fileId: fileId,
         level: PrivacyLevel.normal,
         source: null,
         nowIso: nowIso,
+      );
+      final nextPrivacyTriple = _maxTriple(
+        _privacyTripleOf(prevMeta),
+        _CausalTriple(hlcTs, vault.deviceId, clientOpId),
       );
       _upsertFileSyncMetaInTx(
         db,
@@ -1258,9 +1298,10 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId: prevMeta?.lastDeleteDeviceId ?? '',
         lastDeleteClientOpId: prevMeta?.lastDeleteClientOpId ?? '',
         lastDeleteBaseSha256: prevMeta?.lastDeleteBaseSha256,
-        lastPrivacyHlcTs: hlcTs,
-        lastPrivacyDeviceId: vault.deviceId,
-        lastPrivacyClientOpId: clientOpId,
+        lastKnownDeleted: prevMeta?.lastKnownDeleted ?? false,
+        lastPrivacyHlcTs: nextPrivacyTriple.hlcTs,
+        lastPrivacyDeviceId: nextPrivacyTriple.deviceId,
+        lastPrivacyClientOpId: nextPrivacyTriple.clientOpId,
         migrationBaseSha256: prevMeta?.migrationBaseSha256,
         downloadState: prevMeta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType: prevMeta?.remoteMimeType,
@@ -1394,7 +1435,7 @@ final class FileSyncEngine implements SyncStateStore {
         }
         if (meta == null ||
             meta.downloadState == FileDownloadState.placeholder ||
-            meta.lastDeleteHlcTs.isNotEmpty) {
+            meta.lastKnownDeleted) {
           continue;
         }
         final op = await _emitFileDeleteOp(
@@ -1440,9 +1481,10 @@ final class FileSyncEngine implements SyncStateStore {
         emitted.add(moveOp);
       }
 
-      // Content change check.
+      // Content change check (or local restore from `.blink/trash/` of a
+      // previously deleted file whose content SHA matches `lastKnownSha256`).
       final currentSha = record.contentSha256 ?? sha256OfFileSync(diskFile);
-      if (currentSha != meta.lastKnownSha256) {
+      if (meta.lastKnownDeleted || currentSha != meta.lastKnownSha256) {
         final putOp = await recordFilePut(
           fileId,
           baseSha256: meta.lastKnownSha256,
@@ -1594,12 +1636,13 @@ final class FileSyncEngine implements SyncStateStore {
     }
 
     final meta = _readFileSyncMeta(fileId);
-    if (meta?.downloadState == FileDownloadState.placeholder) {
+    final diskFile = vault.layout.fileOf(record.osRelPath);
+    final diskExists = await diskFile.exists();
+    if (meta?.downloadState == FileDownloadState.placeholder && !diskExists) {
       return false;
     }
 
-    final diskFile = vault.layout.fileOf(record.osRelPath);
-    if (await diskFile.exists()) {
+    if (diskExists) {
       vault.echo.expectAbsent(record.osRelPath);
       await diskFile.delete();
     }
@@ -1652,18 +1695,27 @@ final class FileSyncEngine implements SyncStateStore {
       return null;
     }
 
-    // 1. Active indexed file on disk.
+    // 1. Active indexed file on disk (trust unchanged size+mtime fast-path to
+    //    avoid O(N^2) full-file hashing across HTTP Range chunks).
     final activeRows = vault.mainDatabase.select(
-      'SELECT os_rel_path, rel_path FROM vault_files '
+      'SELECT os_rel_path, rel_path, byte_size, mtime FROM vault_files '
       'WHERE content_sha256 = ? AND deleted_at IS NULL',
       <Object?>[sha256],
     );
     for (final row in activeRows) {
       final osRel = row['os_rel_path'] as String;
       final relPath = row['rel_path'] as String;
+      final expectedSize = row['byte_size'] as int;
+      final expectedMtimeMs = row['mtime'] as int;
       final file = vault.layout.fileOf(osRel);
-      if (await file.exists() && sha256OfFileSync(file) == sha256) {
-        return (file: file, mimeType: _inferMimeType(relPath));
+      if (await file.exists()) {
+        final stat = file.statSync();
+        final statMatches =
+            stat.size == expectedSize &&
+            stat.modified.toUtc().millisecondsSinceEpoch == expectedMtimeMs;
+        if (statMatches || sha256OfFileSync(file) == sha256) {
+          return (file: file, mimeType: _inferMimeType(relPath));
+        }
       }
     }
 
@@ -1801,36 +1853,13 @@ final class FileSyncEngine implements SyncStateStore {
       );
     }
 
-    // Detect linear `file.put` chains from the same `(deviceId, fileId)` inside
-    // this batch so intermediate superseded edits record history without
-    // creating spurious duplicate conflict copies.
-    final supersededInBatch = <int>{};
-    final effectiveBaseByIndex = <int, String?>{};
-    for (var i = 0; i < unseenOps.length; i++) {
-      final op = unseenOps[i];
-      if (op.entityType != FileSyncEntityTypes.vaultFile ||
-          op.opType != FileSyncOpTypes.filePut) {
-        continue;
-      }
-      final sha = op.payload['sha256'] as String?;
-      if (sha == null || sha.isEmpty) {
-        continue;
-      }
-      final origBase = effectiveBaseByIndex.containsKey(i)
-          ? effectiveBaseByIndex[i]
-          : _nonEmptyString(op.payload['base_sha256']);
-      for (var j = i + 1; j < unseenOps.length; j++) {
-        final next = unseenOps[j];
-        if (next.deviceId == op.deviceId &&
-            next.entityType == FileSyncEntityTypes.vaultFile &&
-            next.entityId == op.entityId &&
-            next.opType == FileSyncOpTypes.filePut &&
-            _nonEmptyString(next.payload['base_sha256']) == sha) {
-          supersededInBatch.add(i);
-          effectiveBaseByIndex[j] = origBase;
-          break;
-        }
-      }
+    final (:supersededIndices, :effectiveBaseByIndex) =
+        _analyzeSupersededPutChains(unseenOps);
+
+    // Validate all unseen ops before mutating disk or `sync_oplog` so malformed
+    // envelopes (e.g. `../escape.md`) fail cleanly with zero oplog pollution.
+    for (final op in unseenOps) {
+      _validateRemoteOpEnvelope(op);
     }
 
     var acceptedCount = 0;
@@ -1840,79 +1869,59 @@ final class FileSyncEngine implements SyncStateStore {
     final acceptedClientOpIds = <String>[];
     final missingContentSha256s = <String>{};
 
-    for (var i = 0; i < unseenOps.length; i++) {
-      final op = unseenOps[i];
-      _hlcClock.observe(op.hlcTs);
+    try {
+      for (var i = 0; i < unseenOps.length; i++) {
+        final op = unseenOps[i];
 
-      // Persist envelope to `sync_oplog` first (never to `outbox_ops`).
-      final inserted = vault.writeTransaction<bool>((db) {
-        final dup = db.select(
-          'SELECT seq_id FROM sync_oplog WHERE device_id = ? AND client_op_id = ? LIMIT 1',
-          <Object?>[op.deviceId, op.clientOpId],
-        );
-        if (dup.isNotEmpty) {
-          return false;
+        if (_hasOpBeenSeen(op.deviceId, op.clientOpId)) {
+          duplicateClientOpIds.add(op.clientOpId);
+          continue;
         }
-        db.execute(
-          'INSERT INTO sync_oplog '
-          '(device_id, client_op_id, hlc_ts, base_revision, entity_layer, entity_type, '
-          'entity_id, op_type, op_origin, privacy_level, payload_json, created_at) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          <Object?>[
-            op.deviceId,
-            op.clientOpId,
-            op.hlcTs,
-            op.baseRevision,
-            op.entityLayer.wireValue,
-            op.entityType,
-            op.entityId,
-            op.opType,
-            op.opOrigin,
-            op.privacyLevel.wireValue,
-            op.payloadJson,
-            op.createdAtUtc.toUtc().toIso8601String(),
-          ],
-        );
-        return true;
-      });
 
-      if (!inserted) {
-        duplicateClientOpIds.add(op.clientOpId);
-        continue;
-      }
+        // Apply to disk / vault state FIRST; only commit to `sync_oplog` once
+        // validation and application succeed so transient failures remain
+        // cleanly retryable and never silently drop updates.
+        _ApplyOpOutcome outcome = const _ApplyOpOutcome();
+        if (supersededIndices.contains(i)) {
+          await _recordIntermediateHistoryIfAvailable(op);
+        } else {
+          outcome = await _applySingleRemoteOp(
+            op,
+            overrideBaseSha256: effectiveBaseByIndex.containsKey(i)
+                ? effectiveBaseByIndex[i]
+                : null,
+            hasOverrideBase: effectiveBaseByIndex.containsKey(i),
+          );
+        }
 
-      acceptedCount += 1;
-      acceptedClientOpIds.add(op.clientOpId);
+        final inserted = _recordRemoteOpInOplog(op);
+        if (!inserted) {
+          duplicateClientOpIds.add(op.clientOpId);
+          continue;
+        }
 
-      if (supersededInBatch.contains(i)) {
-        // Still record intermediate text version in history if content is present.
-        await _recordIntermediateHistoryIfAvailable(op);
-        continue;
+        _hlcClock.observe(op.hlcTs);
+        acceptedCount += 1;
+        acceptedClientOpIds.add(op.clientOpId);
+        if (outcome.conflictCreated) {
+          conflictsCreated += 1;
+        }
+        if (outcome.placeholderCreated) {
+          placeholdersCreated += 1;
+        }
+        noticesCreated += outcome.noticesCreated;
+        if (outcome.missingSha256 != null) {
+          missingContentSha256s.add(outcome.missingSha256!);
+        }
       }
-
-      final outcome = await _applySingleRemoteOp(
-        op,
-        overrideBaseSha256: effectiveBaseByIndex.containsKey(i)
-            ? effectiveBaseByIndex[i]
-            : null,
-        hasOverrideBase: effectiveBaseByIndex.containsKey(i),
-      );
-      if (outcome.conflictCreated) {
-        conflictsCreated += 1;
-      }
-      if (outcome.placeholderCreated) {
-        placeholdersCreated += 1;
-      }
-      noticesCreated += outcome.noticesCreated;
-      if (outcome.missingSha256 != null) {
-        missingContentSha256s.add(outcome.missingSha256!);
+    } finally {
+      if (acceptedCount > 0) {
+        markFormat2SyncOccurred();
+        _broadcastSeq(getLatestSeqId());
       }
     }
 
     final latestSeqId = getLatestSeqId();
-    if (acceptedCount > 0) {
-      _broadcastSeq(latestSeqId);
-    }
 
     return FileIngestOpsResult(
       acceptedCount: acceptedCount,
@@ -2006,22 +2015,23 @@ final class FileSyncEngine implements SyncStateStore {
 
     final deletesBlocked =
         !vault.scanner.isVaultAlive() || hasPendingBulkExternalDeletes();
+    final alreadySentSeqs = _readTransportSentSeqs(
+      transport.transportId,
+      afterSeq: minScanSeq,
+    );
 
+    final candidateEntries = <({SyncOpEnvelope op, int seq, bool isPriv})>[];
     final opsToPush = <SyncOpEnvelope>[];
     final opIsPrivateByClientId = <String, bool>{};
+    final doneSeqs = Set<int>.of(alreadySentSeqs);
     var skippedPrivateOps = 0;
     var skippedBlockedDeleteOps = 0;
-    var highestScannedNonBlockedSeq = lastNormalSeq;
 
     for (final op in candidateOps) {
       final seq = op.seqId ?? 0;
-      if (deletesBlocked && _isDeleteOp(op)) {
-        skippedBlockedDeleteOps += 1;
-        continue;
-      }
-
       final isPriv = _isOpOrEntityPrivate(op);
       opIsPrivateByClientId[op.clientOpId] = isPriv;
+      candidateEntries.add((op: op, seq: seq, isPriv: isPriv));
 
       if (isPriv) {
         if (effectiveExcludePrivate) {
@@ -2030,23 +2040,27 @@ final class FileSyncEngine implements SyncStateStore {
           }
           // Leave `push_seq_private` untouched so Direct LAN or later opt-in
           // backfills all private ops cleanly.
-          if (!deletesBlocked && seq > highestScannedNonBlockedSeq) {
-            highestScannedNonBlockedSeq = seq;
-          }
           continue;
         }
-        if (seq <= lastPrivateSeq) {
+        if (seq <= lastPrivateSeq || alreadySentSeqs.contains(seq)) {
+          doneSeqs.add(seq);
+          continue;
+        }
+        if (deletesBlocked && _isDeleteOp(op)) {
+          skippedBlockedDeleteOps += 1;
           continue;
         }
         opsToPush.add(op);
       } else {
-        if (seq <= lastNormalSeq) {
+        if (seq <= lastNormalSeq || alreadySentSeqs.contains(seq)) {
+          doneSeqs.add(seq);
+          continue;
+        }
+        if (deletesBlocked && _isDeleteOp(op)) {
+          skippedBlockedDeleteOps += 1;
           continue;
         }
         opsToPush.add(op);
-      }
-      if (seq > highestScannedNonBlockedSeq) {
-        highestScannedNonBlockedSeq = seq;
       }
     }
 
@@ -2056,6 +2070,74 @@ final class FileSyncEngine implements SyncStateStore {
     var currentPrivateSeq = lastPrivateSeq;
     var duplicateOps = 0;
     final uploadedBlobsThisRun = <String>{};
+
+    void advancePushCursorsAndPersistSent() {
+      var nextNormal = currentNormalSeq;
+      for (final entry in candidateEntries) {
+        if (entry.seq <= nextNormal) {
+          continue;
+        }
+        if (entry.isPriv) {
+          nextNormal = entry.seq;
+          continue;
+        }
+        if (doneSeqs.contains(entry.seq)) {
+          nextNormal = entry.seq;
+        } else {
+          // Never advance `push_seq_normal` past a blocked/unacked normal op.
+          break;
+        }
+      }
+
+      var nextPrivate = currentPrivateSeq;
+      if (!effectiveExcludePrivate) {
+        for (final entry in candidateEntries) {
+          if (entry.seq <= nextPrivate) {
+            continue;
+          }
+          if (!entry.isPriv) {
+            nextPrivate = entry.seq;
+            continue;
+          }
+          if (doneSeqs.contains(entry.seq)) {
+            nextPrivate = entry.seq;
+          } else {
+            // Never advance `push_seq_private` past a blocked/unacked private op.
+            break;
+          }
+        }
+      }
+
+      if (nextNormal > currentNormalSeq) {
+        currentNormalSeq = nextNormal;
+        write(pushNormalCursorKey, currentNormalSeq.toString());
+      }
+      if (!effectiveExcludePrivate && nextPrivate > currentPrivateSeq) {
+        currentPrivateSeq = nextPrivate;
+        write(pushPrivateCursorKey, currentPrivateSeq.toString());
+      }
+
+      final outOfOrderToKeep = <int>[];
+      final coveredToPrune = <int>[];
+      for (final entry in candidateEntries) {
+        if (!doneSeqs.contains(entry.seq)) {
+          continue;
+        }
+        final covered = entry.isPriv
+            ? (!effectiveExcludePrivate && entry.seq <= currentPrivateSeq)
+            : (entry.seq <= currentNormalSeq);
+        if (covered) {
+          coveredToPrune.add(entry.seq);
+        } else if (!(entry.isPriv && effectiveExcludePrivate)) {
+          outOfOrderToKeep.add(entry.seq);
+        }
+      }
+      _syncTransportSentSeqs(
+        transport.transportId,
+        addSeqs: outOfOrderToKeep,
+        pruneSeqs: coveredToPrune,
+      );
+    }
 
     for (var offset = 0; offset < opsToPush.length; offset += pushBatchSize) {
       final end = (offset + pushBatchSize).clamp(0, opsToPush.length);
@@ -2121,39 +2203,15 @@ final class FileSyncEngine implements SyncStateStore {
       final ackSet = ackIds.toSet();
       _markOutboxOpsSent(ackIds);
 
-      var chunkMaxNormal = currentNormalSeq;
-      var chunkMaxPrivate = currentPrivateSeq;
       for (final op in chunk) {
-        final seq = op.seqId ?? 0;
-        if (!ackSet.contains(op.clientOpId)) {
-          continue;
-        }
-        if (opIsPrivateByClientId[op.clientOpId] == true) {
-          if (seq > chunkMaxPrivate) {
-            chunkMaxPrivate = seq;
-          }
-        } else {
-          if (seq > chunkMaxNormal) {
-            chunkMaxNormal = seq;
-          }
+        if (ackSet.contains(op.clientOpId) && op.seqId != null) {
+          doneSeqs.add(op.seqId!);
         }
       }
-      if (chunkMaxNormal > currentNormalSeq) {
-        currentNormalSeq = chunkMaxNormal;
-        write(pushNormalCursorKey, currentNormalSeq.toString());
-      }
-      if (chunkMaxPrivate > currentPrivateSeq) {
-        currentPrivateSeq = chunkMaxPrivate;
-        write(pushPrivateCursorKey, currentPrivateSeq.toString());
-      }
+      advancePushCursorsAndPersistSent();
     }
 
-    if (effectiveExcludePrivate &&
-        skippedBlockedDeleteOps == 0 &&
-        highestScannedNonBlockedSeq > currentNormalSeq) {
-      currentNormalSeq = highestScannedNonBlockedSeq;
-      write(pushNormalCursorKey, currentNormalSeq.toString());
-    }
+    advancePushCursorsAndPersistSent();
 
     // 3. Pull remote ops, pre-fetch required content blobs (respecting mobile
     //    on-demand threshold), then ingest deterministically.
@@ -2174,7 +2232,12 @@ final class FileSyncEngine implements SyncStateStore {
       pulledOps += pullRes.ops.length;
 
       if (pullRes.ops.isNotEmpty) {
-        for (final op in pullRes.ops) {
+        final sortedPull = List<SyncOpEnvelope>.of(pullRes.ops)
+          ..sort(SyncOpEnvelope.compareCausalOrder);
+        final (:supersededIndices, effectiveBaseByIndex: _) =
+            _analyzeSupersededPutChains(sortedPull);
+        for (var i = 0; i < sortedPull.length; i++) {
+          final op = sortedPull[i];
           if (op.entityType != FileSyncEntityTypes.vaultFile ||
               op.opType != FileSyncOpTypes.filePut) {
             continue;
@@ -2203,8 +2266,21 @@ final class FileSyncEngine implements SyncStateStore {
               (await resolveContentFile(sha)) != null) {
             continue;
           }
+          final isOptionalInBatch =
+              supersededIndices.contains(i) ||
+              _isSupersededByDeleteInBatch(sortedPull, i, sha);
           if (!await transport.hasBlob(sha)) {
-            continue;
+            if (isOptionalInBatch) {
+              continue;
+            }
+            // INV-11: Never advance `pullCursor` or silently degrade a required
+            // non-placeholder file to placeholder when its content blob is missing!
+            throw BlinkException(
+              code: BlinkErrorCode.ioError,
+              retryable: true,
+              message:
+                  'Required file content blob $sha for "$relPath" is missing on peer/relay; retry sync later',
+            );
           }
           final downloaded = await _downloadVerifiedBlob(
             transport,
@@ -2239,8 +2315,7 @@ final class FileSyncEngine implements SyncStateStore {
     write('last_synced_at_utc', completedIso);
     // SPK-FV-05 §6.6 gate ③: permanently lock 30-day format 1 rollback once
     // any format 2 sync completes.
-    write(_format2SyncOccurredKey, '1');
-    write(_lastFormat2SyncAtKey, completedIso);
+    markFormat2SyncOccurred(atUtc: completedAtUtc);
 
     return FileSyncRunResult(
       pushedOps: pushedOps,
@@ -2528,11 +2603,22 @@ final class FileSyncEngine implements SyncStateStore {
           firstSeenAtIso: nowIso,
           legacyEntryId: legacyEntryId,
         );
+        final effectivePrivacy = _computeEffectivePrivacyInTx(
+          db,
+          fileId: fileId,
+          relPath: mapped.relPath,
+          diskHasPrivateTag: _bytesHavePrivateTag(kind, incomingBytes),
+          existingLevel: PrivacyLevel.normal,
+          existingSource: null,
+          incomingLevel: incomingPrivacyLevel,
+          incomingSource: incomingPrivacySource,
+          pendingOp: op,
+        );
         _upsertFilePrivacyInTx(
           db,
           fileId: fileId,
-          level: incomingPrivacyLevel,
-          source: incomingPrivacySource,
+          level: effectivePrivacy.level,
+          source: effectivePrivacy.source,
           nowIso: nowIso,
         );
         if (mapped.relPath == FileVaultLayout.privateFolderMarker ||
@@ -2549,6 +2635,9 @@ final class FileSyncEngine implements SyncStateStore {
             nowIso: nowIso,
           );
         }
+        final isPrivateOp =
+            incomingPrivacyLevel == PrivacyLevel.private ||
+            effectivePrivacy.level == PrivacyLevel.private;
         _upsertFileSyncMetaInTx(
           db,
           fileId: fileId,
@@ -2567,15 +2656,10 @@ final class FileSyncEngine implements SyncStateStore {
           lastDeleteDeviceId: '',
           lastDeleteClientOpId: '',
           lastDeleteBaseSha256: null,
-          lastPrivacyHlcTs: incomingPrivacyLevel == PrivacyLevel.private
-              ? op.hlcTs
-              : '',
-          lastPrivacyDeviceId: incomingPrivacyLevel == PrivacyLevel.private
-              ? op.deviceId
-              : '',
-          lastPrivacyClientOpId: incomingPrivacyLevel == PrivacyLevel.private
-              ? op.clientOpId
-              : '',
+          lastKnownDeleted: false,
+          lastPrivacyHlcTs: isPrivateOp ? op.hlcTs : '',
+          lastPrivacyDeviceId: isPrivateOp ? op.deviceId : '',
+          lastPrivacyClientOpId: isPrivateOp ? op.clientOpId : '',
           migrationBaseSha256: migrationBaseSha,
           downloadState: isPlaceholder
               ? FileDownloadState.placeholder
@@ -2614,32 +2698,66 @@ final class FileSyncEngine implements SyncStateStore {
     // Case 2: Existing row is tombstoned (deleted / trashed) -> Edit beats Delete!
     // -------------------------------------------------------------------------
     final existingPrivacy = getFilePrivacy(fileId);
-    final mergedPrivacy = _mergePrivacyLatch(
-      localLevel: existingPrivacy.level,
-      localSource: existingPrivacy.source,
-      incomingLevel: incomingPrivacyLevel,
-      incomingSource: incomingPrivacySource,
-    );
+    final opPrivacyTriple = incomingPrivacyLevel == PrivacyLevel.private
+        ? _maxTriple(_privacyTripleOf(existingMeta), opTriple)
+        : _privacyTripleOf(existingMeta);
 
     if (existing.isDeleted) {
       final deleteTriple = _deleteTripleOf(existingMeta);
       final sameAsDeleted =
           existingMeta?.lastDeleteBaseSha256 != null &&
           existingMeta!.lastDeleteBaseSha256 == sha256;
+      final isDeletedOrKnownAncestor =
+          sameAsDeleted || _isKnownAncestorSha(fileId, sha256);
       final olderThanDelete =
           deleteTriple.hlcTs.isNotEmpty &&
           _compareTriples(opTriple, deleteTriple) <= 0;
 
-      if (sameAsDeleted && olderThanDelete) {
-        // Stale op from before delete: keep deleted, apply privacy latch only.
+      if (isDeletedOrKnownAncestor && olderThanDelete) {
+        // Stale op (or older ancestor revision) from before delete: keep
+        // deleted, update privacy and record text history if available.
+        if (incomingBytes != null && kind.isTextual) {
+          await vault.history.recordTextVersion(
+            fileId: fileId,
+            bytes: incomingBytes,
+            origin: RevisionOrigin.sync,
+            sha256: sha256,
+          );
+        }
         vault.writeTransaction<void>((db) {
+          final effectivePrivacy = _computeEffectivePrivacyInTx(
+            db,
+            fileId: fileId,
+            relPath: existing.relPath,
+            diskHasPrivateTag: _bytesHavePrivateTag(kind, incomingBytes),
+            existingLevel: existingPrivacy.level,
+            existingSource: existingPrivacy.source,
+            incomingLevel: incomingPrivacyLevel,
+            incomingSource: incomingPrivacySource,
+            pendingOp: op,
+          );
           _upsertFilePrivacyInTx(
             db,
             fileId: fileId,
-            level: mergedPrivacy.level,
-            source: mergedPrivacy.source,
+            level: effectivePrivacy.level,
+            source: effectivePrivacy.source,
             nowIso: nowIso,
           );
+          if (existingMeta != null &&
+              incomingPrivacyLevel == PrivacyLevel.private) {
+            db.execute(
+              'UPDATE file_sync_meta SET last_privacy_hlc_ts = ?, '
+              'last_privacy_device_id = ?, last_privacy_client_op_id = ?, '
+              'updated_at = ? WHERE file_id = ?',
+              <Object?>[
+                opPrivacyTriple.hlcTs,
+                opPrivacyTriple.deviceId,
+                opPrivacyTriple.clientOpId,
+                nowIso,
+                fileId,
+              ],
+            );
+          }
         });
         return const _ApplyOpOutcome();
       }
@@ -2672,6 +2790,8 @@ final class FileSyncEngine implements SyncStateStore {
             .modified
             .toUtc()
             .millisecondsSinceEpoch;
+      } else {
+        await _removeStaleDiskCopyForPlaceholder(mapped.osRelPath);
       }
 
       vault.writeTransaction<void>((db) {
@@ -2695,13 +2815,29 @@ final class FileSyncEngine implements SyncStateStore {
             fileId,
           ],
         );
+        final effectivePrivacy = _computeEffectivePrivacyInTx(
+          db,
+          fileId: fileId,
+          relPath: mapped.relPath,
+          diskHasPrivateTag: _bytesHavePrivateTag(kind, contentToWrite),
+          existingLevel: existingPrivacy.level,
+          existingSource: existingPrivacy.source,
+          incomingLevel: incomingPrivacyLevel,
+          incomingSource: incomingPrivacySource,
+          pendingOp: op,
+        );
         _upsertFilePrivacyInTx(
           db,
           fileId: fileId,
-          level: mergedPrivacy.level,
-          source: mergedPrivacy.source,
+          level: effectivePrivacy.level,
+          source: effectivePrivacy.source,
           nowIso: nowIso,
         );
+        final nextPrivTriple =
+            (incomingPrivacyLevel == PrivacyLevel.private ||
+                effectivePrivacy.level == PrivacyLevel.private)
+            ? _maxTriple(_privacyTripleOf(existingMeta), opTriple)
+            : _privacyTripleOf(existingMeta);
         _upsertFileSyncMetaInTx(
           db,
           fileId: fileId,
@@ -2720,15 +2856,10 @@ final class FileSyncEngine implements SyncStateStore {
           lastDeleteDeviceId: existingMeta?.lastDeleteDeviceId ?? '',
           lastDeleteClientOpId: existingMeta?.lastDeleteClientOpId ?? '',
           lastDeleteBaseSha256: existingMeta?.lastDeleteBaseSha256,
-          lastPrivacyHlcTs: mergedPrivacy.level == PrivacyLevel.private
-              ? _maxHlc(existingMeta?.lastPrivacyHlcTs ?? '', op.hlcTs)
-              : (existingMeta?.lastPrivacyHlcTs ?? ''),
-          lastPrivacyDeviceId: mergedPrivacy.level == PrivacyLevel.private
-              ? op.deviceId
-              : (existingMeta?.lastPrivacyDeviceId ?? ''),
-          lastPrivacyClientOpId: mergedPrivacy.level == PrivacyLevel.private
-              ? op.clientOpId
-              : (existingMeta?.lastPrivacyClientOpId ?? ''),
+          lastKnownDeleted: false,
+          lastPrivacyHlcTs: nextPrivTriple.hlcTs,
+          lastPrivacyDeviceId: nextPrivTriple.deviceId,
+          lastPrivacyClientOpId: nextPrivTriple.clientOpId,
           migrationBaseSha256:
               existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
           downloadState: isPlaceholder
@@ -2768,13 +2899,13 @@ final class FileSyncEngine implements SyncStateStore {
     // -------------------------------------------------------------------------
     final localSha = existing.contentSha256;
     final localContentTriple = _contentTripleOf(existingMeta, fileId);
-    final privacyEscalated =
-        mergedPrivacy.level == PrivacyLevel.private &&
-        existingPrivacy.level != PrivacyLevel.private;
 
     // 3a. Identical content -> metadata / privacy update only.
     if (localSha == sha256) {
       final newerContent = _compareTriples(opTriple, localContentTriple) > 0;
+      final diskHasTag =
+          _bytesHavePrivateTag(kind, incomingBytes) ||
+          _diskFileHasPrivateTag(existing);
       vault.writeTransaction<void>((db) {
         if (legacyEntryId != null && existing.legacyEntryId == null) {
           db.execute(
@@ -2782,11 +2913,22 @@ final class FileSyncEngine implements SyncStateStore {
             <Object?>[legacyEntryId, fileId],
           );
         }
+        final effectivePrivacy = _computeEffectivePrivacyInTx(
+          db,
+          fileId: fileId,
+          relPath: existing.relPath,
+          diskHasPrivateTag: diskHasTag,
+          existingLevel: existingPrivacy.level,
+          existingSource: existingPrivacy.source,
+          incomingLevel: incomingPrivacyLevel,
+          incomingSource: incomingPrivacySource,
+          pendingOp: op,
+        );
         _upsertFilePrivacyInTx(
           db,
           fileId: fileId,
-          level: mergedPrivacy.level,
-          source: mergedPrivacy.source,
+          level: effectivePrivacy.level,
+          source: effectivePrivacy.source,
           nowIso: nowIso,
         );
         _upsertFileSyncMetaInTx(
@@ -2815,15 +2957,10 @@ final class FileSyncEngine implements SyncStateStore {
           lastDeleteDeviceId: existingMeta?.lastDeleteDeviceId ?? '',
           lastDeleteClientOpId: existingMeta?.lastDeleteClientOpId ?? '',
           lastDeleteBaseSha256: existingMeta?.lastDeleteBaseSha256,
-          lastPrivacyHlcTs: privacyEscalated
-              ? op.hlcTs
-              : (existingMeta?.lastPrivacyHlcTs ?? ''),
-          lastPrivacyDeviceId: privacyEscalated
-              ? op.deviceId
-              : (existingMeta?.lastPrivacyDeviceId ?? ''),
-          lastPrivacyClientOpId: privacyEscalated
-              ? op.clientOpId
-              : (existingMeta?.lastPrivacyClientOpId ?? ''),
+          lastKnownDeleted: false,
+          lastPrivacyHlcTs: opPrivacyTriple.hlcTs,
+          lastPrivacyDeviceId: opPrivacyTriple.deviceId,
+          lastPrivacyClientOpId: opPrivacyTriple.clientOpId,
           migrationBaseSha256:
               existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
           downloadState:
@@ -2846,17 +2983,42 @@ final class FileSyncEngine implements SyncStateStore {
           sha256: sha256,
         );
       }
-      if (privacyEscalated) {
-        vault.writeTransaction<void>((db) {
-          _upsertFilePrivacyInTx(
-            db,
-            fileId: fileId,
-            level: mergedPrivacy.level,
-            source: mergedPrivacy.source,
-            nowIso: nowIso,
+      final diskHasTag = _diskFileHasPrivateTag(existing);
+      vault.writeTransaction<void>((db) {
+        final effectivePrivacy = _computeEffectivePrivacyInTx(
+          db,
+          fileId: fileId,
+          relPath: existing.relPath,
+          diskHasPrivateTag: diskHasTag,
+          existingLevel: existingPrivacy.level,
+          existingSource: existingPrivacy.source,
+          incomingLevel: incomingPrivacyLevel,
+          incomingSource: incomingPrivacySource,
+          pendingOp: op,
+        );
+        _upsertFilePrivacyInTx(
+          db,
+          fileId: fileId,
+          level: effectivePrivacy.level,
+          source: effectivePrivacy.source,
+          nowIso: nowIso,
+        );
+        if (existingMeta != null &&
+            incomingPrivacyLevel == PrivacyLevel.private) {
+          db.execute(
+            'UPDATE file_sync_meta SET last_privacy_hlc_ts = ?, '
+            'last_privacy_device_id = ?, last_privacy_client_op_id = ?, '
+            'updated_at = ? WHERE file_id = ?',
+            <Object?>[
+              opPrivacyTriple.hlcTs,
+              opPrivacyTriple.deviceId,
+              opPrivacyTriple.clientOpId,
+              nowIso,
+              fileId,
+            ],
           );
-        });
-      }
+        }
+      });
       return const _ApplyOpOutcome();
     }
 
@@ -2879,6 +3041,10 @@ final class FileSyncEngine implements SyncStateStore {
             .modified
             .toUtc()
             .millisecondsSinceEpoch;
+      } else {
+        // Mobile large file transitioned to a new placeholder revision: remove
+        // any stale previous local copy so disk never serves outdated content.
+        await _removeStaleDiskCopyForPlaceholder(existing.osRelPath);
       }
 
       vault.writeTransaction<void>((db) {
@@ -2893,11 +3059,22 @@ final class FileSyncEngine implements SyncStateStore {
             fileId,
           ],
         );
+        final effectivePrivacy = _computeEffectivePrivacyInTx(
+          db,
+          fileId: fileId,
+          relPath: existing.relPath,
+          diskHasPrivateTag: _bytesHavePrivateTag(kind, incomingBytes),
+          existingLevel: existingPrivacy.level,
+          existingSource: existingPrivacy.source,
+          incomingLevel: incomingPrivacyLevel,
+          incomingSource: incomingPrivacySource,
+          pendingOp: op,
+        );
         _upsertFilePrivacyInTx(
           db,
           fileId: fileId,
-          level: mergedPrivacy.level,
-          source: mergedPrivacy.source,
+          level: effectivePrivacy.level,
+          source: effectivePrivacy.source,
           nowIso: nowIso,
         );
         _upsertFileSyncMetaInTx(
@@ -2918,15 +3095,10 @@ final class FileSyncEngine implements SyncStateStore {
           lastDeleteDeviceId: existingMeta?.lastDeleteDeviceId ?? '',
           lastDeleteClientOpId: existingMeta?.lastDeleteClientOpId ?? '',
           lastDeleteBaseSha256: existingMeta?.lastDeleteBaseSha256,
-          lastPrivacyHlcTs: privacyEscalated
-              ? op.hlcTs
-              : (existingMeta?.lastPrivacyHlcTs ?? ''),
-          lastPrivacyDeviceId: privacyEscalated
-              ? op.deviceId
-              : (existingMeta?.lastPrivacyDeviceId ?? ''),
-          lastPrivacyClientOpId: privacyEscalated
-              ? op.clientOpId
-              : (existingMeta?.lastPrivacyClientOpId ?? ''),
+          lastKnownDeleted: false,
+          lastPrivacyHlcTs: opPrivacyTriple.hlcTs,
+          lastPrivacyDeviceId: opPrivacyTriple.deviceId,
+          lastPrivacyClientOpId: opPrivacyTriple.clientOpId,
           migrationBaseSha256:
               existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
           downloadState: isPlaceholder
@@ -3030,6 +3202,12 @@ final class FileSyncEngine implements SyncStateStore {
     );
 
     // 1. Write winner onto main path if remote won.
+    final conflictHasTag =
+        _bytesHavePrivateTag(kind, incomingBytes) ||
+        _bytesHavePrivateTag(existing.kind, localBytes);
+    late ({PrivacyLevel level, FilePrivacySource? source})
+    effectiveConflictPrivacy;
+
     if (remoteWins) {
       final isMainPlaceholder = incomingBytes == null;
       var mainMtimeMs = op.createdAtUtc.millisecondsSinceEpoch;
@@ -3045,62 +3223,76 @@ final class FileSyncEngine implements SyncStateStore {
             .modified
             .toUtc()
             .millisecondsSinceEpoch;
+      } else {
+        // Stale losing content was already captured in `localBytes` above; remove
+        // it from the main path so placeholder state never serves stale bytes.
+        await _removeStaleDiskCopyForPlaceholder(existing.osRelPath);
       }
-      vault.writeTransaction<void>((db) {
-        db.execute(
-          'UPDATE vault_files SET byte_size = ?, mtime = ?, content_sha256 = ?, '
-          'legacy_entry_id = COALESCE(legacy_entry_id, ?) WHERE file_id = ?',
-          <Object?>[
-            isMainPlaceholder ? byteSize : incomingBytes.length,
-            mainMtimeMs,
-            sha256,
-            legacyEntryId,
-            fileId,
-          ],
-        );
-        _upsertFilePrivacyInTx(
-          db,
-          fileId: fileId,
-          level: mergedPrivacy.level,
-          source: mergedPrivacy.source,
-          nowIso: nowIso,
-        );
-        _upsertFileSyncMetaInTx(
-          db,
-          fileId: fileId,
-          lastKnownSha256: sha256,
-          lastKnownRelPath: existing.relPath,
-          lastKnownOsRelPath: existing.osRelPath,
-          lastContentHlcTs: op.hlcTs,
-          lastContentDeviceId: op.deviceId,
-          lastContentDeviceName: remoteDeviceName,
-          lastContentClientOpId: op.clientOpId,
-          lastContentLocalTime: opLocalTime,
-          lastPathHlcTs: existingMeta?.lastPathHlcTs ?? '',
-          lastPathDeviceId: existingMeta?.lastPathDeviceId ?? '',
-          lastPathClientOpId: existingMeta?.lastPathClientOpId ?? '',
-          lastDeleteHlcTs: existingMeta?.lastDeleteHlcTs ?? '',
-          lastDeleteDeviceId: existingMeta?.lastDeleteDeviceId ?? '',
-          lastDeleteClientOpId: existingMeta?.lastDeleteClientOpId ?? '',
-          lastDeleteBaseSha256: existingMeta?.lastDeleteBaseSha256,
-          lastPrivacyHlcTs: privacyEscalated
-              ? op.hlcTs
-              : (existingMeta?.lastPrivacyHlcTs ?? ''),
-          lastPrivacyDeviceId: privacyEscalated
-              ? op.deviceId
-              : (existingMeta?.lastPrivacyDeviceId ?? ''),
-          lastPrivacyClientOpId: privacyEscalated
-              ? op.clientOpId
-              : (existingMeta?.lastPrivacyClientOpId ?? ''),
-          migrationBaseSha256:
-              existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
-          downloadState: isMainPlaceholder
-              ? FileDownloadState.placeholder
-              : FileDownloadState.downloaded,
-          remoteMimeType: mimeType,
-          nowIso: nowIso,
-        );
-      });
+      effectiveConflictPrivacy = vault
+          .writeTransaction<({PrivacyLevel level, FilePrivacySource? source})>((
+            db,
+          ) {
+            db.execute(
+              'UPDATE vault_files SET byte_size = ?, mtime = ?, content_sha256 = ?, '
+              'legacy_entry_id = COALESCE(legacy_entry_id, ?) WHERE file_id = ?',
+              <Object?>[
+                isMainPlaceholder ? byteSize : incomingBytes.length,
+                mainMtimeMs,
+                sha256,
+                legacyEntryId,
+                fileId,
+              ],
+            );
+            final effectivePrivacy = _computeEffectivePrivacyInTx(
+              db,
+              fileId: fileId,
+              relPath: existing.relPath,
+              diskHasPrivateTag: conflictHasTag,
+              existingLevel: existingPrivacy.level,
+              existingSource: existingPrivacy.source,
+              incomingLevel: incomingPrivacyLevel,
+              incomingSource: incomingPrivacySource,
+              pendingOp: op,
+            );
+            _upsertFilePrivacyInTx(
+              db,
+              fileId: fileId,
+              level: effectivePrivacy.level,
+              source: effectivePrivacy.source,
+              nowIso: nowIso,
+            );
+            _upsertFileSyncMetaInTx(
+              db,
+              fileId: fileId,
+              lastKnownSha256: sha256,
+              lastKnownRelPath: existing.relPath,
+              lastKnownOsRelPath: existing.osRelPath,
+              lastContentHlcTs: op.hlcTs,
+              lastContentDeviceId: op.deviceId,
+              lastContentDeviceName: remoteDeviceName,
+              lastContentClientOpId: op.clientOpId,
+              lastContentLocalTime: opLocalTime,
+              lastPathHlcTs: existingMeta?.lastPathHlcTs ?? '',
+              lastPathDeviceId: existingMeta?.lastPathDeviceId ?? '',
+              lastPathClientOpId: existingMeta?.lastPathClientOpId ?? '',
+              lastDeleteHlcTs: existingMeta?.lastDeleteHlcTs ?? '',
+              lastDeleteDeviceId: existingMeta?.lastDeleteDeviceId ?? '',
+              lastDeleteClientOpId: existingMeta?.lastDeleteClientOpId ?? '',
+              lastDeleteBaseSha256: existingMeta?.lastDeleteBaseSha256,
+              lastKnownDeleted: false,
+              lastPrivacyHlcTs: opPrivacyTriple.hlcTs,
+              lastPrivacyDeviceId: opPrivacyTriple.deviceId,
+              lastPrivacyClientOpId: opPrivacyTriple.clientOpId,
+              migrationBaseSha256:
+                  existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
+              downloadState: isMainPlaceholder
+                  ? FileDownloadState.placeholder
+                  : FileDownloadState.downloaded,
+              remoteMimeType: mimeType,
+              nowIso: nowIso,
+            );
+            return effectivePrivacy;
+          });
       if (!isMainPlaceholder) {
         if (kind.isTextual) {
           await vault.history.recordTextVersion(
@@ -3118,16 +3310,46 @@ final class FileSyncEngine implements SyncStateStore {
           );
         }
       }
-    } else if (privacyEscalated) {
-      vault.writeTransaction<void>((db) {
-        _upsertFilePrivacyInTx(
-          db,
-          fileId: fileId,
-          level: mergedPrivacy.level,
-          source: mergedPrivacy.source,
-          nowIso: nowIso,
-        );
-      });
+    } else {
+      effectiveConflictPrivacy = vault
+          .writeTransaction<({PrivacyLevel level, FilePrivacySource? source})>((
+            db,
+          ) {
+            final effectivePrivacy = _computeEffectivePrivacyInTx(
+              db,
+              fileId: fileId,
+              relPath: existing.relPath,
+              diskHasPrivateTag: conflictHasTag,
+              existingLevel: existingPrivacy.level,
+              existingSource: existingPrivacy.source,
+              incomingLevel: incomingPrivacyLevel,
+              incomingSource: incomingPrivacySource,
+              pendingOp: op,
+            );
+            _upsertFilePrivacyInTx(
+              db,
+              fileId: fileId,
+              level: effectivePrivacy.level,
+              source: effectivePrivacy.source,
+              nowIso: nowIso,
+            );
+            if (existingMeta != null &&
+                incomingPrivacyLevel == PrivacyLevel.private) {
+              db.execute(
+                'UPDATE file_sync_meta SET last_privacy_hlc_ts = ?, '
+                'last_privacy_device_id = ?, last_privacy_client_op_id = ?, '
+                'updated_at = ? WHERE file_id = ?',
+                <Object?>[
+                  opPrivacyTriple.hlcTs,
+                  opPrivacyTriple.deviceId,
+                  opPrivacyTriple.clientOpId,
+                  nowIso,
+                  fileId,
+                ],
+              );
+            }
+            return effectivePrivacy;
+          });
     }
 
     // 2. Materialize sibling conflict copy deterministically (no duplicate if
@@ -3171,8 +3393,8 @@ final class FileSyncEngine implements SyncStateStore {
         _upsertFilePrivacyInTx(
           db,
           fileId: copyFileId,
-          level: mergedPrivacy.level,
-          source: mergedPrivacy.source,
+          level: effectiveConflictPrivacy.level,
+          source: effectiveConflictPrivacy.source,
           nowIso: nowIso,
         );
         _upsertFileSyncMetaInTx(
@@ -3193,13 +3415,17 @@ final class FileSyncEngine implements SyncStateStore {
           lastDeleteDeviceId: '',
           lastDeleteClientOpId: '',
           lastDeleteBaseSha256: null,
-          lastPrivacyHlcTs: mergedPrivacy.level == PrivacyLevel.private
+          lastKnownDeleted: false,
+          lastPrivacyHlcTs:
+              effectiveConflictPrivacy.level == PrivacyLevel.private
               ? op.hlcTs
               : '',
-          lastPrivacyDeviceId: mergedPrivacy.level == PrivacyLevel.private
+          lastPrivacyDeviceId:
+              effectiveConflictPrivacy.level == PrivacyLevel.private
               ? op.deviceId
               : '',
-          lastPrivacyClientOpId: mergedPrivacy.level == PrivacyLevel.private
+          lastPrivacyClientOpId:
+              effectiveConflictPrivacy.level == PrivacyLevel.private
               ? op.clientOpId
               : '',
           migrationBaseSha256: null,
@@ -3306,7 +3532,7 @@ final class FileSyncEngine implements SyncStateStore {
     final localPathTriple = _pathTripleOf(meta, fileId);
     final nowIso = _now().toUtc().toIso8601String();
 
-    // Always merge privacy (`INV-03`).
+    // Always merge privacy via unified OR-Set privacy rules (`INV-03`).
     final existingPrivacy = getFilePrivacy(fileId);
     var incomingLevel =
         PrivacyLevel.tryParse(op.payload['privacy_level'] as String?) ??
@@ -3318,12 +3544,10 @@ final class FileSyncEngine implements SyncStateStore {
       incomingLevel = PrivacyLevel.private;
       incomingSource ??= FilePrivacySource.folder;
     }
-    final mergedPrivacy = _mergePrivacyLatch(
-      localLevel: existingPrivacy.level,
-      localSource: existingPrivacy.source,
-      incomingLevel: incomingLevel,
-      incomingSource: incomingSource,
-    );
+    final movePrivacyTriple = incomingLevel == PrivacyLevel.private
+        ? _maxTriple(_privacyTripleOf(meta), moveTriple)
+        : _privacyTripleOf(meta);
+    final diskHasTag = _diskFileHasPrivateTag(existing);
 
     final isConcurrentMove =
         oldLogical != null &&
@@ -3335,17 +3559,40 @@ final class FileSyncEngine implements SyncStateStore {
 
     if (_compareTriples(moveTriple, localPathTriple) <= 0) {
       // Local/existing path wins!
-      if (mergedPrivacy.level != existingPrivacy.level) {
-        vault.writeTransaction<void>((db) {
-          _upsertFilePrivacyInTx(
-            db,
-            fileId: fileId,
-            level: mergedPrivacy.level,
-            source: mergedPrivacy.source,
-            nowIso: nowIso,
+      vault.writeTransaction<void>((db) {
+        final effectivePrivacy = _computeEffectivePrivacyInTx(
+          db,
+          fileId: fileId,
+          relPath: existing.relPath,
+          diskHasPrivateTag: diskHasTag,
+          existingLevel: existingPrivacy.level,
+          existingSource: existingPrivacy.source,
+          incomingLevel: incomingLevel,
+          incomingSource: incomingSource,
+          pendingOp: op,
+        );
+        _upsertFilePrivacyInTx(
+          db,
+          fileId: fileId,
+          level: effectivePrivacy.level,
+          source: effectivePrivacy.source,
+          nowIso: nowIso,
+        );
+        if (meta != null && incomingLevel == PrivacyLevel.private) {
+          db.execute(
+            'UPDATE file_sync_meta SET last_privacy_hlc_ts = ?, '
+            'last_privacy_device_id = ?, last_privacy_client_op_id = ?, '
+            'updated_at = ? WHERE file_id = ?',
+            <Object?>[
+              movePrivacyTriple.hlcTs,
+              movePrivacyTriple.deviceId,
+              movePrivacyTriple.clientOpId,
+              nowIso,
+              fileId,
+            ],
           );
-        });
-      }
+        }
+      });
       if (isConcurrentMove) {
         _recordNotice(
           kind: 'move_conflict',
@@ -3435,13 +3682,29 @@ final class FileSyncEngine implements SyncStateStore {
         mapped: mapped,
         pathConflictKind: pathConflictKind,
       );
+      final effectivePrivacy = _computeEffectivePrivacyInTx(
+        db,
+        fileId: fileId,
+        relPath: mapped.relPath,
+        diskHasPrivateTag: diskHasTag,
+        existingLevel: existingPrivacy.level,
+        existingSource: existingPrivacy.source,
+        incomingLevel: incomingLevel,
+        incomingSource: incomingSource,
+        pendingOp: op,
+      );
       _upsertFilePrivacyInTx(
         db,
         fileId: fileId,
-        level: mergedPrivacy.level,
-        source: mergedPrivacy.source,
+        level: effectivePrivacy.level,
+        source: effectivePrivacy.source,
         nowIso: nowIso,
       );
+      final nextPrivTriple =
+          (incomingLevel == PrivacyLevel.private ||
+              effectivePrivacy.level == PrivacyLevel.private)
+          ? _maxTriple(_privacyTripleOf(meta), moveTriple)
+          : _privacyTripleOf(meta);
       _upsertFileSyncMetaInTx(
         db,
         fileId: fileId,
@@ -3460,15 +3723,10 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId: meta?.lastDeleteDeviceId ?? '',
         lastDeleteClientOpId: meta?.lastDeleteClientOpId ?? '',
         lastDeleteBaseSha256: meta?.lastDeleteBaseSha256,
-        lastPrivacyHlcTs: mergedPrivacy.level == PrivacyLevel.private
-            ? _maxHlc(meta?.lastPrivacyHlcTs ?? '', op.hlcTs)
-            : (meta?.lastPrivacyHlcTs ?? ''),
-        lastPrivacyDeviceId: mergedPrivacy.level == PrivacyLevel.private
-            ? op.deviceId
-            : (meta?.lastPrivacyDeviceId ?? ''),
-        lastPrivacyClientOpId: mergedPrivacy.level == PrivacyLevel.private
-            ? op.clientOpId
-            : (meta?.lastPrivacyClientOpId ?? ''),
+        lastKnownDeleted: meta?.lastKnownDeleted ?? existing.isDeleted,
+        lastPrivacyHlcTs: nextPrivTriple.hlcTs,
+        lastPrivacyDeviceId: nextPrivTriple.deviceId,
+        lastPrivacyClientOpId: nextPrivTriple.clientOpId,
         migrationBaseSha256: meta?.migrationBaseSha256,
         downloadState: meta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType: meta?.remoteMimeType ?? _inferMimeType(mapped.relPath),
@@ -3542,6 +3800,7 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId: op.deviceId,
         lastDeleteClientOpId: op.clientOpId,
         lastDeleteBaseSha256: baseSha ?? existing.contentSha256,
+        lastKnownDeleted: true,
         lastPrivacyHlcTs: meta?.lastPrivacyHlcTs ?? '',
         lastPrivacyDeviceId: meta?.lastPrivacyDeviceId ?? '',
         lastPrivacyClientOpId: meta?.lastPrivacyClientOpId ?? '',
@@ -3631,7 +3890,7 @@ final class FileSyncEngine implements SyncStateStore {
         _isPathInPrivateFolder(oldClean) ||
         _isPathInPrivateFolder(newClean);
 
-    await _relocateFolderSubtreeOnDiskAndDb(
+    final migratedSubfolders = await _relocateFolderSubtreeOnDiskAndDb(
       oldLogicalDir: oldClean,
       oldOsDir: oldOsDir,
       newMappedDir: newMapped,
@@ -3640,10 +3899,14 @@ final class FileSyncEngine implements SyncStateStore {
 
     final nowIso = _now().toUtc().toIso8601String();
     vault.writeTransaction<void>((db) {
-      db.execute(
-        'UPDATE sync_folders SET deleted_at = ?, updated_at = ? WHERE rel_path = ?',
-        <Object?>[nowIso, nowIso, oldClean],
-      );
+      if (oldClean != newMapped.relPath) {
+        final oldPrefix = '$oldClean/';
+        db.execute(
+          'UPDATE sync_folders SET deleted_at = ?, updated_at = ? '
+          'WHERE rel_path = ? OR substr(rel_path, 1, length(?)) = ?',
+          <Object?>[nowIso, nowIso, oldClean, oldPrefix, oldPrefix],
+        );
+      }
       _upsertSyncFolderInTx(
         db,
         mapped: newMapped,
@@ -3654,6 +3917,24 @@ final class FileSyncEngine implements SyncStateStore {
         deletedAtIso: null,
         nowIso: nowIso,
       );
+      if (effectivePrivate) {
+        _markSubtreePrivateInTx(db, newMapped.relPath, nowIso: nowIso);
+      }
+      for (final sub in migratedSubfolders) {
+        _upsertSyncFolderInTx(
+          db,
+          mapped: sub.mapped,
+          isPrivate: sub.isPrivate,
+          hlcTs: op.hlcTs,
+          deviceId: op.deviceId,
+          clientOpId: op.clientOpId,
+          deletedAtIso: null,
+          nowIso: nowIso,
+        );
+        if (sub.isPrivate) {
+          _markSubtreePrivateInTx(db, sub.mapped.relPath, nowIso: nowIso);
+        }
+      }
     });
     return const _ApplyOpOutcome();
   }
@@ -3703,47 +3984,91 @@ final class FileSyncEngine implements SyncStateStore {
     }
     final fileId = (op.payload['file_id'] as String?) ?? op.entityId;
     final record = vault.index.byId(fileId);
-    if (record == null) {
-      return;
-    }
     final meta = _readFileSyncMeta(fileId);
     final downgradeTriple = _CausalTriple(op.hlcTs, op.deviceId, op.clientOpId);
-    final privacyTriple = _privacyTripleOf(meta);
+    final nowIso = _now().toUtc().toIso8601String();
 
-    // Private always wins against stale/older downgrade!
-    if (privacyTriple.hlcTs.isNotEmpty &&
-        _compareTriples(downgradeTriple, privacyTriple) <= 0) {
-      return;
-    }
-    if (_isPathInPrivateFolder(record.relPath)) {
-      return;
-    }
-    final diskFile = vault.layout.fileOf(record.osRelPath);
-    if (record.kind == VaultFileKind.markdown && diskFile.existsSync()) {
-      final text = utf8.decode(
-        diskFile.readAsBytesSync(),
-        allowMalformed: true,
-      );
-      if (_bfm.parse(text).hasPrivateToken) {
+    final rawCleared = op.payload['cleared_private_op_ids'];
+    final explicitClearedIds = rawCleared is List
+        ? rawCleared
+              .whereType<String>()
+              .where((id) => id.isNotEmpty)
+              .toList(growable: false)
+        : null;
+
+    final diskHasTag = record != null && _diskFileHasPrivateTag(record);
+    final existingPrivacy = record != null
+        ? getFilePrivacy(fileId)
+        : (level: PrivacyLevel.normal, source: null);
+
+    vault.writeTransaction<void>((db) {
+      if (explicitClearedIds != null) {
+        _recordClearedPrivateOpIdsInTx(db, fileId, explicitClearedIds);
+      } else {
+        // Fallback for synthetic `privacy.downgrade` ops that omit
+        // `cleared_private_op_ids`: clear only observed private ops causally
+        // `<= downgradeTriple`.
+        final legacyRows = db.select(
+          'SELECT client_op_id, hlc_ts, device_id FROM sync_oplog '
+          'WHERE entity_id = ? '
+          "AND entity_type IN ('vault_file', 'file_privacy') "
+          "AND op_type != 'privacy.downgrade' "
+          "AND privacy_level = 'private'",
+          <Object?>[fileId],
+        );
+        final fallbackCleared = <String>[];
+        for (final row in legacyRows) {
+          final opId = row['client_op_id'] as String;
+          final triple = _CausalTriple(
+            row['hlc_ts'] as String,
+            row['device_id'] as String,
+            opId,
+          );
+          if (_compareTriples(triple, downgradeTriple) <= 0) {
+            fallbackCleared.add(opId);
+          }
+        }
+        _recordClearedPrivateOpIdsInTx(db, fileId, fallbackCleared);
+      }
+
+      if (record == null) {
         return;
       }
-    }
 
-    final nowIso = _now().toUtc().toIso8601String();
-    vault.writeTransaction<void>((db) {
+      final effectivePrivacy = _computeEffectivePrivacyInTx(
+        db,
+        fileId: fileId,
+        relPath: record.relPath,
+        diskHasPrivateTag: diskHasTag,
+        existingLevel: existingPrivacy.level,
+        existingSource: existingPrivacy.source,
+        incomingLevel: PrivacyLevel.normal,
+        incomingSource: null,
+        pendingOp: op,
+      );
       _upsertFilePrivacyInTx(
         db,
         fileId: fileId,
-        level: PrivacyLevel.normal,
-        source: null,
+        level: effectivePrivacy.level,
+        source: effectivePrivacy.source,
         nowIso: nowIso,
       );
       if (meta != null) {
+        final nextPrivTriple = _maxTriple(
+          _privacyTripleOf(meta),
+          downgradeTriple,
+        );
         db.execute(
           'UPDATE file_sync_meta SET last_privacy_hlc_ts = ?, '
           'last_privacy_device_id = ?, last_privacy_client_op_id = ?, '
           'updated_at = ? WHERE file_id = ?',
-          <Object?>[op.hlcTs, op.deviceId, op.clientOpId, nowIso, fileId],
+          <Object?>[
+            nextPrivTriple.hlcTs,
+            nextPrivTriple.deviceId,
+            nextPrivTriple.clientOpId,
+            nowIso,
+            fileId,
+          ],
         );
       }
     });
@@ -3751,32 +4076,55 @@ final class FileSyncEngine implements SyncStateStore {
 
   void _applyFilePrivacyRowOp(SyncOpEnvelope op) {
     final fileId = (op.payload['file_id'] as String?) ?? op.entityId;
-    if (vault.index.byId(fileId) == null) {
+    final record = vault.index.byId(fileId);
+    if (record == null) {
       return;
     }
     final existing = getFilePrivacy(fileId);
+    final meta = _readFileSyncMeta(fileId);
     final incomingLevel =
         PrivacyLevel.tryParse(op.payload['privacy_level'] as String?) ??
         op.privacyLevel;
     final incomingSource = FilePrivacySource.tryParse(
       op.payload['privacy_source'] as String?,
     );
-    // Non-downgrade `file_privacy` row ops strictly latch `private`.
-    final merged = _mergePrivacyLatch(
-      localLevel: existing.level,
-      localSource: existing.source,
-      incomingLevel: incomingLevel,
-      incomingSource: incomingSource,
-    );
+    final diskHasTag = _diskFileHasPrivateTag(record);
     final nowIso = _now().toUtc().toIso8601String();
+    final opTriple = _CausalTriple(op.hlcTs, op.deviceId, op.clientOpId);
     vault.writeTransaction<void>((db) {
+      final effective = _computeEffectivePrivacyInTx(
+        db,
+        fileId: fileId,
+        relPath: record.relPath,
+        diskHasPrivateTag: diskHasTag,
+        existingLevel: existing.level,
+        existingSource: existing.source,
+        incomingLevel: incomingLevel,
+        incomingSource: incomingSource,
+        pendingOp: op,
+      );
       _upsertFilePrivacyInTx(
         db,
         fileId: fileId,
-        level: merged.level,
-        source: merged.source,
+        level: effective.level,
+        source: effective.source,
         nowIso: nowIso,
       );
+      if (meta != null && incomingLevel == PrivacyLevel.private) {
+        final nextPrivTriple = _maxTriple(_privacyTripleOf(meta), opTriple);
+        db.execute(
+          'UPDATE file_sync_meta SET last_privacy_hlc_ts = ?, '
+          'last_privacy_device_id = ?, last_privacy_client_op_id = ?, '
+          'updated_at = ? WHERE file_id = ?',
+          <Object?>[
+            nextPrivTriple.hlcTs,
+            nextPrivTriple.deviceId,
+            nextPrivTriple.clientOpId,
+            nowIso,
+            fileId,
+          ],
+        );
+      }
     });
   }
 
@@ -3955,6 +4303,7 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId: vault.deviceId,
         lastDeleteClientOpId: clientOpId,
         lastDeleteBaseSha256: baseSha,
+        lastKnownDeleted: true,
         lastPrivacyHlcTs: prevMeta?.lastPrivacyHlcTs ?? '',
         lastPrivacyDeviceId: prevMeta?.lastPrivacyDeviceId ?? '',
         lastPrivacyClientOpId: prevMeta?.lastPrivacyClientOpId ?? '',
@@ -4041,9 +4390,25 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId: prevMeta.lastDeleteDeviceId,
         lastDeleteClientOpId: prevMeta.lastDeleteClientOpId,
         lastDeleteBaseSha256: prevMeta.lastDeleteBaseSha256,
-        lastPrivacyHlcTs: prevMeta.lastPrivacyHlcTs,
-        lastPrivacyDeviceId: prevMeta.lastPrivacyDeviceId,
-        lastPrivacyClientOpId: prevMeta.lastPrivacyClientOpId,
+        lastKnownDeleted: prevMeta.lastKnownDeleted,
+        lastPrivacyHlcTs: mergedPrivacy.level == PrivacyLevel.private
+            ? _maxTriple(
+                _privacyTripleOf(prevMeta),
+                _CausalTriple(hlcTs, vault.deviceId, clientOpId),
+              ).hlcTs
+            : prevMeta.lastPrivacyHlcTs,
+        lastPrivacyDeviceId: mergedPrivacy.level == PrivacyLevel.private
+            ? _maxTriple(
+                _privacyTripleOf(prevMeta),
+                _CausalTriple(hlcTs, vault.deviceId, clientOpId),
+              ).deviceId
+            : prevMeta.lastPrivacyDeviceId,
+        lastPrivacyClientOpId: mergedPrivacy.level == PrivacyLevel.private
+            ? _maxTriple(
+                _privacyTripleOf(prevMeta),
+                _CausalTriple(hlcTs, vault.deviceId, clientOpId),
+              ).clientOpId
+            : prevMeta.lastPrivacyClientOpId,
         migrationBaseSha256: prevMeta.migrationBaseSha256,
         downloadState: prevMeta.downloadState,
         remoteMimeType: prevMeta.remoteMimeType,
@@ -4233,23 +4598,128 @@ final class FileSyncEngine implements SyncStateStore {
     });
   }
 
-  Future<void> _relocateFolderSubtreeOnDiskAndDb({
+  Future<List<({MappedLocalPath mapped, bool isPrivate})>>
+  _relocateFolderSubtreeOnDiskAndDb({
     required String oldLogicalDir,
     required String oldOsDir,
     required MappedLocalPath newMappedDir,
     required bool isPrivate,
   }) async {
-    final activeFiles = vault.mainDatabase.select(
-      'SELECT file_id, rel_path, os_rel_path, content_sha256, byte_size '
-      'FROM vault_files WHERE deleted_at IS NULL '
-      'AND (rel_path = ? OR substr(rel_path, 1, ?) = ?) '
-      'ORDER BY rel_path ASC',
-      <Object?>[oldLogicalDir, oldLogicalDir.length + 1, '$oldLogicalDir/'],
+    // 1. Discover all descendant `sync_folders` rows BEFORE moving so private
+    //    subfolders inside a non-private parent preserve both `sync_folders`
+    //    entries and `.blink-private` disk markers (`INV-03`).
+    final oldPrefix = '$oldLogicalDir/';
+    final descendantFolderRows = vault.mainDatabase.select(
+      'SELECT * FROM sync_folders WHERE deleted_at IS NULL '
+      'AND substr(rel_path, 1, length(?)) = ? '
+      'ORDER BY length(rel_path) ASC, rel_path ASC',
+      <Object?>[oldPrefix, oldPrefix],
     );
+    final migratedSubfolders = <({MappedLocalPath mapped, bool isPrivate})>[];
+    final migratedByRelPath =
+        <String, ({MappedLocalPath mapped, bool isPrivate})>{};
+    final privateSubfolderPrefixes = <String>[];
 
     await vault.layout
         .directoryOf(newMappedDir.osRelPath)
         .create(recursive: true);
+
+    for (final row in descendantFolderRows) {
+      final oldSubLogical = row['rel_path'] as String;
+      final oldSubOs = row['os_rel_path'] as String;
+      final subWasPrivate = (row['is_private'] as int) == 1;
+      final effectiveSubPrivate = isPrivate || subWasPrivate;
+      final suffix = oldSubLogical.substring(oldLogicalDir.length);
+      final newSubLogical = '${newMappedDir.relPath}$suffix';
+      final newSubMapped = _mapPathForLocalVault(
+        newSubLogical,
+        isDirectory: true,
+      );
+      await vault.layout
+          .directoryOf(newSubMapped.osRelPath)
+          .create(recursive: true);
+      final entry = (mapped: newSubMapped, isPrivate: effectiveSubPrivate);
+      migratedSubfolders.add(entry);
+      migratedByRelPath[newSubMapped.relPath] = entry;
+      if (effectiveSubPrivate) {
+        privateSubfolderPrefixes.add('${newSubMapped.relPath}/');
+        final oldSubMarkerRel =
+            '$oldSubOs/${FileVaultLayout.privateFolderMarker}';
+        final newSubMarkerRel =
+            '${newSubMapped.osRelPath}/${FileVaultLayout.privateFolderMarker}';
+        if (await vault.layout.fileOf(oldSubMarkerRel).exists()) {
+          if (oldSubMarkerRel != newSubMarkerRel) {
+            await _moveDiskFileWithEcho(
+              fromOsRelPath: oldSubMarkerRel,
+              toOsRelPath: newSubMarkerRel,
+            );
+          }
+        } else {
+          await _writeEmptyPrivateMarkerWithEcho(newSubMarkerRel);
+        }
+      }
+    }
+
+    // 2. Also scan disk under `oldOsDir` for any `.blink-private` markers that
+    //    lived on disk without a corresponding `sync_folders` row.
+    final oldDirOnDisk = vault.layout.directoryOf(oldOsDir);
+    if (await oldDirOnDisk.exists()) {
+      final oldOsNorm = p.normalize(oldDirOnDisk.path);
+      final entities = oldDirOnDisk.listSync(
+        recursive: true,
+        followLinks: false,
+      );
+      for (final entity in entities) {
+        if (entity is! File) {
+          continue;
+        }
+        if (p.basename(entity.path) != FileVaultLayout.privateFolderMarker) {
+          continue;
+        }
+        final relFromOld = p
+            .relative(entity.path, from: oldOsNorm)
+            .replaceAll('\\', '/');
+        final slash = relFromOld.lastIndexOf('/');
+        if (slash <= 0) {
+          // Marker directly inside `oldOsDir` — handled below.
+          continue;
+        }
+        final subOsRelFromOld = relFromOld.substring(0, slash);
+        final oldSubMarkerOs = '$oldOsDir/$relFromOld';
+        final candidateLogical = '${newMappedDir.relPath}/$subOsRelFromOld';
+        final newSubMapped = _mapPathForLocalVault(
+          candidateLogical,
+          isDirectory: true,
+        );
+        final newSubMarkerOs =
+            '${newSubMapped.osRelPath}/${FileVaultLayout.privateFolderMarker}';
+        await vault.layout
+            .directoryOf(newSubMapped.osRelPath)
+            .create(recursive: true);
+        if (oldSubMarkerOs != newSubMarkerOs &&
+            await vault.layout.fileOf(oldSubMarkerOs).exists()) {
+          await _moveDiskFileWithEcho(
+            fromOsRelPath: oldSubMarkerOs,
+            toOsRelPath: newSubMarkerOs,
+          );
+        }
+        if (!migratedByRelPath.containsKey(newSubMapped.relPath)) {
+          final entry = (mapped: newSubMapped, isPrivate: true);
+          migratedSubfolders.add(entry);
+          migratedByRelPath[newSubMapped.relPath] = entry;
+          privateSubfolderPrefixes.add('${newSubMapped.relPath}/');
+        }
+      }
+    }
+
+    // 3. Relocate all active indexed files in `vault_files`.
+    final activeFiles = vault.mainDatabase.select(
+      'SELECT file_id, rel_path, os_rel_path, content_sha256, byte_size '
+      'FROM vault_files WHERE deleted_at IS NULL '
+      'AND (rel_path = ? OR substr(rel_path, 1, length(?)) = ?) '
+      'ORDER BY rel_path ASC',
+      <Object?>[oldLogicalDir, oldPrefix, oldPrefix],
+    );
     final nowIso = _now().toUtc().toIso8601String();
 
     for (final row in activeFiles) {
@@ -4272,6 +4742,11 @@ final class FileSyncEngine implements SyncStateStore {
           expectedByteSize: size,
         );
       }
+      final fileInPrivateSubtree =
+          isPrivate ||
+          privateSubfolderPrefixes.any(
+            (prefix) => newMapped.relPath.startsWith(prefix),
+          );
       vault.writeTransaction<void>((db) {
         _updateVaultFilePathsInTx(
           db,
@@ -4286,7 +4761,7 @@ final class FileSyncEngine implements SyncStateStore {
             <Object?>[newMapped.relPath, newMapped.osRelPath, nowIso, fileId],
           );
         }
-        if (isPrivate) {
+        if (fileInPrivateSubtree) {
           final existingPriv = getFilePrivacy(fileId);
           if (existingPriv.level != PrivacyLevel.private) {
             _upsertFilePrivacyInTx(
@@ -4301,31 +4776,94 @@ final class FileSyncEngine implements SyncStateStore {
       });
     }
 
-    // Move `.blink-private` marker if it lived outside `vault_files`.
+    // 4. Move root `.blink-private` marker if the moved folder itself is private.
     if (isPrivate) {
-      final oldMarker = vault.layout.fileOf(
-        '$oldOsDir/${FileVaultLayout.privateFolderMarker}',
-      );
+      final oldMarkerRel = '$oldOsDir/${FileVaultLayout.privateFolderMarker}';
       final newMarkerRel =
           '${newMappedDir.osRelPath}/${FileVaultLayout.privateFolderMarker}';
-      final newMarker = vault.layout.fileOf(newMarkerRel);
-      if (await oldMarker.exists() && !await newMarker.exists()) {
-        await _moveDiskFileWithEcho(
-          fromOsRelPath: '$oldOsDir/${FileVaultLayout.privateFolderMarker}',
-          toOsRelPath: newMarkerRel,
-        );
-      } else if (!await newMarker.exists()) {
-        await writeBytesAtomically(newMarker, Uint8List(0));
+      if (await vault.layout.fileOf(oldMarkerRel).exists()) {
+        if (oldMarkerRel != newMarkerRel) {
+          await _moveDiskFileWithEcho(
+            fromOsRelPath: oldMarkerRel,
+            toOsRelPath: newMarkerRel,
+          );
+        }
+      } else {
+        await _writeEmptyPrivateMarkerWithEcho(newMarkerRel);
       }
     }
 
-    // Clean up old directory if now empty.
+    // 5. Clean up now-empty old subdirectories bottom-up (then `oldOsDir`).
     if (oldOsDir != newMappedDir.osRelPath) {
-      final oldDir = vault.layout.directoryOf(oldOsDir);
-      if (await oldDir.exists() &&
-          oldDir.listSync(followLinks: false).isEmpty) {
-        vault.echo.expectAbsent(oldOsDir);
-        await oldDir.delete();
+      await _pruneEmptySubdirsBottomUp(
+        oldOsDir: oldOsDir,
+        preserveOsDir: newMappedDir.osRelPath,
+      );
+    }
+
+    return migratedSubfolders;
+  }
+
+  Future<void> _writeEmptyPrivateMarkerWithEcho(String markerOsRel) async {
+    final markerFile = vault.layout.fileOf(markerOsRel);
+    if (await markerFile.exists()) {
+      return;
+    }
+    final empty = Uint8List(0);
+    final sha = sha256OfBytes(empty);
+    final ticket = vault.echo.beginSelfWrite(
+      markerOsRel,
+      sha,
+      expectedByteSize: 0,
+    );
+    try {
+      await writeBytesAtomically(markerFile, empty);
+      vault.echo.commitSelfWrite(ticket);
+    } catch (_) {
+      vault.echo.abortSelfWrite(ticket);
+      rethrow;
+    }
+  }
+
+  Future<void> _pruneEmptySubdirsBottomUp({
+    required String oldOsDir,
+    required String preserveOsDir,
+  }) async {
+    final oldDir = vault.layout.directoryOf(oldOsDir);
+    if (!await oldDir.exists()) {
+      return;
+    }
+    final preserveNorm = p.normalize(
+      vault.layout.directoryOf(preserveOsDir).path,
+    );
+    final rootNorm = p.normalize(vault.layout.root.path);
+    final subdirs = <Directory>[];
+    for (final entity in oldDir.listSync(recursive: true, followLinks: false)) {
+      if (entity is Directory) {
+        subdirs.add(entity);
+      }
+    }
+    // Deepest subdirectories first so empty parents collapse cleanly.
+    subdirs.sort((a, b) => b.path.length.compareTo(a.path.length));
+    subdirs.add(oldDir);
+
+    for (final dir in subdirs) {
+      final norm = p.normalize(dir.path);
+      if (norm == preserveNorm || p.isWithin(norm, preserveNorm)) {
+        continue;
+      }
+      if (!dir.existsSync()) {
+        continue;
+      }
+      if (dir.listSync(followLinks: false).isNotEmpty) {
+        continue;
+      }
+      final rel = p.relative(norm, from: rootNorm).replaceAll('\\', '/');
+      vault.echo.expectAbsent(rel);
+      try {
+        await dir.delete();
+      } on FileSystemException {
+        // Leave non-empty or concurrently locked directories untouched.
       }
     }
   }
@@ -4532,7 +5070,7 @@ final class FileSyncEngine implements SyncStateStore {
   }
 
   bool _isPathInPrivateFolder(String logicalRelPath) {
-    final clean = logicalRelPath.trim();
+    final clean = logicalRelPath;
     if (clean == FileVaultLayout.privateFolderMarker ||
         clean.endsWith('/${FileVaultLayout.privateFolderMarker}')) {
       return true;
@@ -4998,10 +5536,11 @@ final class FileSyncEngine implements SyncStateStore {
     String folderLogicalRelPath, {
     required String nowIso,
   }) {
+    final prefix = '$folderLogicalRelPath/';
     final rows = db.select(
       'SELECT file_id FROM vault_files WHERE deleted_at IS NULL '
-      'AND substr(rel_path, 1, ?) = ?',
-      <Object?>[folderLogicalRelPath.length + 1, '$folderLogicalRelPath/'],
+      'AND substr(rel_path, 1, length(?)) = ?',
+      <Object?>[prefix, prefix],
     );
     for (final row in rows) {
       final fid = row['file_id'] as String;
@@ -5082,6 +5621,7 @@ final class FileSyncEngine implements SyncStateStore {
     required String lastDeleteDeviceId,
     required String lastDeleteClientOpId,
     required String? lastDeleteBaseSha256,
+    required bool lastKnownDeleted,
     required String lastPrivacyHlcTs,
     required String lastPrivacyDeviceId,
     required String lastPrivacyClientOpId,
@@ -5096,10 +5636,11 @@ final class FileSyncEngine implements SyncStateStore {
       'last_content_hlc_ts, last_content_device_id, last_content_device_name, '
       'last_content_client_op_id, last_content_local_time, '
       'last_path_hlc_ts, last_path_device_id, last_path_client_op_id, '
-      'last_delete_hlc_ts, last_delete_device_id, last_delete_client_op_id, last_delete_base_sha256, '
+      'last_delete_hlc_ts, last_delete_device_id, last_delete_client_op_id, '
+      'last_delete_base_sha256, last_known_deleted, '
       'last_privacy_hlc_ts, last_privacy_device_id, last_privacy_client_op_id, '
       'migration_base_sha256, download_state, remote_mime_type, updated_at) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(file_id) DO UPDATE SET '
       'last_known_sha256 = excluded.last_known_sha256, '
       'last_known_rel_path = excluded.last_known_rel_path, '
@@ -5116,6 +5657,7 @@ final class FileSyncEngine implements SyncStateStore {
       'last_delete_device_id = excluded.last_delete_device_id, '
       'last_delete_client_op_id = excluded.last_delete_client_op_id, '
       'last_delete_base_sha256 = excluded.last_delete_base_sha256, '
+      'last_known_deleted = excluded.last_known_deleted, '
       'last_privacy_hlc_ts = excluded.last_privacy_hlc_ts, '
       'last_privacy_device_id = excluded.last_privacy_device_id, '
       'last_privacy_client_op_id = excluded.last_privacy_client_op_id, '
@@ -5140,6 +5682,7 @@ final class FileSyncEngine implements SyncStateStore {
         lastDeleteDeviceId,
         lastDeleteClientOpId,
         lastDeleteBaseSha256,
+        lastKnownDeleted ? 1 : 0,
         lastPrivacyHlcTs,
         lastPrivacyDeviceId,
         lastPrivacyClientOpId,
@@ -5391,7 +5934,342 @@ final class FileSyncEngine implements SyncStateStore {
     return a.clientOpId.compareTo(b.clientOpId);
   }
 
-  static String _maxHlc(String a, String b) => a.compareTo(b) >= 0 ? a : b;
+  static _CausalTriple _maxTriple(_CausalTriple a, _CausalTriple b) =>
+      _compareTriples(a, b) >= 0 ? a : b;
+
+  void _validateRemoteOpEnvelope(SyncOpEnvelope op) {
+    if (op.entityLayer == SyncEntityLayer.ai) {
+      return;
+    }
+    switch (op.opType) {
+      case FileSyncOpTypes.filePut:
+        final rawRel = op.payload['rel_path'] as String?;
+        if (rawRel != null && rawRel.isNotEmpty) {
+          FileSyncPathMapper.validateLogicalRelPath(rawRel);
+        }
+      case FileSyncOpTypes.fileMove:
+        final rawNew = op.payload['new_rel_path'] as String?;
+        final rawOld = op.payload['old_rel_path'] as String?;
+        if (rawNew != null && rawNew.isNotEmpty) {
+          FileSyncPathMapper.validateLogicalRelPath(rawNew);
+        }
+        if (rawOld != null && rawOld.isNotEmpty) {
+          FileSyncPathMapper.validateLogicalRelPath(rawOld);
+        }
+      case FileSyncOpTypes.folderCreate:
+      case FileSyncOpTypes.folderDelete:
+        final rawRel = op.payload['rel_path'] as String? ?? op.entityId;
+        if (rawRel.isNotEmpty) {
+          FileSyncPathMapper.validateLogicalRelPath(rawRel);
+        }
+      case FileSyncOpTypes.folderMove:
+        final rawOld = op.payload['old_rel_path'] as String?;
+        final rawNew = op.payload['new_rel_path'] as String?;
+        if (rawOld != null && rawOld.isNotEmpty) {
+          FileSyncPathMapper.validateLogicalRelPath(rawOld);
+        }
+        if (rawNew != null && rawNew.isNotEmpty) {
+          FileSyncPathMapper.validateLogicalRelPath(rawNew);
+        }
+    }
+  }
+
+  bool _recordRemoteOpInOplog(
+    SyncOpEnvelope op,
+  ) => vault.writeTransaction<bool>((db) {
+    final dup = db.select(
+      'SELECT seq_id FROM sync_oplog WHERE device_id = ? AND client_op_id = ? LIMIT 1',
+      <Object?>[op.deviceId, op.clientOpId],
+    );
+    if (dup.isNotEmpty) {
+      return false;
+    }
+    db.execute(
+      'INSERT INTO sync_oplog '
+      '(device_id, client_op_id, hlc_ts, base_revision, entity_layer, entity_type, '
+      'entity_id, op_type, op_origin, privacy_level, payload_json, created_at) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      <Object?>[
+        op.deviceId,
+        op.clientOpId,
+        op.hlcTs,
+        op.baseRevision,
+        op.entityLayer.wireValue,
+        op.entityType,
+        op.entityId,
+        op.opType,
+        op.opOrigin,
+        op.privacyLevel.wireValue,
+        op.payloadJson,
+        op.createdAtUtc.toUtc().toIso8601String(),
+      ],
+    );
+    return true;
+  });
+
+  static ({Set<int> supersededIndices, Map<int, String?> effectiveBaseByIndex})
+  _analyzeSupersededPutChains(List<SyncOpEnvelope> ops) {
+    final supersededIndices = <int>{};
+    final effectiveBaseByIndex = <int, String?>{};
+    for (var i = 0; i < ops.length; i++) {
+      final op = ops[i];
+      if (op.entityType != FileSyncEntityTypes.vaultFile ||
+          op.opType != FileSyncOpTypes.filePut) {
+        continue;
+      }
+      final sha = op.payload['sha256'] as String?;
+      if (sha == null || sha.isEmpty) {
+        continue;
+      }
+      final origBase = effectiveBaseByIndex.containsKey(i)
+          ? effectiveBaseByIndex[i]
+          : _nonEmptyString(op.payload['base_sha256']);
+      for (var j = i + 1; j < ops.length; j++) {
+        final next = ops[j];
+        if (next.deviceId == op.deviceId &&
+            next.entityType == FileSyncEntityTypes.vaultFile &&
+            next.entityId == op.entityId &&
+            next.opType == FileSyncOpTypes.filePut &&
+            _nonEmptyString(next.payload['base_sha256']) == sha) {
+          supersededIndices.add(i);
+          effectiveBaseByIndex[j] = origBase;
+          break;
+        }
+      }
+    }
+    return (
+      supersededIndices: supersededIndices,
+      effectiveBaseByIndex: effectiveBaseByIndex,
+    );
+  }
+
+  static bool _isSupersededByDeleteInBatch(
+    List<SyncOpEnvelope> sortedOps,
+    int putIndex,
+    String putSha,
+  ) {
+    final putOp = sortedOps[putIndex];
+    final putTriple = _CausalTriple(
+      putOp.hlcTs,
+      putOp.deviceId,
+      putOp.clientOpId,
+    );
+    for (var j = putIndex + 1; j < sortedOps.length; j++) {
+      final later = sortedOps[j];
+      if (later.entityType == FileSyncEntityTypes.vaultFile &&
+          later.entityId == putOp.entityId &&
+          later.opType == FileSyncOpTypes.fileDelete) {
+        final laterBase = _nonEmptyString(later.payload['base_sha256']);
+        final laterTriple = _CausalTriple(
+          later.hlcTs,
+          later.deviceId,
+          later.clientOpId,
+        );
+        if (_compareTriples(laterTriple, putTriple) > 0 &&
+            (laterBase == null || laterBase == putSha)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  Set<int> _readTransportSentSeqs(String transportId, {required int afterSeq}) {
+    final rows = vault.mainDatabase.select(
+      'SELECT seq_id FROM sync_transport_sent '
+      'WHERE transport_id = ? AND seq_id > ?',
+      <Object?>[transportId, afterSeq],
+    );
+    return rows.map((r) => r['seq_id'] as int).toSet();
+  }
+
+  void _syncTransportSentSeqs(
+    String transportId, {
+    required List<int> addSeqs,
+    required List<int> pruneSeqs,
+  }) {
+    if (addSeqs.isEmpty && pruneSeqs.isEmpty) {
+      return;
+    }
+    vault.writeTransaction<void>((db) {
+      if (addSeqs.isNotEmpty) {
+        final insertStmt = db.prepare(
+          'INSERT INTO sync_transport_sent (transport_id, seq_id) '
+          'VALUES (?, ?) ON CONFLICT(transport_id, seq_id) DO NOTHING',
+        );
+        try {
+          for (final seq in addSeqs) {
+            insertStmt.execute(<Object?>[transportId, seq]);
+          }
+        } finally {
+          insertStmt.close();
+        }
+      }
+      if (pruneSeqs.isNotEmpty) {
+        final deleteStmt = db.prepare(
+          'DELETE FROM sync_transport_sent WHERE transport_id = ? AND seq_id = ?',
+        );
+        try {
+          for (final seq in pruneSeqs) {
+            deleteStmt.execute(<Object?>[transportId, seq]);
+          }
+        } finally {
+          deleteStmt.close();
+        }
+      }
+    });
+  }
+
+  List<String> _readObservedPrivateOpIds(Database db, String fileId) {
+    final rows = db.select(
+      'SELECT client_op_id FROM sync_oplog '
+      'WHERE entity_id = ? '
+      "AND entity_type IN ('vault_file', 'file_privacy') "
+      "AND op_type != 'privacy.downgrade' "
+      "AND privacy_level = 'private' "
+      'ORDER BY seq_id ASC',
+      <Object?>[fileId],
+    );
+    return rows.map((r) => r['client_op_id'] as String).toList(growable: false);
+  }
+
+  void _recordClearedPrivateOpIdsInTx(
+    Database db,
+    String fileId,
+    List<String> opIds,
+  ) {
+    if (opIds.isEmpty) {
+      return;
+    }
+    final stmt = db.prepare(
+      'INSERT INTO file_privacy_clears (file_id, cleared_op_id) '
+      'VALUES (?, ?) ON CONFLICT(file_id, cleared_op_id) DO NOTHING',
+    );
+    try {
+      for (final opId in opIds) {
+        if (opId.isNotEmpty) {
+          stmt.execute(<Object?>[fileId, opId]);
+        }
+      }
+    } finally {
+      stmt.close();
+    }
+  }
+
+  /// Unified deterministic OR-Set privacy merge (`INV-03`, `INV-05`).
+  ///
+  /// - Intrinsic folder (`.blink-private`) or `#private` tag always wins.
+  /// - If no explicit `privacy.downgrade` has ever been recorded for [fileId],
+  ///   privacy monotonically latches to `private`.
+  /// - Once one or more `privacy.downgrade` ops exist for [fileId], the file
+  ///   remains `private` iff ANY private op (already in `sync_oplog` OR
+  ///   [pendingOp]) is NOT present in `file_privacy_clears`, guaranteeing
+  ///   order-independent, clock-skew-proof convergence across peers where
+  ///   concurrent private edits ALWAYS beat an unobserved downgrade.
+  ({PrivacyLevel level, FilePrivacySource? source})
+  _computeEffectivePrivacyInTx(
+    Database db, {
+    required String fileId,
+    required String relPath,
+    required bool diskHasPrivateTag,
+    required PrivacyLevel existingLevel,
+    required FilePrivacySource? existingSource,
+    required PrivacyLevel incomingLevel,
+    required FilePrivacySource? incomingSource,
+    SyncOpEnvelope? pendingOp,
+  }) {
+    if (_isPathInPrivateFolder(relPath)) {
+      return (level: PrivacyLevel.private, source: FilePrivacySource.folder);
+    }
+    if (diskHasPrivateTag) {
+      return (level: PrivacyLevel.private, source: FilePrivacySource.tag);
+    }
+
+    final isPendingDowngrade =
+        pendingOp != null &&
+        pendingOp.opType == FileSyncOpTypes.privacyDowngrade &&
+        pendingOp.payload['explicit_user_action'] == true;
+    final hasAnyDowngrade =
+        isPendingDowngrade ||
+        db.select(
+          'SELECT 1 FROM sync_oplog WHERE entity_id = ? AND op_type = ? LIMIT 1',
+          <Object?>[fileId, FileSyncOpTypes.privacyDowngrade],
+        ).isNotEmpty;
+
+    if (!hasAnyDowngrade) {
+      return _mergePrivacyLatch(
+        localLevel: existingLevel,
+        localSource: existingSource,
+        incomingLevel: incomingLevel,
+        incomingSource: incomingSource,
+      );
+    }
+
+    var hasUnclearedPrivateOp = db.select(
+      'SELECT 1 FROM sync_oplog o '
+      'WHERE o.entity_id = ? '
+      "AND o.entity_type IN ('vault_file', 'file_privacy') "
+      "AND o.op_type != 'privacy.downgrade' "
+      "AND o.privacy_level = 'private' "
+      'AND NOT EXISTS ('
+      '  SELECT 1 FROM file_privacy_clears c '
+      '  WHERE c.file_id = o.entity_id AND c.cleared_op_id = o.client_op_id'
+      ') LIMIT 1',
+      <Object?>[fileId],
+    ).isNotEmpty;
+
+    if (!hasUnclearedPrivateOp &&
+        pendingOp != null &&
+        pendingOp.opType != FileSyncOpTypes.privacyDowngrade &&
+        (pendingOp.privacyLevel == PrivacyLevel.private ||
+            incomingLevel == PrivacyLevel.private)) {
+      final isCleared = db.select(
+        'SELECT 1 FROM file_privacy_clears '
+        'WHERE file_id = ? AND cleared_op_id = ? LIMIT 1',
+        <Object?>[fileId, pendingOp.clientOpId],
+      ).isNotEmpty;
+      if (!isCleared) {
+        hasUnclearedPrivateOp = true;
+      }
+    }
+
+    if (hasUnclearedPrivateOp) {
+      final preferredSource =
+          (incomingLevel == PrivacyLevel.private ? incomingSource : null) ??
+          (existingLevel == PrivacyLevel.private ? existingSource : null) ??
+          FilePrivacySource.sticky;
+      return (level: PrivacyLevel.private, source: preferredSource);
+    }
+    return (level: PrivacyLevel.normal, source: null);
+  }
+
+  bool _bytesHavePrivateTag(VaultFileKind kind, Uint8List? bytes) {
+    if (kind != VaultFileKind.markdown || bytes == null) {
+      return false;
+    }
+    return _bfm.parse(utf8.decode(bytes, allowMalformed: true)).hasPrivateToken;
+  }
+
+  bool _diskFileHasPrivateTag(VaultFileRecord record) {
+    if (record.kind != VaultFileKind.markdown) {
+      return false;
+    }
+    final diskFile = vault.layout.fileOf(record.osRelPath);
+    if (!diskFile.existsSync()) {
+      return false;
+    }
+    return _bfm
+        .parse(utf8.decode(diskFile.readAsBytesSync(), allowMalformed: true))
+        .hasPrivateToken;
+  }
+
+  Future<void> _removeStaleDiskCopyForPlaceholder(String osRelPath) async {
+    final diskFile = vault.layout.fileOf(osRelPath);
+    if (await diskFile.exists()) {
+      vault.echo.expectAbsent(osRelPath);
+      await diskFile.delete();
+    }
+  }
 
   static String? _nonEmptyString(Object? value) {
     if (value is String && value.isNotEmpty) {
@@ -5600,6 +6478,7 @@ final class _FileSyncMetaRow {
     required this.lastDeleteDeviceId,
     required this.lastDeleteClientOpId,
     required this.lastDeleteBaseSha256,
+    required this.lastKnownDeleted,
     required this.lastPrivacyHlcTs,
     required this.lastPrivacyDeviceId,
     required this.lastPrivacyClientOpId,
@@ -5625,6 +6504,7 @@ final class _FileSyncMetaRow {
     lastDeleteDeviceId: row['last_delete_device_id'] as String,
     lastDeleteClientOpId: row['last_delete_client_op_id'] as String,
     lastDeleteBaseSha256: row['last_delete_base_sha256'] as String?,
+    lastKnownDeleted: (row['last_known_deleted'] as int? ?? 0) == 1,
     lastPrivacyHlcTs: row['last_privacy_hlc_ts'] as String,
     lastPrivacyDeviceId: row['last_privacy_device_id'] as String,
     lastPrivacyClientOpId: row['last_privacy_client_op_id'] as String,
@@ -5651,6 +6531,7 @@ final class _FileSyncMetaRow {
   final String lastDeleteDeviceId;
   final String lastDeleteClientOpId;
   final String? lastDeleteBaseSha256;
+  final bool lastKnownDeleted;
   final String lastPrivacyHlcTs;
   final String lastPrivacyDeviceId;
   final String lastPrivacyClientOpId;
