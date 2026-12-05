@@ -3,22 +3,34 @@ import 'dart:io';
 
 import 'package:blink_core/blink_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart' show SizedBox;
 
+import 'package:blink_client/application/file_opener_registry.dart';
+import 'package:blink_client/application/file_workspace_controller.dart';
+import 'package:blink_client/application/path_utils.dart';
 import 'package:blink_client/application/sync_controller.dart';
 import 'package:blink_client/platform/android/android_platform.dart';
 import 'package:blink_client/platform/desktop_settings.dart';
 import 'package:blink_client/platform/file_picker.dart';
 import 'package:blink_client/platform/lifecycle.dart';
+import 'package:blink_client/platform/os_shell_launcher.dart';
 import 'package:blink_client/platform/secret_store.dart';
 
 export 'package:blink_client/platform/desktop_settings.dart'
     show NoteEditorMode;
 
+/// Active storage format of the currently attached data folder.
+enum VaultStorageFormat { unknown, format2FileNative, legacyFormat1 }
+
 /// Primary navigation destinations in BLINK's Feishu-style adaptive shell.
-enum BlinkNavDestination { memos, notes, tasks, files, settings }
+///
+/// Desktop left rail order (`docs/ui.md` §4.5):
+/// `explorer` (`文件`, first & desktop home) → `memos` (`小记`) → `notes` (`笔记`)
+/// → `tasks` (`待办`) → `files` (`媒体`, legacy format 1 `附件`) → `settings` (`设置`).
+enum BlinkNavDestination { explorer, memos, notes, tasks, files, settings }
 
 /// Independent categories inside the Settings module.
-enum SettingsCategory { general, storage, sync, about }
+enum SettingsCategory { general, filesAndFolders, storage, sync, about }
 
 /// Sidebar filter modes for Quick Memos (`小记`).
 enum MemoFilterKind { all, today, privateOnly, tag, trash }
@@ -33,23 +45,56 @@ class BlinkWorkspaceController extends ChangeNotifier {
   BlinkWorkspaceController({
     required this.lifecycle,
     BlinkFilePicker? filePicker,
+    OsShellLauncher? shellLauncher,
+    FileOpenerRegistry? openerRegistry,
     VaultManager? initialVault,
+    FileVault? initialFileVault,
     BlinkSyncController? syncController,
     BlinkSecretStore? secretStore,
     LanDiscovery? lanDiscovery,
-    BlinkNavDestination initialDestination = BlinkNavDestination.memos,
+    BlinkNavDestination? initialDestination,
     SettingsCategory initialSettingsCategory = SettingsCategory.general,
     NoteEditorMode? initialNoteEditorMode,
     this.enableMirrorExporter = true,
-  }) : filePicker = filePicker ?? createDefaultBlinkFilePicker(),
+    bool? preferLegacyFormat1ForNewVault,
+    bool? isMobilePlatformOverride,
+  }) : assert(
+         initialVault == null || initialFileVault == null,
+         'Pass at most one of initialVault (format 1) or initialFileVault (format 2).',
+       ),
+       filePicker = filePicker ?? createDefaultBlinkFilePicker(),
+       shellLauncher =
+           shellLauncher ??
+           createDefaultOsShellLauncher(quietOverride: lifecycle.isQuiet),
+       openerRegistry = openerRegistry ?? _createPlaceholderOpenerRegistry(),
+       _usesPlaceholderOpenerRegistry = openerRegistry == null,
        _vault = initialVault,
-       _destination = initialDestination,
+       _fileVault = initialFileVault,
+       _hasExplicitInitialDestination = initialDestination != null,
+       _destination =
+           initialDestination ??
+           (initialFileVault != null
+               ? BlinkNavDestination.explorer
+               : BlinkNavDestination.memos),
        _selectedSettingsCategory = initialSettingsCategory,
        _lastSyncedDefaultEditorMode = lifecycle.settings.defaultNoteEditorMode,
        _noteEditorMode =
            initialNoteEditorMode ?? lifecycle.settings.defaultNoteEditorMode,
+       _preferLegacyFormat1ForNewVault =
+           preferLegacyFormat1ForNewVault ?? (initialVault != null),
+       _isMobilePlatform =
+           isMobilePlatformOverride ?? (Platform.isAndroid || Platform.isIOS),
        _ownsSyncController = syncController == null {
     lifecycle.addListener(_onLifecycleChanged);
+    _fileWorkspace = FileWorkspaceController(
+      lifecycle: lifecycle,
+      filePicker: this.filePicker,
+      shellLauncher: this.shellLauncher,
+      openerRegistry: this.openerRegistry,
+      onBanner: (message, {bool isError = false}) =>
+          showBanner(message, isError: isError),
+    );
+    _fileWorkspace.addListener(_onFileWorkspaceChanged);
     _syncController =
         syncController ??
         BlinkSyncController(
@@ -63,6 +108,13 @@ class BlinkWorkspaceController extends ChangeNotifier {
           onVaultDataChanged: () => unawaited(refreshAll()),
         );
   }
+
+  static FileOpenerRegistry _createPlaceholderOpenerRegistry() =>
+      FileOpenerRegistry.standard(
+        markdownBuilder: (_, _) => const SizedBox.shrink(),
+        imageBuilder: (_, _) => const SizedBox.shrink(),
+        fileInfoBuilder: (_, _) => const SizedBox.shrink(),
+      );
 
   /// Entry kinds surfaced in the Quick Memo (`小记`) chat-capsule stream.
   static const List<EntryKind> memoEntryKinds = <EntryKind>[
@@ -83,13 +135,28 @@ class BlinkWorkspaceController extends ChangeNotifier {
 
   final DesktopLifecycleController lifecycle;
   final BlinkFilePicker filePicker;
+  final OsShellLauncher shellLauncher;
+  final FileOpenerRegistry openerRegistry;
+  bool _usesPlaceholderOpenerRegistry;
   final bool enableMirrorExporter;
+  final bool _preferLegacyFormat1ForNewVault;
+  final bool _isMobilePlatform;
+  final bool _hasExplicitInitialDestination;
+  late final FileWorkspaceController _fileWorkspace;
   late final BlinkSyncController _syncController;
   final bool _ownsSyncController;
 
   BlinkSyncController get sync => _syncController;
+  FileWorkspaceController get fileWorkspace => _fileWorkspace;
+  bool get usesPlaceholderOpenerRegistry => _usesPlaceholderOpenerRegistry;
+
+  void markBuiltInOpenersInstalled() {
+    _usesPlaceholderOpenerRegistry = false;
+  }
 
   VaultManager? _vault;
+  FileVault? _fileVault;
+  bool _ownsFileVault = false;
   BlinkNavDestination _destination;
   SettingsCategory _selectedSettingsCategory;
   NoteEditorMode _lastSyncedDefaultEditorMode;
@@ -153,7 +220,35 @@ class BlinkWorkspaceController extends ChangeNotifier {
   StreamSubscription<List<RawEntry>>? _noteEntriesSub;
 
   VaultManager? get vault => _vault;
-  bool get hasOpenVault => _vault != null && _vault!.isOpen;
+  FileVault? get fileVault => _fileVault;
+
+  /// Active vault format (`format2FileNative` or `legacyFormat1`).
+  VaultStorageFormat get storageFormat {
+    if (_fileVault != null && _fileVault!.isOpen) {
+      return VaultStorageFormat.format2FileNative;
+    }
+    if (_vault != null && _vault!.isOpen) {
+      return VaultStorageFormat.legacyFormat1;
+    }
+    return VaultStorageFormat.unknown;
+  }
+
+  /// `true` when operating on a format 2 file-native vault (`DEC-037`).
+  bool get isFileNativeMode =>
+      storageFormat == VaultStorageFormat.format2FileNative;
+
+  /// `true` when operating on an existing format 1 database vault (exposed for
+  /// `#71` migration page handoff while keeping format 1 usable).
+  bool get isLegacyFormat1 => storageFormat == VaultStorageFormat.legacyFormat1;
+
+  /// Whether the active data folder can be upgraded to format 2 by `#71`.
+  bool get requiresMigration => isLegacyFormat1;
+
+  bool get hasOpenVault =>
+      (_fileVault != null && _fileVault!.isOpen) ||
+      (_vault != null && _vault!.isOpen);
+  bool get isCriticalOperationRunning =>
+      _vault?.isCriticalOperationRunning ?? false;
   BlinkNavDestination get destination => _destination;
   SettingsCategory get selectedSettingsCategory => _selectedSettingsCategory;
   NoteEditorMode get noteEditorMode => _noteEditorMode;
@@ -284,6 +379,10 @@ class BlinkWorkspaceController extends ChangeNotifier {
     }
   }
 
+  void _onFileWorkspaceChanged() {
+    _safeNotify();
+  }
+
   /// Adds a draft-flush callback invoked on vault switch and shutdown
   /// (`INV-07`, `AC-02`). Callers MUST pair with [removeDraftFlushHook] in
   /// `dispose()` so disposed editors never overwrite newer raw entries
@@ -334,10 +433,21 @@ class BlinkWorkspaceController extends ChangeNotifier {
 
   /// Opens the configured vault (if one was not pre-injected), subscribes to
   /// reactive streams, and hooks clean shutdown flush into [lifecycle].
+  ///
+  /// Dual-format behavior (`DEC-037`):
+  /// - Fresh folder (no `vault.json`) or format 2 folder → opens/creates
+  ///   [FileVault] and defaults desktop startup to [BlinkNavDestination.explorer].
+  /// - Existing format 1 folder → opens [VaultManager] read/write as before and
+  ///   exposes [requiresMigration] == `true` for `#71` migration page handoff.
   Future<void> initialize() async {
     lifecycle.setSyncShutdownHook(_syncController.stopForShutdown);
     lifecycle.setShutdownFlushHook(flushAndCloseForShutdown);
     await _syncController.initialize();
+    if (_fileVault != null) {
+      _ownsFileVault = false;
+      await _attachFileVault(_fileVault!);
+      return;
+    }
     if (_vault != null) {
       _ownsVault = false;
       await _attachVault(_vault!);
@@ -354,17 +464,60 @@ class BlinkWorkspaceController extends ChangeNotifier {
             '通道隔离保护（channel_mismatch）：所配置的数据文件夹与受保护通道目录重叠，已拒绝打开。';
         return;
       }
-      final opened = await VaultManager.open(
-        VaultConfig(
-          vaultDir: targetDir,
-          expectedChannel: expectedChannel,
-          enableMirrorExporter: enableMirrorExporter,
-        ),
+      final vaultJson = File(
+        pathJoin(targetDir.path, FileVaultLayout.vaultJsonFileName),
       );
-      _ownsVault = true;
-      _vaultErrorCode = null;
-      _vaultErrorMessage = null;
-      await _attachVault(opened);
+      final probe = await FileVaultMetaStore.probe(vaultJson);
+      switch (probe.kind) {
+        case VaultJsonKind.format2:
+          final opened = await FileVault.open(_buildFileVaultConfig(targetDir));
+          _ownsFileVault = true;
+          _vaultErrorCode = null;
+          _vaultErrorMessage = null;
+          await _attachFileVault(opened);
+        case VaultJsonKind.missing:
+          if (_preferLegacyFormat1ForNewVault) {
+            final opened = await VaultManager.open(
+              VaultConfig(
+                vaultDir: targetDir,
+                expectedChannel: expectedChannel,
+                enableMirrorExporter: enableMirrorExporter,
+              ),
+            );
+            _ownsVault = true;
+            _vaultErrorCode = null;
+            _vaultErrorMessage = null;
+            await _attachVault(opened);
+          } else {
+            final created = await FileVault.create(
+              _buildFileVaultConfig(targetDir),
+            );
+            _ownsFileVault = true;
+            _vaultErrorCode = null;
+            _vaultErrorMessage = null;
+            await _attachFileVault(created);
+          }
+        case VaultJsonKind.format1:
+          final opened = await VaultManager.open(
+            VaultConfig(
+              vaultDir: targetDir,
+              expectedChannel: expectedChannel,
+              enableMirrorExporter: enableMirrorExporter,
+            ),
+          );
+          _ownsVault = true;
+          _vaultErrorCode = null;
+          _vaultErrorMessage = null;
+          await _attachVault(opened);
+        case VaultJsonKind.newer:
+          _vaultErrorCode = BlinkErrorCode.protocolMismatch;
+          _vaultErrorMessage =
+              '版本不兼容（protocol_mismatch）：目标数据文件夹由更新版本的 BLINK 创建，请先升级客户端。';
+        case VaultJsonKind.invalid:
+          _vaultErrorCode = BlinkErrorCode.ioError;
+          _vaultErrorMessage =
+              '数据文件夹配置异常（vault.json 无法读取或格式无效）：已保持原文件不动，请检查目录。';
+      }
     } on BlinkException catch (error) {
       _vaultErrorCode = error.code;
       _vaultErrorMessage = _formatVaultError(error);
@@ -377,8 +530,30 @@ class BlinkWorkspaceController extends ChangeNotifier {
     }
   }
 
+  FileVaultConfig _buildFileVaultConfig(Directory vaultDir) => FileVaultConfig(
+    vaultDir: vaultDir,
+    expectedChannel: expectedChannel,
+    folders: lifecycle.settings.fileVaultFolders,
+    scannerConfig: VaultScannerConfig(
+      includeHidden: lifecycle.settings.showHiddenFiles,
+    ),
+  );
+
+  Future<void> _attachFileVault(FileVault vault) async {
+    await _cancelSubscriptions();
+    _vault = null;
+    _fileVault = vault;
+    if (!_hasExplicitInitialDestination && !_isMobilePlatform) {
+      _destination = BlinkNavDestination.explorer;
+    }
+    await _fileWorkspace.attachVault(vault, startWatcher: !lifecycle.isQuiet);
+    _safeNotify();
+  }
+
   Future<void> _attachVault(VaultManager vault) async {
     await _cancelSubscriptions();
+    await _fileWorkspace.attachVault(null);
+    _fileVault = null;
     _vault = vault;
     _mirrorStatus = vault.mirror.currentStatus;
     _statsSub = vault.watchStats().listen((nextStats) {
@@ -534,6 +709,11 @@ class BlinkWorkspaceController extends ChangeNotifier {
   }
 
   Future<void> refreshAll() async {
+    if (_fileVault != null && _fileVault!.isOpen) {
+      await _fileWorkspace.refreshAll();
+      _safeNotify();
+      return;
+    }
     final activeVault = _vault;
     if (activeVault == null || !activeVault.isOpen) {
       return;
@@ -783,6 +963,31 @@ class BlinkWorkspaceController extends ChangeNotifier {
     }
     _destination = next;
     _safeNotify();
+  }
+
+  /// Switches to File Explorer mode, ensures the sidebar is expanded, and
+  /// reveals/highlights [osRelPath] in the directory tree (`Ctrl/Cmd+Shift+E`
+  /// and `⋯ → 在文件树中显示`).
+  void revealFileInExplorerTree(String osRelPath) {
+    if (!isFileNativeMode) {
+      return;
+    }
+    _destination = BlinkNavDestination.explorer;
+    _sidebarCollapsed = false;
+    _fileWorkspace.explorer.revealPath(osRelPath);
+    _safeNotify();
+  }
+
+  /// Opens the current effective data folder in the OS file manager.
+  Future<void> openVaultDirectoryInSystemExplorer() async {
+    if (isFileNativeMode) {
+      await _fileWorkspace.openVaultRootInSystemExplorer();
+      return;
+    }
+    final result = await shellLauncher.openDirectory(effectiveVaultDir.path);
+    if (!result.ok) {
+      showBanner(result.errorMessage ?? '无法打开数据文件夹。', isError: true);
+    }
   }
 
   void selectSettingsCategory(SettingsCategory category) {
@@ -1753,9 +1958,14 @@ class BlinkWorkspaceController extends ChangeNotifier {
     }
 
     final currentVault = _vault;
-    if (currentVault != null &&
-        currentVault.isOpen &&
-        _normalizePathForCompare(currentVault.config.vaultDir.path) ==
+    final currentFileVault = _fileVault;
+    final currentVaultPath = currentFileVault != null && currentFileVault.isOpen
+        ? currentFileVault.layout.root.path
+        : (currentVault != null && currentVault.isOpen
+              ? currentVault.config.vaultDir.path
+              : null);
+    if (currentVaultPath != null &&
+        _normalizePathForCompare(currentVaultPath) ==
             _normalizePathForCompare(trimmed)) {
       _vaultErrorCode = null;
       _vaultErrorMessage = null;
@@ -1766,25 +1976,67 @@ class BlinkWorkspaceController extends ChangeNotifier {
     _isLoading = true;
     _safeNotify();
     try {
-      final candidate = await VaultManager.open(
-        VaultConfig(
-          vaultDir: Directory(trimmed),
-          expectedChannel: expectedChannel,
-          enableMirrorExporter: enableMirrorExporter,
-        ),
+      final targetDir = Directory(trimmed);
+      final probe = await FileVaultMetaStore.probe(
+        File(pathJoin(targetDir.path, FileVaultLayout.vaultJsonFileName)),
       );
-      final previous = _vault;
-      final previousOwned = _ownsVault;
-      if (previous != null && previous.isOpen) {
-        await _runDraftFlushHooks();
+      FileVault? nextFileVault;
+      VaultManager? nextLegacyVault;
+
+      switch (probe.kind) {
+        case VaultJsonKind.format2:
+          nextFileVault = await FileVault.open(
+            _buildFileVaultConfig(targetDir),
+          );
+        case VaultJsonKind.missing:
+          if (_preferLegacyFormat1ForNewVault) {
+            nextLegacyVault = await VaultManager.open(
+              VaultConfig(
+                vaultDir: targetDir,
+                expectedChannel: expectedChannel,
+                enableMirrorExporter: enableMirrorExporter,
+              ),
+            );
+          } else {
+            nextFileVault = await FileVault.create(
+              _buildFileVaultConfig(targetDir),
+            );
+          }
+        case VaultJsonKind.format1:
+          nextLegacyVault = await VaultManager.open(
+            VaultConfig(
+              vaultDir: targetDir,
+              expectedChannel: expectedChannel,
+              enableMirrorExporter: enableMirrorExporter,
+            ),
+          );
+        case VaultJsonKind.newer:
+          throw BlinkException(
+            code: BlinkErrorCode.protocolMismatch,
+            message: '目标数据文件夹由更新版本的 BLINK 创建，请先升级客户端。',
+          );
+        case VaultJsonKind.invalid:
+          throw BlinkException(
+            code: BlinkErrorCode.ioError,
+            message: '目标目录的 vault.json 无效或无法读取，已保持原文件不动。',
+          );
+      }
+
+      final previousLegacy = _vault;
+      final previousLegacyOwned = _ownsVault;
+      final previousFileVault = _fileVault;
+      final previousFileVaultOwned = _ownsFileVault;
+
+      await _runDraftFlushHooks();
+      if (previousLegacy != null && previousLegacy.isOpen) {
         try {
-          await previous.mirror.flushNow();
+          await previousLegacy.mirror.flushNow();
         } catch (_) {}
       }
+
       _metadataEpoch++;
       _vaultErrorCode = null;
       _vaultErrorMessage = null;
-      _ownsVault = true;
       _selectedEntryId = null;
       _selectedMemoId = null;
       _selectedNoteId = null;
@@ -1796,9 +2048,26 @@ class BlinkWorkspaceController extends ChangeNotifier {
       _selectedMemoTag = null;
       _selectedNoteFilter = NoteFilterKind.all;
       _selectedNoteTag = null;
-      await _attachVault(candidate);
-      if (previous != null && previousOwned && previous.isOpen) {
-        await previous.checkpointAndClose();
+
+      if (nextFileVault != null) {
+        _ownsFileVault = true;
+        _ownsVault = false;
+        await _attachFileVault(nextFileVault);
+      } else if (nextLegacyVault != null) {
+        _ownsVault = true;
+        _ownsFileVault = false;
+        await _attachVault(nextLegacyVault);
+      }
+
+      if (previousLegacy != null &&
+          previousLegacyOwned &&
+          previousLegacy.isOpen) {
+        await previousLegacy.checkpointAndClose();
+      }
+      if (previousFileVault != null &&
+          previousFileVaultOwned &&
+          previousFileVault.isOpen) {
+        await previousFileVault.close();
       }
       lifecycle.updateCustomVaultPath(trimmed);
       showBanner('已切换数据文件夹。');
@@ -1838,6 +2107,9 @@ class BlinkWorkspaceController extends ChangeNotifier {
   }
 
   Future<VaultBackupResult?> createHotBackup() async {
+    if (_fileVault != null && _fileVault!.isOpen) {
+      return _fileWorkspace.createHotBackup();
+    }
     final activeVault = _vault;
     if (activeVault == null || !activeVault.isOpen) {
       return null;
@@ -1853,6 +2125,9 @@ class BlinkWorkspaceController extends ChangeNotifier {
   }
 
   Future<bool> rebuildDerivedStores({bool clearAiTables = false}) async {
+    if (_fileVault != null && _fileVault!.isOpen) {
+      return _fileWorkspace.rebuildDerivedIndex();
+    }
     final activeVault = _vault;
     if (activeVault == null || !activeVault.isOpen) {
       return false;
@@ -1898,6 +2173,14 @@ class BlinkWorkspaceController extends ChangeNotifier {
       firstError ??= error;
     }
     firstError ??= await _runDraftFlushHooks();
+    final activeFileVault = _fileVault;
+    if (activeFileVault != null && activeFileVault.isOpen) {
+      try {
+        await activeFileVault.close();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
     final activeVault = _vault;
     if (activeVault != null && activeVault.isOpen) {
       try {
@@ -1951,9 +2234,14 @@ class BlinkWorkspaceController extends ChangeNotifier {
     _draftFlushHooks.clear();
     _legacyDraftFlushHook = null;
     lifecycle.removeListener(_onLifecycleChanged);
+    _fileWorkspace.removeListener(_onFileWorkspaceChanged);
+    _fileWorkspace.dispose();
     unawaited(_cancelSubscriptions());
     if (_ownsSyncController) {
       _syncController.dispose();
+    }
+    if (_ownsFileVault && _fileVault != null && _fileVault!.isOpen) {
+      unawaited(_fileVault!.close());
     }
     if (_ownsVault && _vault != null && _vault!.isOpen) {
       unawaited(_vault!.checkpointAndClose());

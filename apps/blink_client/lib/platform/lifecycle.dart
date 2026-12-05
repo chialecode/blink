@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show Offset, Rect;
 
+import 'package:blink_core/blink_core.dart'
+    show AttachmentPlacement, MarkdownLinkStyle;
 import 'package:flutter/foundation.dart';
 
 import 'package:blink_client/platform/atomic_io.dart';
@@ -345,6 +347,72 @@ class DesktopLifecycleController extends ChangeNotifier {
     _settings = _settings.copyWith(defaultNoteEditorMode: mode);
     settingsStore.saveSync(_settings);
     notifyListeners();
+  }
+
+  /// Persists "文件与文件夹" preferences atomically to `settings/desktop.json`.
+  ///
+  /// Returns a Chinese validation error message without modifying settings or
+  /// disk if any supplied folder path is unsafe (`INV-06`, `INV-12`), or `null`
+  /// when valid.
+  String? updateFileFolderSettings({
+    String? blinksFolder,
+    String? defaultNotesFolder,
+    String? attachmentsFolder,
+    AttachmentPlacement? attachmentPlacement,
+    MarkdownLinkStyle? attachmentLinkStyle,
+    bool? showHiddenFiles,
+  }) {
+    String? validatedBlinks;
+    if (blinksFolder != null) {
+      final res = DesktopSettings.validateVaultFolderPath(
+        blinksFolder,
+        fieldLabel: '小记文件夹',
+      );
+      if (res.error != null) {
+        return res.error;
+      }
+      validatedBlinks = res.normalized;
+    }
+
+    String? validatedNotes;
+    if (defaultNotesFolder != null) {
+      final res = DesktopSettings.validateVaultFolderPath(
+        defaultNotesFolder,
+        fieldLabel: '新笔记默认位置',
+      );
+      if (res.error != null) {
+        return res.error;
+      }
+      validatedNotes = res.normalized;
+    }
+
+    String? validatedAttachments;
+    if (attachmentsFolder != null) {
+      final res = DesktopSettings.validateVaultFolderPath(
+        attachmentsFolder,
+        fieldLabel: '附件根文件夹',
+      );
+      if (res.error != null) {
+        return res.error;
+      }
+      validatedAttachments = res.normalized;
+    }
+
+    final updated = _settings.copyWith(
+      blinksFolder: validatedBlinks,
+      defaultNotesFolder: validatedNotes,
+      attachmentsFolder: validatedAttachments,
+      attachmentPlacement: attachmentPlacement,
+      attachmentLinkStyle: attachmentLinkStyle,
+      showHiddenFiles: showHiddenFiles,
+    );
+    if (updated == _settings) {
+      return null;
+    }
+    _settings = updated;
+    settingsStore.saveSync(_settings);
+    notifyListeners();
+    return null;
   }
 
   /// Restores and focuses the main window (from tray click or `focus` command).

@@ -325,6 +325,7 @@ void main() {
           lifecycle: lifecycle,
           filePicker: const AndroidBlinkFilePicker(),
           enableMirrorExporter: false,
+          preferLegacyFormat1ForNewVault: true,
         );
         await workspace.initialize();
         try {

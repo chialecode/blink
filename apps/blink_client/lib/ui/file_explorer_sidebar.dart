@@ -1,0 +1,1330 @@
+import 'dart:async';
+
+import 'package:blink_core/blink_core.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'package:blink_client/app/blink_theme.dart';
+import 'package:blink_client/application/file_explorer_controller.dart';
+import 'package:blink_client/application/file_workspace_controller.dart';
+import 'package:blink_client/application/path_utils.dart';
+import 'package:blink_client/application/workspace_controller.dart';
+import 'package:blink_client/ui/desktop_window_chrome.dart';
+import 'package:blink_client/ui/file_info_viewer.dart';
+
+/// Fixed height of every virtualized directory tree row (`SPK-FV-02`).
+const double kFileTreeRowExtent = 28.0;
+
+/// Hover duration before a collapsed folder auto-expands during drag-and-drop.
+const Duration kExplorerHoverExpandDelay = Duration(milliseconds: 600);
+
+/// Drag payload for moving a file or folder inside the explorer tree.
+@immutable
+class TreeNodeDragPayload {
+  const TreeNodeDragPayload({required this.osRelPath, required this.isFolder});
+
+  final String osRelPath;
+  final bool isFolder;
+}
+
+/// Drag payload for external OS files/folders dropped onto the explorer tree.
+/// Dropping always copies into the target folder and never moves the source.
+@immutable
+class ExternalFileDropPayload {
+  const ExternalFileDropPayload(this.paths);
+
+  final List<String> paths;
+}
+
+/// Runs the two-phase rename/move flow (`#70` `planMove` -> optional link
+/// rewrite confirmation dialog -> `executeMove` with bottom `撤销` toast).
+Future<bool> promptAndExecuteFileMove({
+  required BuildContext context,
+  required FileWorkspaceController fileWorkspace,
+  required String fromOsRelPath,
+  required String toOsRelPath,
+  Future<void> Function()? onBeforeMutate,
+}) async {
+  if (onBeforeMutate != null) {
+    try {
+      await onBeforeMutate();
+    } catch (_) {}
+  }
+  final plan = await fileWorkspace.planMove(
+    fromOsRelPath: fromOsRelPath,
+    toOsRelPath: toOsRelPath,
+  );
+  if (plan == null || plan.fromOsRelPath == plan.toOsRelPath) {
+    return false;
+  }
+
+  var updateLinks = false;
+  if (plan.affectedLinkCount > 0) {
+    if (!context.mounted) {
+      return false;
+    }
+    final tokens = BlinkColorTokens.of(context);
+    final choice = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) {
+        return AlertDialog(
+          key: const Key('move_link_update_dialog'),
+          backgroundColor: tokens.canvas,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: tokens.borderHairline, width: 1),
+          ),
+          title: Text(
+            '同时更新 ${plan.affectedFileCount} 篇笔记里的链接？',
+            style: BlinkTypography.sectionHeading(tokens),
+          ),
+          content: Text(
+            '共有 ${plan.affectedLinkCount} 处引用指向当前路径。选择“更新链接”将同步改写这些笔记中的链接，并支持一键撤销。',
+            style: BlinkTypography.body(tokens, color: tokens.textSecondary),
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('move_link_dialog_cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop('cancel'),
+              child: const Text('取消'),
+            ),
+            OutlinedButton(
+              key: const Key('move_link_dialog_rename_only'),
+              onPressed: () => Navigator.of(dialogContext).pop('rename_only'),
+              child: const Text('仅改名'),
+            ),
+            FilledButton(
+              key: const Key('move_link_dialog_update_links'),
+              onPressed: () => Navigator.of(dialogContext).pop('update_links'),
+              child: const Text('更新链接'),
+            ),
+          ],
+        );
+      },
+    );
+    if (choice == null || choice == 'cancel') {
+      return false;
+    }
+    updateLinks = choice == 'update_links';
+  }
+
+  final handle = await fileWorkspace.executeMove(
+    plan,
+    updateLinks: updateLinks,
+  );
+  return handle != null;
+}
+
+/// Disk-isomorphic, lazy-loading virtualized File Explorer sidebar (`docs/ui.md`
+/// §4.5, `SPK-FV-02`).
+class BlinkFileExplorerSidebar extends StatefulWidget {
+  const BlinkFileExplorerSidebar({
+    required this.workspace,
+    this.isDrawer = false,
+    this.onItemSelected,
+    this.onCollapse,
+    this.onOpenExternalChanges,
+    this.onOpenHistory,
+    super.key,
+  });
+
+  final BlinkWorkspaceController workspace;
+  final bool isDrawer;
+  final VoidCallback? onItemSelected;
+  final VoidCallback? onCollapse;
+
+  /// Extension slot reserved for `#75` external changes review popover.
+  final VoidCallback? onOpenExternalChanges;
+
+  /// Extension slot reserved for `#75` file version history panel.
+  final ValueChanged<VaultFileRecord>? onOpenHistory;
+
+  @override
+  State<BlinkFileExplorerSidebar> createState() =>
+      _BlinkFileExplorerSidebarState();
+}
+
+class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
+  final ScrollController _scrollController = ScrollController();
+  final FocusNode _treeFocusNode = FocusNode();
+
+  int _lastHandledScrollVersion = 0;
+  String? _hoveredDropTargetPath;
+  Timer? _hoverExpandTimer;
+  bool _rootDropHighlight = false;
+
+  FileWorkspaceController get _fileWorkspace => widget.workspace.fileWorkspace;
+  FileExplorerController get _explorer => _fileWorkspace.explorer;
+
+  @override
+  void initState() {
+    super.initState();
+    _explorer.addListener(_onExplorerChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant BlinkFileExplorerSidebar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.workspace, widget.workspace)) {
+      oldWidget.workspace.fileWorkspace.explorer.removeListener(
+        _onExplorerChanged,
+      );
+      _explorer.addListener(_onExplorerChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    _hoverExpandTimer?.cancel();
+    _explorer.removeListener(_onExplorerChanged);
+    _scrollController.dispose();
+    _treeFocusNode.dispose();
+    super.dispose();
+  }
+
+  void _onExplorerChanged() {
+    final version = _explorer.scrollRequestVersion;
+    final targetIdx = _explorer.pendingScrollIndex;
+    if (version != _lastHandledScrollVersion && targetIdx != null) {
+      _lastHandledScrollVersion = version;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _scrollIndexIntoView(targetIdx);
+      });
+    }
+  }
+
+  void _scrollIndexIntoView(int index) {
+    if (!mounted || !_scrollController.hasClients) {
+      return;
+    }
+    final position = _scrollController.position;
+    final itemTop = index * kFileTreeRowExtent;
+    final itemBottom = itemTop + kFileTreeRowExtent;
+    final viewportTop = position.pixels;
+    final viewportBottom = viewportTop + position.viewportDimension;
+    if (itemTop < viewportTop) {
+      _scrollController.jumpTo(
+        itemTop.clamp(position.minScrollExtent, position.maxScrollExtent),
+      );
+    } else if (itemBottom > viewportBottom) {
+      final target = itemBottom - position.viewportDimension;
+      _scrollController.jumpTo(
+        target.clamp(position.minScrollExtent, position.maxScrollExtent),
+      );
+    }
+  }
+
+  void _scheduleHoverAutoExpand(FileTreeNode node) {
+    if (!node.isFolder || node.isExpanded) {
+      return;
+    }
+    if (_hoveredDropTargetPath == node.osRelPath &&
+        (_hoverExpandTimer?.isActive ?? false)) {
+      return;
+    }
+    _hoverExpandTimer?.cancel();
+    _hoveredDropTargetPath = node.osRelPath;
+    _hoverExpandTimer = Timer(kExplorerHoverExpandDelay, () {
+      if (mounted && _hoveredDropTargetPath == node.osRelPath) {
+        _explorer.expandFolder(node.osRelPath);
+      }
+    });
+  }
+
+  void _cancelHoverAutoExpand([String? folderPath]) {
+    if (folderPath == null || _hoveredDropTargetPath == folderPath) {
+      _hoverExpandTimer?.cancel();
+      _hoverExpandTimer = null;
+      _hoveredDropTargetPath = null;
+    }
+  }
+
+  bool _canAcceptDragIntoFolder(Object? data, String targetFolderRel) {
+    if (data is ExternalFileDropPayload) {
+      return data.paths.isNotEmpty;
+    }
+    if (data is TreeNodeDragPayload) {
+      final src = data.osRelPath;
+      if (src.isEmpty || src == targetFolderRel) {
+        return false;
+      }
+      if (data.isFolder && targetFolderRel.startsWith('$src/')) {
+        return false;
+      }
+      final currentParent = FileWorkspaceController.parentFolderOf(src);
+      if (currentParent == targetFolderRel) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _handleDropIntoFolder(
+    Object data,
+    String targetFolderRel,
+  ) async {
+    _cancelHoverAutoExpand();
+    if (data is ExternalFileDropPayload) {
+      await _fileWorkspace.importExternalPaths(
+        data.paths,
+        targetFolderOsRelPath: targetFolderRel,
+      );
+      return;
+    }
+    if (data is TreeNodeDragPayload) {
+      final baseName = pathBasename(data.osRelPath);
+      final destRel = targetFolderRel.isEmpty
+          ? baseName
+          : '$targetFolderRel/$baseName';
+      if (!mounted) {
+        return;
+      }
+      await promptAndExecuteFileMove(
+        context: context,
+        fileWorkspace: _fileWorkspace,
+        fromOsRelPath: data.osRelPath,
+        toOsRelPath: destRel,
+        onBeforeMutate: widget.workspace.flushPendingDrafts,
+      );
+    }
+  }
+
+  Future<void> _promptNewFolder({String? parentFolderRel}) async {
+    final tokens = BlinkColorTokens.of(context);
+    final controller = TextEditingController(text: '新建文件夹');
+    try {
+      final name = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) {
+          return AlertDialog(
+            key: const Key('new_folder_dialog'),
+            backgroundColor: tokens.canvas,
+            surfaceTintColor: Colors.transparent,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: tokens.borderHairline, width: 1),
+            ),
+            title: Text('新建文件夹', style: BlinkTypography.sectionHeading(tokens)),
+            content: TextField(
+              key: const Key('new_folder_name_input'),
+              controller: controller,
+              autofocus: true,
+              decoration: InputDecoration(
+                hintText: '输入文件夹名称',
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                key: const Key('new_folder_confirm_button'),
+                onPressed: () =>
+                    Navigator.of(dialogContext).pop(controller.text),
+                child: const Text('创建'),
+              ),
+            ],
+          );
+        },
+      );
+      if (name == null || name.trim().isEmpty) {
+        return;
+      }
+      await _fileWorkspace.createNewFolder(
+        folderName: name.trim(),
+        parentOsRelPath: parentFolderRel ?? _explorer.selectedFolderForNewItem,
+      );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  Future<void> _promptRenameNode(FileTreeNode node) async {
+    if (node.isNestedVault) {
+      return;
+    }
+    final tokens = BlinkColorTokens.of(context);
+    final isMdFile =
+        node.isFile &&
+        node.name.toLowerCase().endsWith('.md') &&
+        node.name.length > 3;
+    final initialText = isMdFile
+        ? node.name.substring(0, node.name.length - 3)
+        : node.name;
+    final controller = TextEditingController(text: initialText);
+    try {
+      final rawNewName = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) {
+          return AlertDialog(
+            key: const Key('rename_node_dialog'),
+            backgroundColor: tokens.canvas,
+            surfaceTintColor: Colors.transparent,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: tokens.borderHairline, width: 1),
+            ),
+            title: Text(
+              node.isFolder ? '重命名文件夹' : '重命名文件',
+              style: BlinkTypography.sectionHeading(tokens),
+            ),
+            content: TextField(
+              key: const Key('rename_node_input'),
+              controller: controller,
+              autofocus: true,
+              decoration: InputDecoration(
+                hintText: '输入新名称',
+                suffixText: isMdFile ? '.md' : null,
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                key: const Key('rename_node_confirm_button'),
+                onPressed: () =>
+                    Navigator.of(dialogContext).pop(controller.text),
+                child: const Text('确定'),
+              ),
+            ],
+          );
+        },
+      );
+      if (rawNewName == null || rawNewName.trim().isEmpty || !mounted) {
+        return;
+      }
+      var finalName = sanitizeFileName(rawNewName.trim(), fallback: node.name);
+      if (isMdFile && !finalName.toLowerCase().endsWith('.md')) {
+        finalName = '$finalName.md';
+      }
+      if (finalName == node.name) {
+        return;
+      }
+      final destRel = node.parentOsRelPath.isEmpty
+          ? finalName
+          : '${node.parentOsRelPath}/$finalName';
+      await promptAndExecuteFileMove(
+        context: context,
+        fileWorkspace: _fileWorkspace,
+        fromOsRelPath: node.osRelPath,
+        toOsRelPath: destRel,
+        onBeforeMutate: widget.workspace.flushPendingDrafts,
+      );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  Future<void> _promptMoveNode(FileTreeNode node) async {
+    if (node.isNestedVault) {
+      return;
+    }
+    final tokens = BlinkColorTokens.of(context);
+    final folders = <String>[
+      if (node.parentOsRelPath.isNotEmpty) '',
+      ..._explorer.listAllFolders().where((folder) {
+        if (folder == node.parentOsRelPath) {
+          return false;
+        }
+        if (node.isFolder &&
+            (folder == node.osRelPath ||
+                folder.startsWith('${node.osRelPath}/'))) {
+          return false;
+        }
+        return true;
+      }),
+    ];
+
+    final targetFolder = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          key: const Key('move_node_dialog'),
+          backgroundColor: tokens.canvas,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: tokens.borderHairline, width: 1),
+          ),
+          title: Text(
+            '移动 “${node.displayName}” 到…',
+            style: BlinkTypography.sectionHeading(tokens),
+          ),
+          content: SizedBox(
+            width: 340,
+            height: 280,
+            child: folders.isEmpty
+                ? Center(
+                    child: Text(
+                      '暂无其他可移动的目标文件夹',
+                      style: BlinkTypography.body(
+                        tokens,
+                        color: tokens.textMuted,
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    itemCount: folders.length,
+                    separatorBuilder: (_, _) =>
+                        Divider(height: 1, color: tokens.borderHairline),
+                    itemBuilder: (context, index) {
+                      final folder = folders[index];
+                      final label = folder.isEmpty
+                          ? '${_explorer.rootFolderName}（根目录）'
+                          : folder;
+                      return ListTile(
+                        key: Key(
+                          'move_target_${folder.isEmpty ? "root" : folder}',
+                        ),
+                        dense: true,
+                        leading: Icon(
+                          Icons.folder_outlined,
+                          size: 18,
+                          color: tokens.textSecondary,
+                        ),
+                        title: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: BlinkTypography.controlLabel(tokens),
+                        ),
+                        onTap: () => Navigator.of(dialogContext).pop(folder),
+                      );
+                    },
+                  ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (targetFolder == null || !mounted) {
+      return;
+    }
+    final destRel = targetFolder.isEmpty
+        ? node.name
+        : '$targetFolder/${node.name}';
+    await promptAndExecuteFileMove(
+      context: context,
+      fileWorkspace: _fileWorkspace,
+      fromOsRelPath: node.osRelPath,
+      toOsRelPath: destRel,
+      onBeforeMutate: widget.workspace.flushPendingDrafts,
+    );
+  }
+
+  Future<void> _showNodeContextMenu(
+    BuildContext context,
+    Offset globalPosition,
+    FileTreeNode node,
+  ) async {
+    if (node.isNestedVault) {
+      return;
+    }
+    final tokens = BlinkColorTokens.of(context);
+    final overlayBox =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final overlaySize = overlayBox?.size ?? const Size(1280, 800);
+
+    final items = <PopupMenuEntry<String>>[
+      if (node.isFolder) ...<PopupMenuEntry<String>>[
+        const PopupMenuItem<String>(
+          key: Key('tree_ctx_new_note'),
+          value: 'new_note',
+          child: Text('新建笔记'),
+        ),
+        const PopupMenuItem<String>(
+          key: Key('tree_ctx_new_folder'),
+          value: 'new_folder',
+          child: Text('新建文件夹'),
+        ),
+        const PopupMenuItem<String>(
+          key: Key('tree_ctx_import'),
+          value: 'import',
+          child: Text('导入外部文件…'),
+        ),
+        const PopupMenuDivider(),
+      ] else ...<PopupMenuEntry<String>>[
+        const PopupMenuItem<String>(
+          key: Key('tree_ctx_open'),
+          value: 'open',
+          child: Text('打开'),
+        ),
+        const PopupMenuItem<String>(
+          key: Key('tree_ctx_open_os'),
+          value: 'open_os',
+          child: Text('用系统默认程序打开'),
+        ),
+        const PopupMenuDivider(),
+      ],
+      const PopupMenuItem<String>(
+        key: Key('tree_ctx_rename'),
+        value: 'rename',
+        child: Text('重命名 (F2)'),
+      ),
+      const PopupMenuItem<String>(
+        key: Key('tree_ctx_move'),
+        value: 'move',
+        child: Text('移动到…'),
+      ),
+      const PopupMenuItem<String>(
+        key: Key('tree_ctx_duplicate'),
+        value: 'duplicate',
+        child: Text('复制'),
+      ),
+      if (node.isFolder) ...<PopupMenuEntry<String>>[
+        const PopupMenuDivider(),
+        if (node.hasDirectPrivateMarker)
+          const PopupMenuItem<String>(
+            key: Key('tree_ctx_toggle_private'),
+            value: 'toggle_private',
+            child: Text('取消私密文件夹'),
+          )
+        else if (node.isPrivate)
+          PopupMenuItem<String>(
+            key: const Key('tree_ctx_inherited_private'),
+            enabled: false,
+            child: Text(
+              '继承自上级私密文件夹',
+              style: BlinkTypography.body(tokens, color: tokens.textMuted),
+            ),
+          )
+        else
+          const PopupMenuItem<String>(
+            key: Key('tree_ctx_toggle_private'),
+            value: 'toggle_private',
+            child: Text('设为私密文件夹'),
+          ),
+      ],
+      if (node.isFile &&
+          node.fileRecord != null &&
+          widget.onOpenHistory != null) ...<PopupMenuEntry<String>>[
+        const PopupMenuDivider(),
+        const PopupMenuItem<String>(
+          key: Key('tree_ctx_history'),
+          value: 'history',
+          child: Text('历史版本'),
+        ),
+      ],
+      const PopupMenuDivider(),
+      const PopupMenuItem<String>(
+        key: Key('tree_ctx_reveal_os'),
+        value: 'reveal_os',
+        child: Text('在系统资源管理器中显示'),
+      ),
+      const PopupMenuItem<String>(
+        key: Key('tree_ctx_copy_path'),
+        value: 'copy_path',
+        child: Text('复制路径'),
+      ),
+      const PopupMenuDivider(),
+      PopupMenuItem<String>(
+        key: const Key('tree_ctx_delete'),
+        value: 'delete',
+        child: Text(
+          '删除 (Delete)',
+          style: BlinkTypography.body(tokens, color: tokens.statusErr),
+        ),
+      ),
+    ];
+
+    final action = await showMenu<String>(
+      context: context,
+      color: tokens.canvas,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: tokens.borderHairline, width: 1),
+      ),
+      position: RelativeRect.fromLTRB(
+        globalPosition.dx,
+        globalPosition.dy,
+        (overlaySize.width - globalPosition.dx).clamp(0.0, overlaySize.width),
+        (overlaySize.height - globalPosition.dy).clamp(0.0, overlaySize.height),
+      ),
+      items: items,
+    );
+    if (!mounted || action == null) {
+      return;
+    }
+
+    switch (action) {
+      case 'new_note':
+        try {
+          await widget.workspace.flushPendingDrafts();
+        } catch (_) {}
+        await _fileWorkspace.createNewNote(folderOsRelPath: node.osRelPath);
+      case 'new_folder':
+        await _promptNewFolder(parentFolderRel: node.osRelPath);
+      case 'import':
+        await _fileWorkspace.pickAndImportExternalFile(
+          targetFolderOsRelPath: node.osRelPath,
+        );
+      case 'open':
+        await _openFileNode(node);
+      case 'open_os':
+        await _fileWorkspace.openWithDefaultApp(node.osRelPath);
+      case 'rename':
+        await _promptRenameNode(node);
+      case 'move':
+        await _promptMoveNode(node);
+      case 'duplicate':
+        await _fileWorkspace.duplicatePath(node.osRelPath);
+      case 'toggle_private':
+        await _fileWorkspace.setFolderPrivate(
+          node.osRelPath,
+          isPrivate: !node.hasDirectPrivateMarker,
+        );
+      case 'history':
+        if (node.fileRecord != null) {
+          widget.onOpenHistory?.call(node.fileRecord!);
+        }
+      case 'reveal_os':
+        await _fileWorkspace.revealInSystemExplorer(node.osRelPath);
+      case 'copy_path':
+        await _fileWorkspace.copyPath(node.osRelPath);
+      case 'delete':
+        await _fileWorkspace.moveToTrash(node.osRelPath);
+    }
+  }
+
+  Future<void> _openFileNode(FileTreeNode node) async {
+    if (node.isNestedVault) {
+      widget.workspace.showBanner('该子目录包含独立的 vault.json，已按隔离规则跳过。');
+      return;
+    }
+    if (node.isFolder) {
+      _explorer.selectPath(node.osRelPath);
+      _explorer.toggleFolder(node.osRelPath);
+      return;
+    }
+    try {
+      await widget.workspace.flushPendingDrafts();
+    } catch (_) {}
+    _explorer.selectPath(node.osRelPath);
+    await _fileWorkspace.openFileByPath(
+      node.osRelPath,
+      activate: true,
+      revealInTree: false,
+    );
+    widget.onItemSelected?.call();
+  }
+
+  KeyEventResult _handleTreeKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowDown) {
+      _explorer.moveSelectionDown();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      _explorer.moveSelectionUp();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowRight) {
+      _explorer.handleRightArrow();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      _explorer.handleLeftArrow();
+      return KeyEventResult.handled;
+    }
+    final selectedPath = _explorer.selectedPath;
+    final selectedNode = selectedPath == null
+        ? null
+        : _explorer.nodeByPath(selectedPath);
+    if (selectedNode == null) {
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      unawaited(_openFileNode(selectedNode));
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.f2) {
+      unawaited(_promptRenameNode(selectedNode));
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.delete) {
+      if (!selectedNode.isNestedVault) {
+        unawaited(_fileWorkspace.moveToTrash(selectedNode.osRelPath));
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+
+    return ListenableBuilder(
+      listenable: Listenable.merge(<Listenable>[
+        widget.workspace,
+        _fileWorkspace,
+        _explorer,
+      ]),
+      builder: (context, _) {
+        if (!widget.workspace.isFileNativeMode) {
+          return _buildLegacySidebarPlaceholder(tokens);
+        }
+
+        final nodes = _explorer.visibleNodes;
+        final externalCount = _explorer.pendingExternalChangeCount;
+
+        return Column(
+          key: const Key('file_explorer_sidebar'),
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            _buildHeader(tokens),
+            if (externalCount > 0)
+              InkWell(
+                key: const Key('explorer_external_changes_slot'),
+                onTap: widget.onOpenExternalChanges,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: tokens.statusWarnSubtle,
+                    border: Border(
+                      bottom: BorderSide(
+                        color: tokens.borderHairline,
+                        width: 1,
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: tokens.statusWarn,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          '外部改动 $externalCount',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.statusWarn,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            Expanded(
+              child: DragTarget<Object>(
+                key: const Key('explorer_root_drop_target'),
+                onWillAcceptWithDetails: (details) {
+                  final ok = _canAcceptDragIntoFolder(details.data, '');
+                  if (ok && !_rootDropHighlight) {
+                    setState(() => _rootDropHighlight = true);
+                  }
+                  return ok;
+                },
+                onLeave: (_) {
+                  if (_rootDropHighlight) {
+                    setState(() => _rootDropHighlight = false);
+                  }
+                },
+                onAcceptWithDetails: (details) {
+                  if (_rootDropHighlight) {
+                    setState(() => _rootDropHighlight = false);
+                  }
+                  unawaited(_handleDropIntoFolder(details.data, ''));
+                },
+                builder: (context, _, _) {
+                  return Focus(
+                    key: const Key('file_explorer_tree_focus'),
+                    focusNode: _treeFocusNode,
+                    onKeyEvent: _handleTreeKeyEvent,
+                    child: Container(
+                      decoration: _rootDropHighlight
+                          ? BoxDecoration(
+                              border: Border.all(
+                                color: tokens.accentPrimary,
+                                width: 1.5,
+                              ),
+                            )
+                          : null,
+                      child: nodes.isEmpty
+                          ? _buildEmptyTreeState(tokens)
+                          : CustomScrollView(
+                              key: const Key('file_explorer_tree_scroll'),
+                              controller: _scrollController,
+                              slivers: <Widget>[
+                                const SliverPadding(
+                                  padding: EdgeInsets.only(top: 6),
+                                ),
+                                SliverFixedExtentList.builder(
+                                  itemExtent: kFileTreeRowExtent,
+                                  itemCount: nodes.length,
+                                  addAutomaticKeepAlives: false,
+                                  itemBuilder: (context, index) =>
+                                      _buildTreeRow(
+                                        context,
+                                        tokens,
+                                        nodes[index],
+                                      ),
+                                ),
+                                const SliverPadding(
+                                  padding: EdgeInsets.only(bottom: 24),
+                                ),
+                              ],
+                            ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildHeader(BlinkColorTokens tokens) {
+    Widget headerIcon({
+      required Key buttonKey,
+      required String tooltip,
+      required IconData icon,
+      required VoidCallback? onPressed,
+    }) {
+      return IconButton(
+        key: buttonKey,
+        tooltip: tooltip,
+        visualDensity: VisualDensity.compact,
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints(minWidth: 26, minHeight: 28),
+        onPressed: onPressed,
+        icon: Icon(icon, size: 16, color: tokens.textSecondary),
+      );
+    }
+
+    return Container(
+      height: kBlinkWindowChromeHeaderHeight,
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: tokens.borderHairline, width: 1),
+        ),
+      ),
+      child: BlinkWindowDragArea(
+        enabled: !widget.isDrawer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 6, 0),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: IgnorePointer(
+                  child: Text(
+                    _explorer.rootFolderName,
+                    key: const Key('explorer_root_folder_name'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: BlinkTypography.sectionHeading(tokens),
+                  ),
+                ),
+              ),
+              headerIcon(
+                buttonKey: const Key('explorer_new_note_button'),
+                tooltip: '新建笔记 (Ctrl+Shift+N)',
+                icon: Icons.note_add_outlined,
+                onPressed: _fileWorkspace.hasOpenVault
+                    ? () => unawaited(() async {
+                        try {
+                          await widget.workspace.flushPendingDrafts();
+                        } catch (_) {}
+                        await _fileWorkspace.createNewNote(
+                          folderOsRelPath: _explorer.selectedFolderForNewItem,
+                        );
+                      }())
+                    : null,
+              ),
+              headerIcon(
+                buttonKey: const Key('explorer_new_folder_button'),
+                tooltip: '新建文件夹',
+                icon: Icons.create_new_folder_outlined,
+                onPressed: _fileWorkspace.hasOpenVault
+                    ? () => unawaited(_promptNewFolder())
+                    : null,
+              ),
+              PopupMenuButton<FileSortBy>(
+                key: const Key('explorer_sort_button'),
+                tooltip: '排序方式',
+                padding: EdgeInsets.zero,
+                color: tokens.canvas,
+                surfaceTintColor: Colors.transparent,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(color: tokens.borderHairline, width: 1),
+                ),
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(26, 28),
+                  fixedSize: const Size(26, 28),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: Icon(
+                  Icons.sort_rounded,
+                  size: 16,
+                  color: tokens.textSecondary,
+                ),
+                onSelected: _explorer.setSortBy,
+                itemBuilder: (_) => <PopupMenuEntry<FileSortBy>>[
+                  _sortMenuItem(tokens, FileSortBy.name, '按名称'),
+                  _sortMenuItem(tokens, FileSortBy.mtimeDesc, '按修改时间'),
+                  _sortMenuItem(tokens, FileSortBy.createdAtDesc, '按创建时间'),
+                  _sortMenuItem(tokens, FileSortBy.kind, '按类型'),
+                ],
+              ),
+              headerIcon(
+                buttonKey: const Key('explorer_collapse_all_button'),
+                tooltip: '全部折叠',
+                icon: Icons.unfold_less_rounded,
+                onPressed: _explorer.collapseAll,
+              ),
+              if (!widget.isDrawer && widget.onCollapse != null)
+                headerIcon(
+                  buttonKey: const Key('explorer_sidebar_collapse_button'),
+                  tooltip: '收起侧边栏 (Ctrl+\\)',
+                  icon: Icons.keyboard_double_arrow_left_rounded,
+                  onPressed: widget.onCollapse,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  PopupMenuItem<FileSortBy> _sortMenuItem(
+    BlinkColorTokens tokens,
+    FileSortBy value,
+    String label,
+  ) {
+    final active = _explorer.sortBy == value;
+    return PopupMenuItem<FileSortBy>(
+      key: Key('explorer_sort_${value.name}'),
+      value: value,
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              label,
+              style: BlinkTypography.controlLabel(tokens).copyWith(
+                color: active ? tokens.accentPrimary : tokens.textPrimary,
+              ),
+            ),
+          ),
+          if (active)
+            Icon(Icons.check_rounded, size: 15, color: tokens.accentPrimary),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTreeRow(
+    BuildContext context,
+    BlinkColorTokens tokens,
+    FileTreeNode node,
+  ) {
+    final isActiveFile =
+        node.isFile && _explorer.activeFilePath == node.osRelPath;
+    final isSelected = _explorer.selectedPath == node.osRelPath;
+    final isDropHover = _hoveredDropTargetPath == node.osRelPath;
+
+    final fg = node.isNestedVault
+        ? tokens.textMuted
+        : isActiveFile
+        ? tokens.accentPrimary
+        : tokens.textPrimary;
+    final bg = isDropHover
+        ? tokens.accentSubtle
+        : isActiveFile
+        ? tokens.accentSubtle
+        : isSelected
+        ? tokens.borderHairline.withValues(alpha: 0.45)
+        : Colors.transparent;
+
+    final iconData = node.isNestedVault
+        ? Icons.folder_off_outlined
+        : node.isFolder
+        ? (node.isExpanded ? Icons.folder_open_outlined : Icons.folder_outlined)
+        : iconForVaultFileKind(
+            node.fileKind ?? VaultFileKind.other,
+            fileName: node.name,
+          );
+
+    Widget rowContent = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        _treeFocusNode.requestFocus();
+        unawaited(_openFileNode(node));
+      },
+      onSecondaryTapDown: (details) {
+        _treeFocusNode.requestFocus();
+        _explorer.selectPath(node.osRelPath);
+        unawaited(_showNodeContextMenu(context, details.globalPosition, node));
+      },
+      child: Container(
+        key: Key('file_tree_row_${node.osRelPath}'),
+        height: kFileTreeRowExtent,
+        margin: const EdgeInsets.symmetric(horizontal: 6),
+        padding: EdgeInsets.only(left: 4.0 + node.depth * 16.0, right: 8),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(6),
+          border: isDropHover
+              ? Border.all(color: tokens.accentPrimary, width: 1)
+              : null,
+        ),
+        child: Row(
+          children: <Widget>[
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: node.isFolder
+                  ? Icon(
+                      node.isExpanded
+                          ? Icons.keyboard_arrow_down_rounded
+                          : Icons.keyboard_arrow_right_rounded,
+                      size: 15,
+                      color: tokens.textMuted,
+                    )
+                  : null,
+            ),
+            const SizedBox(width: 2),
+            Icon(
+              iconData,
+              size: 15,
+              color: node.isNestedVault
+                  ? tokens.textMuted
+                  : isActiveFile
+                  ? tokens.accentPrimary
+                  : tokens.textSecondary,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                node.displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: BlinkTypography.controlLabel(tokens).copyWith(
+                  fontSize: 13,
+                  color: fg,
+                  fontWeight: isActiveFile ? FontWeight.w500 : FontWeight.w400,
+                ),
+              ),
+            ),
+            if (node.isPrivate) ...<Widget>[
+              const SizedBox(width: 4),
+              Icon(
+                Icons.lock_rounded,
+                key: Key('file_tree_lock_${node.osRelPath}'),
+                size: 12,
+                color: tokens.privacyPrivate,
+              ),
+            ],
+            if (node.isNestedVault) ...<Widget>[
+              const SizedBox(width: 4),
+              Icon(Icons.block_rounded, size: 12, color: tokens.textMuted),
+            ],
+          ],
+        ),
+      ),
+    );
+
+    if (!node.isNestedVault) {
+      final payload = TreeNodeDragPayload(
+        osRelPath: node.osRelPath,
+        isFolder: node.isFolder,
+      );
+      rowContent = Draggable<TreeNodeDragPayload>(
+        data: payload,
+        dragAnchorStrategy: pointerDragAnchorStrategy,
+        feedback: Material(
+          color: Colors.transparent,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: tokens.canvas,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: tokens.accentPrimary, width: 1),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(iconData, size: 14, color: tokens.accentPrimary),
+                const SizedBox(width: 6),
+                Text(
+                  node.displayName,
+                  style: BlinkTypography.metaLabel(
+                    tokens,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        childWhenDragging: Opacity(opacity: 0.45, child: rowContent),
+        child: rowContent,
+      );
+    }
+
+    if (node.isFolder) {
+      final folderRow = rowContent;
+      rowContent = DragTarget<Object>(
+        key: Key('file_tree_drop_${node.osRelPath}'),
+        onWillAcceptWithDetails: (details) {
+          final ok = _canAcceptDragIntoFolder(details.data, node.osRelPath);
+          if (ok) {
+            if (_hoveredDropTargetPath != node.osRelPath) {
+              setState(() => _hoveredDropTargetPath = node.osRelPath);
+            }
+            _scheduleHoverAutoExpand(node);
+          }
+          return ok;
+        },
+        onLeave: (_) {
+          if (_hoveredDropTargetPath == node.osRelPath) {
+            setState(() => _hoveredDropTargetPath = null);
+          }
+          _cancelHoverAutoExpand(node.osRelPath);
+        },
+        onAcceptWithDetails: (details) {
+          if (_hoveredDropTargetPath == node.osRelPath) {
+            setState(() => _hoveredDropTargetPath = null);
+          }
+          unawaited(_handleDropIntoFolder(details.data, node.osRelPath));
+        },
+        builder: (context, _, _) => folderRow,
+      );
+    }
+
+    return rowContent;
+  }
+
+  Widget _buildEmptyTreeState(BlinkColorTokens tokens) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.folder_open_outlined, size: 32, color: tokens.textMuted),
+            const SizedBox(height: 10),
+            Text(
+              '数据文件夹为空',
+              style: BlinkTypography.controlLabel(tokens)
+                  .copyWith(color: tokens.textSecondary),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '点击上方新建笔记或文件夹，也可以直接拖入外部文件。',
+              textAlign: TextAlign.center,
+              style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLegacySidebarPlaceholder(BlinkColorTokens tokens) {
+    return Column(
+      key: const Key('legacy_explorer_sidebar'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Container(
+          height: kBlinkWindowChromeHeaderHeight,
+          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(color: tokens.borderHairline, width: 1),
+            ),
+          ),
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '文件',
+                  style: BlinkTypography.sectionHeading(tokens),
+                ),
+              ),
+              if (!widget.isDrawer && widget.onCollapse != null)
+                IconButton(
+                  tooltip: '收起侧边栏 (Ctrl+\\)',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onCollapse,
+                  icon: Icon(
+                    Icons.keyboard_double_arrow_left_rounded,
+                    size: 18,
+                    color: tokens.textSecondary,
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '当前为旧版格式数据目录',
+                  style: BlinkTypography.controlLabel(tokens),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '既有小记、笔记、待办与附件仍可正常使用；完成目录升级后即可在此直接管理本地文件夹。',
+                  style: BlinkTypography.metaLabel(
+                    tokens,
+                    color: tokens.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton(
+                  onPressed: () => widget.workspace.setDestination(
+                    BlinkNavDestination.notes,
+                  ),
+                  child: const Text('前往笔记'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}

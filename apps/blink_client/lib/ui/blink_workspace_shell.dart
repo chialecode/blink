@@ -7,13 +7,19 @@ import 'package:material_ui/material_ui.dart';
 import 'package:blink_client/app/blink_brand_mark.dart';
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/editor_controller.dart';
+import 'package:blink_client/application/file_opener_registry.dart';
+import 'package:blink_client/application/file_workspace_controller.dart';
 import 'package:blink_client/application/search_controller.dart';
 import 'package:blink_client/application/tasks_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
+import 'package:blink_client/ui/default_file_openers.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
+import 'package:blink_client/ui/file_explorer_sidebar.dart';
+import 'package:blink_client/ui/file_mode_views.dart';
 import 'package:blink_client/ui/files_page.dart';
 import 'package:blink_client/ui/memos_page.dart';
 import 'package:blink_client/ui/notes_page.dart';
+import 'package:blink_client/ui/quick_capture_overlay.dart';
 import 'package:blink_client/ui/search_modal.dart';
 import 'package:blink_client/ui/settings_page.dart';
 import 'package:blink_client/ui/sync_conflict_dialog.dart';
@@ -43,6 +49,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       BlinkEditorController(vaultProvider: () => widget.workspace.vault);
   late final BlinkSearchController _searchController = BlinkSearchController(
     vaultProvider: () => widget.workspace.vault,
+    fileVaultProvider: () => widget.workspace.fileVault,
   );
   late final BlinkTasksController _tasksController = BlinkTasksController(
     vaultProvider: () => widget.workspace.vault,
@@ -52,13 +59,39 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   VaultManager? _lastBoundVault;
   bool _searchDialogVisible = false;
 
+  void _ensureOpenersInstalled() {
+    if (widget.workspace.usesPlaceholderOpenerRegistry) {
+      ensureBuiltInFileOpenersRegistered(
+        registry: widget.workspace.openerRegistry,
+        workspaceProvider: () => widget.workspace,
+      );
+      widget.workspace.markBuiltInOpenersInstalled();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _ensureOpenersInstalled();
     WidgetsBinding.instance.addObserver(this);
     widget.workspace.addDraftFlushHook(_memoEditorController.flushDraftNow);
     widget.workspace.addListener(_onWorkspaceChanged);
     _syncVaultBinding();
+  }
+
+  @override
+  void didUpdateWidget(covariant BlinkWorkspaceShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.workspace, widget.workspace)) {
+      oldWidget.workspace.removeListener(_onWorkspaceChanged);
+      oldWidget.workspace.removeDraftFlushHook(
+        _memoEditorController.flushDraftNow,
+      );
+      _ensureOpenersInstalled();
+      widget.workspace.addDraftFlushHook(_memoEditorController.flushDraftNow);
+      widget.workspace.addListener(_onWorkspaceChanged);
+      _syncVaultBinding();
+    }
   }
 
   @override
@@ -151,26 +184,58 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   }
 
   void _handleNewShortcut() {
-    if (widget.workspace.destination == BlinkNavDestination.notes) {
-      unawaited(_flushAndCreateNote());
+    if (widget.workspace.destination == BlinkNavDestination.memos) {
+      if (widget.workspace.selectedMemoFilter == MemoFilterKind.trash) {
+        widget.workspace.selectMemoFilter(MemoFilterKind.all);
+      }
+      if (!widget.workspace.isFileNativeMode) {
+        unawaited(_memoEditorController.startNewEntry());
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _memoComposerFocusNode.requestFocus();
+        }
+      });
       return;
     }
-    widget.workspace.setDestination(BlinkNavDestination.memos);
-    if (widget.workspace.selectedMemoFilter == MemoFilterKind.trash) {
-      widget.workspace.selectMemoFilter(MemoFilterKind.all);
+    widget.workspace.fileWorkspace.openQuickCapture();
+  }
+
+  void _handleNewNoteShortcut() {
+    unawaited(_flushAndCreateNote());
+  }
+
+  void _handleRevealActiveTabShortcut() {
+    if (!widget.workspace.isFileNativeMode) {
+      return;
     }
-    unawaited(_memoEditorController.startNewEntry());
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _memoComposerFocusNode.requestFocus();
-      }
-    });
+    final activeTab = widget.workspace.fileWorkspace.activeTab;
+    if (activeTab == null) {
+      return;
+    }
+    widget.workspace.revealFileInExplorerTree(activeTab.osRelPath);
   }
 
   Future<void> _flushAndCreateNote() async {
     try {
       await widget.workspace.flushPendingDrafts();
     } catch (_) {}
+    if (widget.workspace.isFileNativeMode) {
+      final inExplorer =
+          widget.workspace.destination == BlinkNavDestination.explorer;
+      final folder = inExplorer
+          ? widget.workspace.fileWorkspace.explorer.selectedFolderForNewItem
+          : null;
+      final created = await widget.workspace.fileWorkspace.createNewNote(
+        folderOsRelPath: folder,
+      );
+      if (created != null &&
+          widget.workspace.destination != BlinkNavDestination.explorer &&
+          widget.workspace.destination != BlinkNavDestination.notes) {
+        widget.workspace.setDestination(BlinkNavDestination.explorer);
+      }
+      return;
+    }
     await widget.workspace.createNote();
   }
 
@@ -188,12 +253,56 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     widget.workspace.cycleNoteTab(reverse: reverse);
   }
 
+  Future<void> _flushAndCloseFileTab(String fileId) async {
+    try {
+      await widget.workspace.flushPendingDrafts();
+    } catch (_) {}
+    widget.workspace.fileWorkspace.closeTab(fileId);
+  }
+
+  Future<void> _flushAndCycleFileTab({required bool reverse}) async {
+    try {
+      await widget.workspace.flushPendingDrafts();
+    } catch (_) {}
+    widget.workspace.fileWorkspace.cycleTab(reverse: reverse);
+  }
+
   KeyEventResult _handleShellKeyEvent(FocusNode node, KeyEvent event) {
     final isCtrlOrMeta =
         HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
-    if (!isCtrlOrMeta ||
-        widget.workspace.destination != BlinkNavDestination.notes) {
+    if (!isCtrlOrMeta) {
+      return KeyEventResult.ignored;
+    }
+
+    if (widget.workspace.isFileNativeMode) {
+      final inWorkbench =
+          widget.workspace.destination == BlinkNavDestination.explorer ||
+          widget.workspace.destination == BlinkNavDestination.notes;
+      if (!inWorkbench) {
+        return KeyEventResult.ignored;
+      }
+      if (event is KeyDownEvent &&
+          event.logicalKey == LogicalKeyboardKey.keyW) {
+        final activeId = widget.workspace.fileWorkspace.activeTabFileId;
+        if (activeId != null) {
+          unawaited(_flushAndCloseFileTab(activeId));
+          return KeyEventResult.handled;
+        }
+      }
+      if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+          event.logicalKey == LogicalKeyboardKey.tab) {
+        unawaited(
+          _flushAndCycleFileTab(
+            reverse: HardwareKeyboard.instance.isShiftPressed,
+          ),
+        );
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (widget.workspace.destination != BlinkNavDestination.notes) {
       return KeyEventResult.ignored;
     }
 
@@ -220,6 +329,20 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   }
 
   void _handleToggleNoteEditorModeShortcut() {
+    if (widget.workspace.isFileNativeMode) {
+      final inWorkbench =
+          widget.workspace.destination == BlinkNavDestination.explorer ||
+          widget.workspace.destination == BlinkNavDestination.notes;
+      final activeTab = widget.workspace.fileWorkspace.activeTab;
+      if (!inWorkbench ||
+          activeTab == null ||
+          activeTab.openerId != FileOpenerIds.markdownEditor ||
+          activeTab.kind != VaultFileKind.markdown) {
+        return;
+      }
+      widget.workspace.toggleNoteEditorMode();
+      return;
+    }
     if (widget.workspace.destination != BlinkNavDestination.notes) {
       return;
     }
@@ -227,12 +350,20 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   }
 
   void _dismissOverlaysShortcut() {
+    if (widget.workspace.fileWorkspace.quickCaptureOpen) {
+      widget.workspace.fileWorkspace.closeQuickCapture();
+      return;
+    }
     if (_memoEditorController.showAutocomplete) {
       _memoEditorController.dismissAutocomplete();
       return;
     }
     if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
       _scaffoldKey.currentState?.closeDrawer();
+      return;
+    }
+    if (widget.workspace.fileWorkspace.activeToast != null) {
+      widget.workspace.fileWorkspace.clearToast();
       return;
     }
     widget.workspace.clearBanner();
@@ -257,6 +388,20 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             _handleNewShortcut,
         const SingleActivator(LogicalKeyboardKey.keyN, meta: true):
             _handleNewShortcut,
+        const SingleActivator(
+          LogicalKeyboardKey.keyN,
+          control: true,
+          shift: true,
+        ): _handleNewNoteShortcut,
+        const SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true):
+            _handleNewNoteShortcut,
+        const SingleActivator(
+          LogicalKeyboardKey.keyE,
+          control: true,
+          shift: true,
+        ): _handleRevealActiveTabShortcut,
+        const SingleActivator(LogicalKeyboardKey.keyE, meta: true, shift: true):
+            _handleRevealActiveTabShortcut,
         const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
             unawaited(_openSearchModal()),
         const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () =>
@@ -278,6 +423,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         child: ListenableBuilder(
           listenable: Listenable.merge(<Listenable>[
             widget.workspace,
+            widget.workspace.fileWorkspace,
             widget.workspace.lifecycle,
             widget.workspace.sync,
           ]),
@@ -499,6 +645,31 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
                                 ),
                               ),
                             ),
+                          if (widget.workspace.fileWorkspace.activeToast !=
+                              null)
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 18,
+                              child: Center(
+                                child: _FileActionToastBar(
+                                  toast: widget
+                                      .workspace
+                                      .fileWorkspace
+                                      .activeToast!,
+                                  onDismiss:
+                                      widget.workspace.fileWorkspace.clearToast,
+                                ),
+                              ),
+                            ),
+                          if (widget.workspace.fileWorkspace.quickCaptureOpen)
+                            BlinkQuickCaptureOverlay(
+                              workspace: widget.workspace,
+                              onClose: widget
+                                  .workspace
+                                  .fileWorkspace
+                                  .closeQuickCapture,
+                            ),
                         ],
                       ),
                     ),
@@ -523,8 +694,25 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         ? null
         : () => widget.workspace.setSidebarCollapsed(true);
 
+    final isFileNative = widget.workspace.isFileNativeMode;
+
     switch (widget.workspace.destination) {
+      case BlinkNavDestination.explorer:
+        return BlinkFileExplorerSidebar(
+          workspace: widget.workspace,
+          isDrawer: isDrawer,
+          onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
+          onCollapse: onCollapse,
+        );
       case BlinkNavDestination.memos:
+        if (isFileNative) {
+          return BlinkFileMemosSidebar(
+            workspace: widget.workspace,
+            isDrawer: isDrawer,
+            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
+            onCollapse: onCollapse,
+          );
+        }
         return BlinkMemosSidebar(
           workspace: widget.workspace,
           isDrawer: isDrawer,
@@ -532,6 +720,14 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onCollapse: onCollapse,
         );
       case BlinkNavDestination.notes:
+        if (isFileNative) {
+          return BlinkFileNotesSidebar(
+            workspace: widget.workspace,
+            isDrawer: isDrawer,
+            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
+            onCollapse: onCollapse,
+          );
+        }
         return BlinkNotesSidebar(
           workspace: widget.workspace,
           isDrawer: isDrawer,
@@ -539,6 +735,14 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onCollapse: onCollapse,
         );
       case BlinkNavDestination.tasks:
+        if (isFileNative) {
+          return BlinkFileTasksSidebar(
+            workspace: widget.workspace,
+            isDrawer: isDrawer,
+            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
+            onCollapse: onCollapse,
+          );
+        }
         return BlinkTasksSidebar(
           controller: _tasksController,
           isDrawer: isDrawer,
@@ -546,6 +750,14 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onCollapse: onCollapse,
         );
       case BlinkNavDestination.files:
+        if (isFileNative) {
+          return BlinkFileMediaSidebar(
+            workspace: widget.workspace,
+            isDrawer: isDrawer,
+            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
+            onCollapse: onCollapse,
+          );
+        }
         return BlinkFilesSidebar(
           workspace: widget.workspace,
           controller: _filesController,
@@ -691,6 +903,12 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             ),
           ],
           railDestination(
+            itemKey: const Key('nav_explorer'),
+            destination: BlinkNavDestination.explorer,
+            icon: Icons.folder_outlined,
+            label: '文件',
+          ),
+          railDestination(
             itemKey: const Key('nav_memos'),
             destination: BlinkNavDestination.memos,
             icon: Icons.bolt_rounded,
@@ -711,8 +929,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           railDestination(
             itemKey: const Key('nav_files'),
             destination: BlinkNavDestination.files,
-            icon: Icons.attach_file_rounded,
-            label: '附件',
+            icon: Icons.perm_media_outlined,
+            label: '媒体',
           ),
           const Spacer(),
           railIconAction(
@@ -836,8 +1054,35 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     void expandSidebar() => widget.workspace.setSidebarCollapsed(false);
     void openSearch() => unawaited(_openSearchModal());
 
+    final isFileNative = widget.workspace.isFileNativeMode;
+
     switch (widget.workspace.destination) {
+      case BlinkNavDestination.explorer:
+        if (!isFileNative) {
+          return BlinkLegacyExplorerPage(
+            workspace: widget.workspace,
+            onExpandSidebar: expandSidebar,
+            showExpandSidebarButton: showExpandSidebarButton,
+          );
+        }
+        return BlinkFileTabWorkbench(
+          workspace: widget.workspace,
+          onExpandSidebar: expandSidebar,
+          showExpandSidebarButton: showExpandSidebarButton,
+          onNewNote: _flushAndCreateNote,
+        );
       case BlinkNavDestination.memos:
+        if (isFileNative) {
+          return BlinkFileMemosPage(
+            workspace: widget.workspace,
+            isMobile: isMobile,
+            onOpenDrawer: openDrawer,
+            onExpandSidebar: expandSidebar,
+            showExpandSidebarButton: showExpandSidebarButton,
+            onOpenSearch: openSearch,
+            composerFocusNode: _memoComposerFocusNode,
+          );
+        }
         return BlinkMemosPage(
           workspace: widget.workspace,
           isMobile: isMobile,
@@ -849,6 +1094,14 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           editor: _memoEditorController,
         );
       case BlinkNavDestination.notes:
+        if (isFileNative) {
+          return BlinkFileTabWorkbench(
+            workspace: widget.workspace,
+            onExpandSidebar: expandSidebar,
+            showExpandSidebarButton: showExpandSidebarButton,
+            onNewNote: _flushAndCreateNote,
+          );
+        }
         return BlinkNotesPage(
           workspace: widget.workspace,
           isMobile: isMobile,
@@ -858,6 +1111,15 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onOpenSearch: openSearch,
         );
       case BlinkNavDestination.tasks:
+        if (isFileNative) {
+          return BlinkFileTasksPage(
+            workspace: widget.workspace,
+            isMobile: isMobile,
+            onOpenDrawer: openDrawer,
+            onExpandSidebar: expandSidebar,
+            showExpandSidebarButton: showExpandSidebarButton,
+          );
+        }
         return BlinkTasksPage(
           controller: _tasksController,
           workspace: widget.workspace,
@@ -870,6 +1132,15 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           showExpandSidebarButton: showExpandSidebarButton,
         );
       case BlinkNavDestination.files:
+        if (isFileNative) {
+          return BlinkFileMediaPage(
+            workspace: widget.workspace,
+            isMobile: isMobile,
+            onOpenDrawer: openDrawer,
+            onExpandSidebar: expandSidebar,
+            showExpandSidebarButton: showExpandSidebarButton,
+          );
+        }
         return BlinkFilesPage(
           workspace: widget.workspace,
           controller: _filesController,
@@ -890,6 +1161,87 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           showExpandSidebarButton: showExpandSidebarButton,
         );
     }
+  }
+}
+
+class _FileActionToastBar extends StatelessWidget {
+  const _FileActionToastBar({required this.toast, required this.onDismiss});
+
+  final FileActionToast toast;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+    return Material(
+      key: const Key('file_action_toast'),
+      color: tokens.canvas,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(
+          color: toast.isError ? tokens.statusErr : tokens.borderHairline,
+          width: 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              toast.isError
+                  ? Icons.error_outline_rounded
+                  : Icons.check_circle_outline_rounded,
+              size: 16,
+              color: toast.isError ? tokens.statusErr : tokens.accentPrimary,
+            ),
+            const SizedBox(width: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 380),
+              child: Text(
+                toast.message,
+                key: const Key('file_action_toast_message'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: BlinkTypography.controlLabel(tokens),
+              ),
+            ),
+            if (toast.actionLabel != null &&
+                toast.onAction != null) ...<Widget>[
+              const SizedBox(width: 8),
+              TextButton(
+                key: const Key('file_action_toast_action'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () {
+                  final fn = toast.onAction;
+                  onDismiss();
+                  if (fn != null) {
+                    unawaited(fn());
+                  }
+                },
+                child: Text(toast.actionLabel!),
+              ),
+            ],
+            IconButton(
+              key: const Key('file_action_toast_dismiss'),
+              tooltip: '关闭',
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+              onPressed: onDismiss,
+              icon: Icon(
+                Icons.close_rounded,
+                size: 15,
+                color: tokens.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
