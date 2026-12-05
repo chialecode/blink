@@ -208,6 +208,7 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
         batch._dispose();
       }
       ftsDb.execute('COMMIT;');
+      _docMapVerified[ftsDb] = true;
     } catch (_) {
       try {
         ftsDb.execute('ROLLBACK;');
@@ -234,47 +235,75 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
 
     final ftsDb = _ftsDb();
     final mainDb = _mainDb();
-    final fetchLimit = mode == null ? limit : limit * 4;
-    final rawHits = <_RawFtsHit>[
-      ..._queryTable(
+    final folders = _foldersProvider();
+    final pageSize = mode == null
+        ? limit.clamp(16, 256)
+        : (limit * 4).clamp(64, 256);
+
+    final normalCursor = _FtsTableCursor(
+      table: 'fts_normal',
+      privacyLevel: PrivacyLevel.normal,
+      pageSize: pageSize,
+      enabled: true,
+    );
+    final privateCursor = _FtsTableCursor(
+      table: 'fts_private',
+      privacyLevel: PrivacyLevel.private,
+      pageSize: pageSize,
+      enabled: scope == PrivacyScope.localWithPrivate,
+    );
+
+    void ensureLoaded(_FtsTableCursor cursor) {
+      if (!cursor.enabled || cursor.hasCurrent || cursor.exhausted) {
+        return;
+      }
+      final page = _queryTable(
         ftsDb,
-        table: 'fts_normal',
-        privacyLevel: PrivacyLevel.normal,
+        table: cursor.table,
+        privacyLevel: cursor.privacyLevel,
         matchExpr: matchExpr,
         docKinds: docKinds,
-        limit: fetchLimit,
-      ),
-      if (scope == PrivacyScope.localWithPrivate)
-        ..._queryTable(
-          ftsDb,
-          table: 'fts_private',
-          privacyLevel: PrivacyLevel.private,
-          matchExpr: matchExpr,
-          docKinds: docKinds,
-          limit: fetchLimit,
-        ),
-    ];
-
-    if (rawHits.isEmpty) {
-      return const <FileSearchHit>[];
+        limit: cursor.pageSize,
+        offset: cursor.offset,
+      );
+      cursor.offset += page.length;
+      cursor.buffer = page;
+      cursor.index = 0;
+      if (page.length < cursor.pageSize) {
+        cursor.exhausted = true;
+      }
+      if (page.isNotEmpty) {
+        final ids = page.map((h) => h.docId).toSet().toList(growable: false);
+        cursor.pageMeta = _loadFileMeta(mainDb, fileIds: ids, scope: scope);
+      } else {
+        cursor.pageMeta = const <String, _FileSearchMeta>{};
+      }
     }
 
-    rawHits.sort((a, b) {
-      final rankCmp = a.rank.compareTo(b.rank);
-      if (rankCmp != 0) {
-        return rankCmp;
-      }
-      return b.updatedAtUtc.compareTo(a.updatedAtUtc);
-    });
-
-    final fileIds = rawHits.map((h) => h.docId).toSet().toList(growable: false);
-    final metadataById = _loadFileMeta(mainDb, fileIds: fileIds, scope: scope);
-    final folders = _foldersProvider();
-
     final results = <FileSearchHit>[];
-    for (final hit in rawHits) {
-      final meta = metadataById[hit.docId];
-      if (meta == null) {
+    final seenDocIds = <String>{};
+
+    while (results.length < limit) {
+      ensureLoaded(normalCursor);
+      ensureLoaded(privateCursor);
+
+      final _FtsTableCursor? chosen;
+      if (normalCursor.hasCurrent && privateCursor.hasCurrent) {
+        final cmp = _compareHits(normalCursor.current, privateCursor.current);
+        chosen = cmp <= 0 ? normalCursor : privateCursor;
+      } else if (normalCursor.hasCurrent) {
+        chosen = normalCursor;
+      } else if (privateCursor.hasCurrent) {
+        chosen = privateCursor;
+      } else {
+        break;
+      }
+
+      final hit = chosen.current;
+      final meta = chosen.pageMeta[hit.docId];
+      chosen.advance();
+
+      if (meta == null || !seenDocIds.add(hit.docId)) {
         continue;
       }
       // Double-guard INV-03: normalOnly must never return a private file even
@@ -300,11 +329,17 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
           updatedAtUtc: hit.updatedAtUtc,
         ),
       );
-      if (results.length >= limit) {
-        break;
-      }
     }
+
     return results;
+  }
+
+  static int _compareHits(_RawFtsHit a, _RawFtsHit b) {
+    final rankCmp = a.rank.compareTo(b.rank);
+    if (rankCmp != 0) {
+      return rankCmp;
+    }
+    return b.updatedAtUtc.compareTo(a.updatedAtUtc);
   }
 
   void _ensureDocMapReadyInTx(Database ftsDb) {
@@ -328,7 +363,6 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
         'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       );
     }
-    _docMapVerified[ftsDb] = true;
   }
 
   List<_RawFtsHit> _queryTable(
@@ -338,6 +372,7 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
     required String matchExpr,
     required List<String>? docKinds,
     required int limit,
+    int offset = 0,
   }) {
     final params = <Object?>[matchExpr];
     final kindClause = StringBuffer();
@@ -347,6 +382,7 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
       params.addAll(docKinds);
     }
     params.add(limit);
+    params.add(offset);
 
     final rows = ftsDb.select(
       'SELECT doc_id, doc_kind, updated_at, '
@@ -354,8 +390,8 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
       'bm25($table) AS score '
       'FROM $table '
       'WHERE $table MATCH ?$kindClause '
-      'ORDER BY score ASC, updated_at DESC '
-      'LIMIT ?',
+      'ORDER BY score ASC, updated_at DESC, rowid ASC '
+      'LIMIT ? OFFSET ?',
       params,
     );
 
@@ -453,6 +489,33 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
       case FileVaultMode.ebooks:
         return meta.kind == VaultFileKind.ebook;
     }
+  }
+}
+
+final class _FtsTableCursor {
+  _FtsTableCursor({
+    required this.table,
+    required this.privacyLevel,
+    required this.pageSize,
+    required this.enabled,
+  });
+
+  final String table;
+  final PrivacyLevel privacyLevel;
+  final int pageSize;
+  final bool enabled;
+
+  int offset = 0;
+  bool exhausted = false;
+  List<_RawFtsHit> buffer = const <_RawFtsHit>[];
+  int index = 0;
+  Map<String, _FileSearchMeta> pageMeta = const <String, _FileSearchMeta>{};
+
+  bool get hasCurrent => index < buffer.length;
+  _RawFtsHit get current => buffer[index];
+
+  void advance() {
+    index++;
   }
 }
 

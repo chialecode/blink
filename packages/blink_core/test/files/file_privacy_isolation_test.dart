@@ -471,5 +471,291 @@ void main() {
       );
       await vault.stopWatching();
     });
+
+    test('non-BMP emoji folder privacy isolates files across setFolderPrivate and external .blink-private drop', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_emoji_priv'))),
+      );
+      addTearDown(vault.close);
+
+      final note = await vault.repository.createNote(
+        title: 'secret',
+        bodyMd: '# EmojiSecret\nEmojiPrivateToken88\n',
+        folderOsRelPath: '🔒私密',
+      );
+      expect(vault.privacy.getPrivacy(note.fileId).isPrivate, isFalse);
+
+      await vault.privacy.setFolderPrivate('🔒私密', isPrivate: true);
+      final priv = vault.privacy.getPrivacy(note.fileId);
+      expect(priv.isPrivate, isTrue);
+      expect(priv.source, FilePrivacySource.folder);
+      expect(vault.externalAi.getFile(note.fileId), isNull);
+      expect(
+        await vault.search.search(
+          'EmojiPrivateToken88',
+          scope: PrivacyScope.normalOnly,
+        ),
+        isEmpty,
+      );
+      expect(
+        (await vault.search.search(
+          'EmojiPrivateToken88',
+          scope: PrivacyScope.localWithPrivate,
+        )).map((h) => h.fileId),
+        contains(note.fileId),
+      );
+
+      // External `.blink-private` drop into another emoji folder + scanAndDerive.
+      final note2 = await vault.repository.createNote(
+        title: 'secret2',
+        bodyMd: '# ExternalEmojiSecret\nExtEmojiToken99\n',
+        folderOsRelPath: '🔐外部/子夹',
+      );
+      await vault.layout.fileOf('🔐外部/.blink-private').writeAsString('');
+      await vault.scanAndDerive();
+
+      expect(vault.privacy.getPrivacy(note2.fileId).isPrivate, isTrue);
+      expect(
+        vault.privacy.getPrivacy(note2.fileId).source,
+        FilePrivacySource.folder,
+      );
+      expect(vault.externalAi.getFile(note2.fileId), isNull);
+      expect(
+        await vault.search.search(
+          'ExtEmojiToken99',
+          scope: PrivacyScope.normalOnly,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('unclosed [[ and nested Markdown links cannot bypass INV-03 redaction or referenced-media propagation', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_nested_links_priv'))),
+      );
+      addTearDown(vault.close);
+
+      final badge = await vault.repository.saveAttachment(
+        bytes: Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 9, 8, 7]),
+        fileName: 'secret_badge.png',
+        sourceNoteOsRelPath: '笔记/priv.md',
+        placementOverride: AttachmentPlacement.sameAsNote,
+      );
+      final privTarget = await vault.repository.createNote(
+        title: '机密目标',
+        bodyMd:
+            '# 机密目标 #private\n'
+            '[![badge](secret_badge.png)](https://example.com)\n',
+        folderOsRelPath: '笔记',
+      );
+
+      // Media referenced only inside a clickable image link MUST become private(referenced).
+      final badgePriv = vault.privacy.getPrivacy(badge.file.fileId);
+      expect(badgePriv.isPrivate, isTrue);
+      expect(badgePriv.source, FilePrivacySource.referenced);
+      expect(vault.externalAi.getFile(badge.file.fileId), isNull);
+
+      final normal = await vault.repository.createNote(
+        title: '公开含嵌套',
+        bodyMd:
+            '# 公开含嵌套\n'
+            '草稿 [[未闭合 后来引用 [[机密目标]]\n'
+            '[点我 [[机密目标]]](https://example.com)\n'
+            '[![badge](secret_badge.png)](机密目标.md)\n'
+            '安全正文保留\n',
+        folderOsRelPath: '笔记',
+      );
+
+      final redacted = await vault.externalAi.readFileText(normal.fileId);
+      expect(redacted, contains('安全正文保留'));
+      expect(redacted, isNot(contains('机密目标')));
+      expect(redacted, isNot(contains('secret_badge.png')));
+      expect(redacted, contains('[private-ref]'));
+      expect(vault.externalAi.listOutgoingLinks(normal.fileId), isEmpty);
+      expect(vault.privacy.getPrivacy(privTarget.fileId).isPrivate, isTrue);
+    });
+
+    test('saveAttachment same-dir disk fallback inside private folder reconciles file_privacy immediately', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_attach_fallback_priv'))),
+      );
+      addTearDown(vault.close);
+
+      await vault.privacy.setFolderPrivate('保密', isPrivate: true);
+      final rawBytes = Uint8List.fromList(<int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        42,
+        43,
+        44,
+      ]);
+      // Drop an unindexed file directly on disk inside the private folder.
+      final dropped = vault.layout.fileOf('保密/dropped.png');
+      await dropped.parent.create(recursive: true);
+      await dropped.writeAsBytes(rawBytes);
+
+      final saved = await vault.repository.saveAttachment(
+        bytes: rawBytes,
+        fileName: 'new_copy.png',
+        sourceNoteOsRelPath: '保密/note.md',
+        placementOverride: AttachmentPlacement.sameAsNote,
+      );
+      expect(saved.reusedExisting, isTrue);
+      expect(saved.file.osRelPath, '保密/dropped.png');
+
+      final priv = vault.privacy.getPrivacy(saved.file.fileId);
+      expect(priv.isPrivate, isTrue);
+      expect(priv.source, FilePrivacySource.folder);
+      expect(vault.externalAi.getFile(saved.file.fileId), isNull);
+    });
+
+    test('rebuildDerivedIndex and renaming private-referenced media produce zero spurious privacy_review_events', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_rebuild_ref_events'))),
+      );
+      addTearDown(vault.close);
+
+      final img = await vault.repository.saveAttachment(
+        bytes: Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 11, 22, 33]),
+        fileName: 'diagram.png',
+        now: DateTime(2026, 12, 5, 10, 0),
+      );
+      await vault.repository.createNote(
+        title: '私密文档',
+        bodyMd: '# 私密文档 #private\n${img.embedMarkdown}\n',
+      );
+      expect(
+        vault.privacy.getPrivacy(img.file.fileId).source,
+        FilePrivacySource.referenced,
+      );
+      expect(
+        vault.mainDatabase
+            .select('SELECT COUNT(*) AS c FROM privacy_review_events')
+            .first['c'],
+        0,
+      );
+
+      final rebuildReport = await vault.rebuildDerivedIndex();
+      expect(rebuildReport.privacyReviewEvents, isEmpty);
+      expect(
+        vault.privacy.getPrivacy(img.file.fileId).source,
+        FilePrivacySource.referenced,
+      );
+      expect(
+        vault.mainDatabase
+            .select('SELECT COUNT(*) AS c FROM privacy_review_events')
+            .first['c'],
+        0,
+      );
+
+      final movePlan = await vault.links.planMove(
+        fromOsRelPath: img.file.osRelPath,
+        toOsRelPath: '附件/2026/12/diagram_renamed.png',
+      );
+      await vault.links.executeMove(movePlan, updateLinks: true);
+      expect(
+        vault.privacy.getPrivacy(img.file.fileId).source,
+        FilePrivacySource.referenced,
+      );
+      expect(
+        vault.mainDatabase
+            .select('SELECT COUNT(*) AS c FROM privacy_review_events')
+            .first['c'],
+        0,
+      );
+    });
+
+    test('v_normal_file_links hides all-private ambiguous wikilinks completely while keeping normal candidates for mixed ambiguity', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_all_priv_ambig'))),
+      );
+      addTearDown(vault.close);
+
+      await vault.repository.createNote(
+        title: '密码本',
+        bodyMd: '# 密码本甲 #private\n',
+        folderOsRelPath: '保密/甲',
+      );
+      await vault.repository.createNote(
+        title: '密码本',
+        bodyMd: '# 密码本乙 #private\n',
+        folderOsRelPath: '保密/乙',
+      );
+      final pubMix = await vault.repository.createNote(
+        title: '混合',
+        bodyMd: '# 混合公开\n',
+        folderOsRelPath: '笔记/公开',
+      );
+      final privMix = await vault.repository.createNote(
+        title: '混合',
+        bodyMd: '# 混合私密 #private\n',
+        folderOsRelPath: '保密/丙',
+      );
+      final normal = await vault.repository.createNote(
+        title: '引用页',
+        bodyMd: '# 引用页\n[[密码本]]\n[[混合]]\n',
+        folderOsRelPath: '笔记/公开',
+      );
+
+      // Local with private sees both ambiguous links with 2 candidates each.
+      final localLinks = vault.links.listOutgoingLinks(normal.fileId);
+      expect(localLinks, hasLength(2));
+      expect(
+        localLinks.every(
+          (l) => l.resolutionStatus == FileLinkResolutionStatus.ambiguous,
+        ),
+        isTrue,
+      );
+
+      // normalOnly / externalAi completely hides `[[密码本]]` (0 normal candidates)
+      // and exposes ONLY `pubMix` for `[[混合]]`.
+      final normalLinks = vault.externalAi.listOutgoingLinks(normal.fileId);
+      expect(normalLinks, hasLength(1));
+      expect(normalLinks.single.rawTarget, '混合');
+      expect(
+        normalLinks.single.candidateFileIds,
+        equals(<String>[pubMix.fileId]),
+      );
+      expect(
+        normalLinks.single.candidateFileIds,
+        isNot(contains(privMix.fileId)),
+      );
+    });
+
+    test('setFolderPrivate(isPrivate: false, allowPrivacyDowngrade: true) downgrades media before referencing note regardless of filename order', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_folder_downgrade_order'))),
+      );
+      addTearDown(vault.close);
+
+      await vault.privacy.setFolderPrivate('保密', isPrivate: true);
+      final photo = await vault.repository.saveAttachment(
+        bytes: Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 77, 88, 99]),
+        fileName: 'a_photo.png',
+        sourceNoteOsRelPath: '保密/z_note.md',
+        placementOverride: AttachmentPlacement.sameAsNote,
+      );
+      final note = await vault.repository.createNote(
+        title: 'z_note',
+        bodyMd: '# 文件夹内笔记\n${photo.embedMarkdown}\n',
+        folderOsRelPath: '保密',
+      );
+      expect(vault.privacy.getPrivacy(photo.file.fileId).isPrivate, isTrue);
+      expect(vault.privacy.getPrivacy(note.fileId).isPrivate, isTrue);
+
+      await vault.privacy.setFolderPrivate(
+        '保密',
+        isPrivate: false,
+        allowPrivacyDowngrade: true,
+      );
+
+      expect(vault.privacy.getPrivacy(note.fileId).isPrivate, isFalse);
+      expect(vault.privacy.getPrivacy(photo.file.fileId).isPrivate, isFalse);
+      expect(vault.privacy.listPendingReviewEvents(), isEmpty);
+      expect(vault.externalAi.getFile(note.fileId), isNotNull);
+      expect(vault.externalAi.getFile(photo.file.fileId), isNotNull);
+    });
   });
 }

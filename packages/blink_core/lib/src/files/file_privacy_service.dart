@@ -44,6 +44,14 @@ abstract interface class FilePrivacyService {
     Set<String>? privateFolderPrefixes,
   });
 
+  /// Whether [fileId] is currently targeted by a resolved link from any active
+  /// private note.
+  bool isReferencedByPrivateNote(String fileId);
+
+  /// Active non-textual file IDs currently targeted by a resolved link from at
+  /// least one active private note.
+  Set<String> listPrivateReferencedMediaIds();
+
   /// Reconciles live privacy sources against persisted sticky state for [file].
   ({FilePrivacyState state, PrivacyReviewEvent? reviewEvent, bool changed})
   reconcileFilePrivacy({
@@ -387,22 +395,7 @@ final class DefaultFilePrivacyService implements FilePrivacyService {
     final createdEvents = <PrivacyReviewEvent>[];
 
     // Active non-textual files referenced by at least one active private note.
-    final referencedIds = db()
-        .select(
-          'SELECT DISTINCT fl.target_file_id '
-          'FROM file_links fl '
-          'INNER JOIN vault_files src ON src.file_id = fl.source_file_id '
-          'INNER JOIN file_privacy src_p ON src_p.file_id = src.file_id '
-          'INNER JOIN vault_files dst ON dst.file_id = fl.target_file_id '
-          'WHERE fl.resolution_status = \'resolved\' '
-          '  AND fl.target_file_id IS NOT NULL '
-          '  AND src.deleted_at IS NULL '
-          "  AND src_p.privacy_level = 'private' "
-          '  AND dst.deleted_at IS NULL '
-          "  AND dst.kind NOT IN ('markdown', 'text')",
-        )
-        .map((r) => r['target_file_id'] as String)
-        .toSet();
+    final referencedIds = listPrivateReferencedMediaIds();
 
     // Currently `referenced`-sourced files (to detect unreferenced transitions).
     final previouslyReferencedIds = db()
@@ -723,7 +716,18 @@ final class DefaultFilePrivacyService implements FilePrivacyService {
     }
 
     final prefixes = listPrivateFolderPrefixes();
-    final descendants = index.activeUnder(folder);
+    // Process textual files BEFORE non-textual media so media referenced only
+    // by notes inside the same un-privatized folder downgrade cleanly instead
+    // of depending on filename lexicographic order.
+    final descendants = List<VaultFileRecord>.of(index.activeUnder(folder))
+      ..sort((a, b) {
+        final aOrder = a.kind.isTextual ? 0 : 1;
+        final bOrder = b.kind.isTextual ? 0 : 1;
+        if (aOrder != bOrder) {
+          return aOrder.compareTo(bOrder);
+        }
+        return a.osRelPath.compareTo(b.osRelPath);
+      });
     for (final child in descendants) {
       if (isPrivateMarkerPath(child.osRelPath)) {
         continue;
@@ -789,6 +793,28 @@ final class DefaultFilePrivacyService implements FilePrivacyService {
           );
     return rows.map(_eventFromRow).toList(growable: false);
   }
+
+  @override
+  bool isReferencedByPrivateNote(String fileId) =>
+      _isReferencedByAnyPrivateNote(fileId);
+
+  @override
+  Set<String> listPrivateReferencedMediaIds() => db()
+      .select(
+        'SELECT DISTINCT fl.target_file_id '
+        'FROM file_links fl '
+        'INNER JOIN vault_files src ON src.file_id = fl.source_file_id '
+        'INNER JOIN file_privacy src_p ON src_p.file_id = src.file_id '
+        'INNER JOIN vault_files dst ON dst.file_id = fl.target_file_id '
+        "WHERE fl.resolution_status = 'resolved' "
+        '  AND fl.target_file_id IS NOT NULL '
+        '  AND src.deleted_at IS NULL '
+        "  AND src_p.privacy_level = 'private' "
+        '  AND dst.deleted_at IS NULL '
+        "  AND dst.kind NOT IN ('markdown', 'text')",
+      )
+      .map((r) => r['target_file_id'] as String)
+      .toSet();
 
   bool _isReferencedByAnyPrivateNote(String targetFileId) {
     final rows = db().select(

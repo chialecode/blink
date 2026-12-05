@@ -366,5 +366,73 @@ void main() {
         contains(note.fileId),
       );
     });
+
+    test('non-BMP emoji folders and tags match consistently across blinks/notes, folderPrefix, subtags, directory move, and trash', () async {
+      final vault = await FileVault.create(
+        configFor(
+          Directory(p.join(tempRoot.path, 'v_emoji_modes')),
+          folders: const FileVaultFolderSettings(
+            blinksDir: '📝小记',
+            notesDir: '📁项目',
+            attachmentsDir: '📎附件',
+          ),
+          clock: () => DateTime(2026, 12, 5, 11, 22, 33),
+        ),
+      );
+      addTearDown(vault.close);
+
+      // Use CJK Extension B non-BMP letter `\u{20000}` (`length == 2` UTF-16
+      // code units, 1 SQLite Unicode code point, matches BFM `\p{L}` tags).
+      const nonBmpTag = '\u{20000}';
+      final blink = await vault.repository.createBlink(
+        bodyMd: 'emoji 小记内容 #$nonBmpTag/子标签',
+      );
+      final note = await vault.repository.createNote(
+        title: '计划书',
+        bodyMd: '# 计划书\n正文 #$nonBmpTag/子标签/细节\n',
+        folderOsRelPath: '📁项目/子目录',
+      );
+
+      // Mode separation matches Dart `isBlinkFile`.
+      final blinks = vault.repository.listBlinks();
+      final notes = vault.repository.listNotes();
+      expect(blinks.map((f) => f.fileId), equals(<String>[blink.fileId]));
+      expect(notes.map((f) => f.fileId), equals(<String>[note.fileId]));
+
+      // Folder prefix filter with non-BMP emoji directory.
+      final underProject = vault.repository.listNotes(folderPrefix: '📁项目');
+      expect(underProject.map((f) => f.fileId), equals(<String>[note.fileId]));
+
+      // Hierarchical tag filter with non-BMP Unicode letter tag.
+      final tagged = vault.repository.listFilesByTag(
+        nonBmpTag,
+        includeSubtags: true,
+      );
+      expect(
+        tagged.map((f) => f.fileId).toSet(),
+        equals(<String>{blink.fileId, note.fileId}),
+      );
+
+      // Directory move + trash/restore under non-BMP emoji path.
+      final plan = await vault.links.planMove(
+        fromOsRelPath: '📁项目',
+        toOsRelPath: '📦归档',
+      );
+      expect(plan.isDirectory, isTrue);
+      expect(plan.movedFiles.map((m) => m.fileId), contains(note.fileId));
+      await vault.links.executeMove(plan, updateLinks: true);
+      expect(
+        vault.repository.listNotes(folderPrefix: '📦归档').map((f) => f.fileId),
+        equals(<String>[note.fileId]),
+      );
+
+      final trashed = await vault.repository.moveToTrash('📦归档');
+      expect(vault.repository.listNotes(folderPrefix: '📦归档'), isEmpty);
+      await vault.repository.restoreFromTrash(trashed.trashId);
+      expect(
+        vault.repository.listNotes(folderPrefix: '📦归档').map((f) => f.fileId),
+        equals(<String>[note.fileId]),
+      );
+    });
   });
 }

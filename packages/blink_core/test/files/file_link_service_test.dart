@@ -489,5 +489,119 @@ void main() {
       );
       expect(vault.layout.directoryOf('归档/2026/项目A').existsSync(), isFalse);
     });
+
+    test('moveToTrash re-resolves incoming links, clears backlinks, and disambiguates remaining candidates', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_trash_backlinks'))),
+      );
+      addTearDown(vault.close);
+
+      final targetA = await vault.repository.createNote(
+        title: '目标A',
+        bodyMd: '# 目标A\n',
+        folderOsRelPath: '笔记',
+      );
+      final dup1 = await vault.repository.createNote(
+        title: '重名',
+        bodyMd: '# 重名1\n',
+        folderOsRelPath: '笔记/甲',
+      );
+      final dup2 = await vault.repository.createNote(
+        title: '重名',
+        bodyMd: '# 重名2\n',
+        folderOsRelPath: '笔记/乙',
+      );
+      final ref = await vault.repository.createNote(
+        title: '引用B',
+        bodyMd: '# 引用B\n[[目标A]]\n[[重名]]\n',
+        folderOsRelPath: '笔记',
+      );
+
+      expect(vault.links.listBacklinks(targetA.fileId), hasLength(1));
+      expect(
+        vault.links
+            .listOutgoingLinks(ref.fileId)
+            .firstWhere((l) => l.rawTarget == '重名')
+            .resolutionStatus,
+        FileLinkResolutionStatus.ambiguous,
+      );
+
+      // Trash targetA -> incoming link becomes broken and backlink disappears immediately.
+      await vault.repository.moveToTrash(targetA.osRelPath);
+      final afterTrashA = vault.links.listOutgoingLinks(ref.fileId);
+      expect(
+        afterTrashA.firstWhere((l) => l.rawTarget == '目标A').resolutionStatus,
+        FileLinkResolutionStatus.broken,
+      );
+      expect(
+        vault.links.listLinksByStatus(FileLinkResolutionStatus.broken),
+        hasLength(1),
+      );
+      expect(vault.links.listBacklinks(targetA.fileId), isEmpty);
+
+      // Trash one of two ambiguous files -> [[重名]] automatically resolves to dup2!
+      await vault.repository.moveToTrash(dup1.osRelPath);
+      final afterTrashDup = vault.links.listOutgoingLinks(ref.fileId);
+      final dupLink = afterTrashDup.firstWhere((l) => l.rawTarget == '重名');
+      expect(dupLink.resolutionStatus, FileLinkResolutionStatus.resolved);
+      expect(dupLink.targetFileId, dup2.fileId);
+    });
+
+    test('nested standard Markdown link rewrite coalesces outer + inner cleanly and standalone .blink-private move is rejected', () async {
+      final vault = await FileVault.create(
+        configFor(Directory(p.join(tempRoot.path, 'v_nested_rewrite_marker'))),
+      );
+      addTearDown(vault.close);
+
+      final img = await vault.repository.saveAttachment(
+        bytes: Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 1, 3, 5]),
+        fileName: 'badge.png',
+        sourceNoteOsRelPath: '笔记/src.md',
+        placementOverride: AttachmentPlacement.sameAsNote,
+      );
+      await vault.repository.createNote(
+        title: 'dest',
+        bodyMd: '# 目标\n',
+        folderOsRelPath: '笔记',
+      );
+      const origBody = '# 源\n[![badge](badge.png)](dest.md)\n';
+      final src = await vault.repository.createNote(
+        title: 'src',
+        bodyMd: origBody,
+        folderOsRelPath: '笔记',
+      );
+      expect(img.file.osRelPath, '笔记/badge.png');
+
+      // Moving `src.md` into a deeper folder changes BOTH the inner image path
+      // and the outer destination path simultaneously.
+      final plan = await vault.links.planMove(
+        fromOsRelPath: src.osRelPath,
+        toOsRelPath: '笔记/深层/src.md',
+      );
+      final handle = await vault.links.executeMove(plan, updateLinks: true);
+      final movedText = await vault.layout
+          .fileOf('笔记/深层/src.md')
+          .readAsString();
+      expect(movedText, contains('[![badge](../badge.png)](../dest.md)'));
+
+      await vault.links.undoMove(handle);
+      expect(await vault.layout.fileOf('笔记/src.md').readAsString(), origBody);
+
+      // Moving a standalone `.blink-private` marker directly is rejected.
+      await vault.privacy.setFolderPrivate('保密', isPrivate: true);
+      await expectLater(
+        vault.links.planMove(
+          fromOsRelPath: '保密/.blink-private',
+          toOsRelPath: '笔记/.blink-private',
+        ),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.invalidArgument,
+          ),
+        ),
+      );
+    });
   });
 }

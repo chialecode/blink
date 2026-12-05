@@ -84,9 +84,9 @@ final class VaultFileIndex {
           )
         : _db().select(
             'SELECT $_columns FROM vault_files WHERE deleted_at IS NULL '
-            'AND (os_rel_path = ? OR substr(os_rel_path, 1, ?) = ?) '
+            'AND (os_rel_path = ? OR substr(os_rel_path, 1, length(?)) = ?) '
             'ORDER BY os_rel_path',
-            <Object?>[dir, dir.length + 1, '$dir/'],
+            <Object?>[dir, '$dir/', '$dir/'],
           );
     return rows.map(_fromRow).toList(growable: false);
   }
@@ -107,8 +107,8 @@ final class VaultFileIndex {
       if (deletedAtUtc != null) deletedAtUtc.toUtc().toIso8601String(),
     ];
     if (dir.isNotEmpty) {
-      where.add('(os_rel_path = ? OR substr(os_rel_path, 1, ?) = ?)');
-      args.addAll(<Object?>[dir, dir.length + 1, '$dir/']);
+      where.add('(os_rel_path = ? OR substr(os_rel_path, 1, length(?)) = ?)');
+      args.addAll(<Object?>[dir, '$dir/', '$dir/']);
     }
     if (excludeOtherLiveTrashId != null) {
       where.add(

@@ -224,17 +224,13 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     // 3. Clean derived rows & FTS for deleted files (preserving vault_files,
     //    file_privacy, file_revisions, file_task_plans).
     for (final deletedId in report.deletedFileIds) {
+      final affectedIncoming = _findIncomingLinkSourcesForTarget(deletedId);
       _clearDerivedTablesForFile(deletedId);
       search.removeFileSync(deletedId);
       removedCount++;
-      // Also re-resolve any files that used to link to the deleted file.
-      final brokenIncoming = db()
-          .select(
-            'SELECT DISTINCT source_file_id FROM file_links WHERE target_file_id = ?',
-            <Object?>[deletedId],
-          )
-          .map((r) => r['source_file_id'] as String);
-      rederiveIds.addAll(brokenIncoming);
+      // Also re-resolve any files that used to link to the deleted file (or
+      // listed it as an ambiguous candidate).
+      rederiveIds.addAll(affectedIncoming);
     }
 
     // Also include files with currently broken/ambiguous links whenever new
@@ -302,12 +298,12 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
       }
     }
 
-    // 4. Derive every affected active file.
-    for (final fileId in rederiveIds) {
-      final rec = index.byId(fileId);
-      if (rec == null || rec.isDeleted) {
-        continue;
-      }
+    // 4. Derive every affected active file (textual files before binary/media
+    //    so `file_links` and note privacy are up-to-date before referenced
+    //    media checks).
+    final orderedRederive = _orderRecordsTextualFirst(rederiveIds);
+    for (final rec in orderedRederive) {
+      final fileId = rec.fileId;
       final reason =
           movedOutReasonByFileId[fileId] ??
           (markerTouched &&
@@ -353,8 +349,19 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     final reviewEvents = <PrivacyReviewEvent>[];
 
     final allToDerive = <String>{...affectedFileIds};
+    final movedOutReasonByFileId = <String, PrivacyReviewReason>{};
     for (final m in movedFiles) {
       allToDerive.add(m.fileId);
+      if (privacy.isPrivateMarkerPath(m.oldOsRelPath)) {
+        for (final child in index.activeUnder(_parentDir(m.oldOsRelPath))) {
+          allToDerive.add(child.fileId);
+        }
+      }
+      if (privacy.isPrivateMarkerPath(m.newOsRelPath)) {
+        for (final child in index.activeUnder(_parentDir(m.newOsRelPath))) {
+          allToDerive.add(child.fileId);
+        }
+      }
       for (final edge in links.listBacklinks(m.fileId)) {
         allToDerive.add(edge.sourceFileId);
       }
@@ -371,16 +378,42 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
       allToDerive.add(row['source_file_id'] as String);
     }
 
-    var derived = 0;
-    for (final fileId in allToDerive) {
-      final rec = index.byId(fileId);
-      if (rec == null || rec.isDeleted) {
-        continue;
+    // Align folder-marker reconciliation with `reconcileScanReport`: any
+    // active `folder`-private file no longer under a `.blink-private` prefix
+    // must be re-derived into sticky privacy with a review event.
+    final folderPrivateRows = db().select(
+      'SELECT fp.file_id, vf.os_rel_path '
+      'FROM file_privacy fp '
+      'INNER JOIN vault_files vf ON vf.file_id = fp.file_id '
+      'WHERE vf.deleted_at IS NULL '
+      "  AND fp.privacy_level = 'private' "
+      "  AND fp.privacy_source = 'folder' "
+      "  AND vf.os_rel_path != '.blink-private' "
+      "  AND vf.os_rel_path NOT LIKE '%/.blink-private'",
+    );
+    for (final row in folderPrivateRows) {
+      final fid = row['file_id'] as String;
+      final osRel = row['os_rel_path'] as String;
+      if (!privacy.isPathInPrivateFolder(
+        osRel,
+        privateFolderPrefixes: prefixes,
+      )) {
+        allToDerive.add(fid);
+        movedOutReasonByFileId.putIfAbsent(
+          fid,
+          () => PrivacyReviewReason.movedOutOfPrivateFolder,
+        );
       }
+    }
+
+    var derived = 0;
+    final ordered = _orderRecordsTextualFirst(allToDerive);
+    for (final rec in ordered) {
       final res = await _deriveOne(
         rec,
         lookup: snapshot,
         privateFolderPrefixes: prefixes,
+        externalChangeReason: movedOutReasonByFileId[rec.fileId],
       );
       if (res.reviewEvent != null) {
         reviewEvents.add(res.reviewEvent!);
@@ -400,8 +433,15 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
 
   @override
   Future<DerivationReport> removeDerivedForFile(String fileId) async {
+    final affectedSources = _findIncomingLinkSourcesForTarget(fileId);
     _clearDerivedTablesForFile(fileId);
     search.removeFileSync(fileId);
+
+    if (affectedSources.isNotEmpty) {
+      final snapshot = links.buildLookupSnapshot();
+      await _reResolveLinksForSources(affectedSources, snapshot);
+    }
+
     final reviewEvents = privacy.reconcileReferencedMediaPrivacy();
     return DerivationReport(removedFiles: 1, privacyReviewEvents: reviewEvents);
   }
@@ -426,9 +466,13 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     final prefixes = privacy.listPrivateFolderPrefixes();
     final reviewEvents = <PrivacyReviewEvent>[];
     final ftsBatchItems = <_FtsBatchEntry>[];
+    final nonTextualRecords = <VaultFileRecord>[];
     var derived = 0;
 
-    // Pass 1: derive all files (tags, tasks, headings, links, direct privacy).
+    // Pass 1: derive markers and all textual files (tags, tasks, headings,
+    // links, direct privacy). Defer non-textual media privacy reconciliation
+    // to Pass 2 so `file_links` is complete before checking `referenced` state
+    // (avoiding spurious `sticky` transitions & `privacy_review_events`).
     for (final record in active) {
       if (privacy.isPrivateMarkerPath(record.osRelPath)) {
         privacy.reconcileFilePrivacy(
@@ -497,22 +541,26 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
         );
         derived++;
       } else {
-        final privRes = privacy.reconcileFilePrivacy(
-          file: record,
-          hasPrivateTag: false,
-          privateFolderPrefixes: prefixes,
-        );
-        if (privRes.reviewEvent != null) {
-          reviewEvents.add(privRes.reviewEvent!);
-        }
-        derived++;
+        nonTextualRecords.add(record);
       }
     }
 
-    // Pass 2: propagate `referenced` privacy from all private notes' links.
-    reviewEvents.addAll(
-      privacy.reconcileReferencedMediaPrivacy(privateFolderPrefixes: prefixes),
-    );
+    // Pass 2: reconcile all non-textual files using the complete rebuilt
+    // `file_links` table (accurate `folder` + `referenced` privacy with zero
+    // false `unreferenced_by_private` review events).
+    final referencedIds = privacy.listPrivateReferencedMediaIds();
+    for (final record in nonTextualRecords) {
+      final privRes = privacy.reconcileFilePrivacy(
+        file: record,
+        hasPrivateTag: false,
+        isReferencedByPrivate: referencedIds.contains(record.fileId),
+        privateFolderPrefixes: prefixes,
+      );
+      if (privRes.reviewEvent != null) {
+        reviewEvents.add(privRes.reviewEvent!);
+      }
+      derived++;
+    }
 
     // Pass 3: write all FTS entries in a single prepared-statement transaction.
     search.runBatchSync((batch) {
@@ -615,9 +663,11 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     }
 
     // Binary / media / ebook / other.
+    final isReferenced = privacy.isReferencedByPrivateNote(record.fileId);
     final privRes = privacy.reconcileFilePrivacy(
       file: record,
       hasPrivateTag: false,
+      isReferencedByPrivate: isReferenced,
       privateFolderPrefixes: privateFolderPrefixes,
       allowPrivacyDowngrade: allowPrivacyDowngrade,
       forcePrivateSticky: forcePrivateSticky,
@@ -741,7 +791,52 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     if (affectedSources.isEmpty) {
       return;
     }
-    for (final srcId in affectedSources) {
+    await _reResolveLinksForSources(affectedSources, snapshot);
+  }
+
+  Set<String> _findIncomingLinkSourcesForTarget(String targetFileId) {
+    final rows = db().select(
+      'SELECT DISTINCT source_file_id FROM file_links '
+      'WHERE source_file_id != ? '
+      '  AND ('
+      '    target_file_id = ? '
+      '    OR ('
+      '      candidates_json IS NOT NULL '
+      '      AND EXISTS ('
+      '        SELECT 1 FROM json_each(candidates_json) je '
+      '        WHERE je.value = ?'
+      '      )'
+      '    )'
+      '  )',
+      <Object?>[targetFileId, targetFileId, targetFileId],
+    );
+    return rows.map((r) => r['source_file_id'] as String).toSet();
+  }
+
+  List<VaultFileRecord> _orderRecordsTextualFirst(Iterable<String> fileIds) {
+    final records = <VaultFileRecord>[];
+    for (final fileId in fileIds) {
+      final rec = index.byId(fileId);
+      if (rec != null && !rec.isDeleted) {
+        records.add(rec);
+      }
+    }
+    records.sort((a, b) {
+      final aOrder = a.kind.isTextual ? 0 : 1;
+      final bOrder = b.kind.isTextual ? 0 : 1;
+      if (aOrder != bOrder) {
+        return aOrder.compareTo(bOrder);
+      }
+      return a.osRelPath.compareTo(b.osRelPath);
+    });
+    return records;
+  }
+
+  Future<void> _reResolveLinksForSources(
+    Iterable<String> sourceFileIds,
+    VaultFileLookupSnapshot snapshot,
+  ) async {
+    for (final srcId in sourceFileIds) {
       final src = snapshot.byFileId[srcId];
       if (src == null || src.kind != VaultFileKind.markdown) {
         continue;

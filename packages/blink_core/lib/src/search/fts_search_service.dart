@@ -232,6 +232,7 @@ final class SqliteFtsSearchService implements FtsSearchService {
         );
       }
       ftsDb.execute('COMMIT;');
+      _docMapVerified[ftsDb] = true;
     } catch (_) {
       ftsDb.execute('ROLLBACK;');
       rethrow;
@@ -256,6 +257,7 @@ final class SqliteFtsSearchService implements FtsSearchService {
         );
       }
       ftsDb.execute('COMMIT;');
+      _docMapVerified[ftsDb] = true;
     } catch (_) {
       ftsDb.execute('ROLLBACK;');
       rethrow;
@@ -268,6 +270,7 @@ final class SqliteFtsSearchService implements FtsSearchService {
     try {
       _removeDocInTx(ftsDb, docId);
       ftsDb.execute('COMMIT;');
+      _docMapVerified[ftsDb] = true;
     } catch (_) {
       ftsDb.execute('ROLLBACK;');
       rethrow;
@@ -358,8 +361,8 @@ final class SqliteFtsSearchService implements FtsSearchService {
         "INSERT INTO fts_meta (key, value) VALUES ('doc_map_ready', '1') "
         'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       );
-      _docMapVerified[ftsDb] = true;
       ftsDb.execute('COMMIT;');
+      _docMapVerified[ftsDb] = true;
     } catch (_) {
       ftsDb.execute('ROLLBACK;');
       rethrow;
@@ -400,7 +403,6 @@ CREATE INDEX IF NOT EXISTS idx_fts_doc_map_rowid
         'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
       );
     }
-    _docMapVerified[ftsDb] = true;
   }
 
   void _insertDocInTx(

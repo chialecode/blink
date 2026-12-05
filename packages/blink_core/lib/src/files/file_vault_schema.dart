@@ -264,11 +264,21 @@ CREATE VIEW IF NOT EXISTS v_normal_file_links AS
     END AS candidates_json
   FROM file_links fl
   INNER JOIN v_normal_vault_files src ON src.file_id = fl.source_file_id
-  WHERE fl.target_file_id IS NULL
-     OR EXISTS (
-       SELECT 1 FROM v_normal_vault_files dst
-       WHERE dst.file_id = fl.target_file_id
-     );
+  WHERE (
+      fl.target_file_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM v_normal_vault_files dst
+        WHERE dst.file_id = fl.target_file_id
+      )
+    )
+    AND (
+      fl.candidates_json IS NULL
+      OR EXISTS (
+        SELECT 1
+        FROM json_each(fl.candidates_json) je
+        INNER JOIN v_normal_vault_files cand ON cand.file_id = je.value
+      )
+    );
 
 CREATE VIEW IF NOT EXISTS v_normal_file_headings AS
   SELECT fh.file_id, fh.order_index, fh.level, fh.title, fh.line_index

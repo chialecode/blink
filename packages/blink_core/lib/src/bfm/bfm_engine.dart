@@ -2618,10 +2618,30 @@ void _extractLineLinkOccurrences(
     }
   }
 
+  _extractLineLinkOccurrencesRange(
+    line,
+    rangeStart: 0,
+    rangeEnd: line.length,
+    lineIndex: lineIndex,
+    lineStartOffset: lineStartOffset,
+    codeRanges: codeRanges,
+    out: out,
+  );
+}
+
+void _extractLineLinkOccurrencesRange(
+  String line, {
+  required int rangeStart,
+  required int rangeEnd,
+  required int lineIndex,
+  required int lineStartOffset,
+  required List<(int, int)> codeRanges,
+  required List<BfmRawLinkOccurrence> out,
+}) {
   int skipCodeSpan(int index) {
     for (final (start, end) in codeRanges) {
       if (index >= start && index < end) {
-        return end;
+        return end < rangeEnd ? end : rangeEnd;
       }
     }
     return index;
@@ -2636,9 +2656,8 @@ void _extractLineLinkOccurrences(
     return false;
   }
 
-  final len = line.length;
-  var i = 0;
-  while (i < len) {
+  var i = rangeStart;
+  while (i < rangeEnd) {
     final afterCode = skipCodeSpan(i);
     if (afterCode != i) {
       i = afterCode;
@@ -2648,10 +2667,10 @@ void _extractLineLinkOccurrences(
 
     // 1. Wiki embed `![[...]]` (including `![[ai:<uuid>]]`) or Markdown image `![alt](dest)`.
     if (u == _bangUnit &&
-        i + 1 < len &&
+        i + 1 < rangeEnd &&
         line.codeUnitAt(i + 1) == _lBracketUnit) {
-      if (i + 2 < len && line.codeUnitAt(i + 2) == _lBracketUnit) {
-        final close = line.indexOf(']]', i + 3);
+      if (i + 2 < rangeEnd && line.codeUnitAt(i + 2) == _lBracketUnit) {
+        final close = _findWikiClose(line, i + 3, rangeEnd);
         if (close > i + 3 && !overlapsCode(i, close + 2)) {
           final rawMatch = line.substring(i, close + 2);
           final inner = line.substring(i + 3, close);
@@ -2669,29 +2688,41 @@ void _extractLineLinkOccurrences(
           i = close + 2;
           continue;
         }
-      } else {
-        final parsed = _parseStandardMarkdownLinkAt(
-          line,
-          start: i,
-          isImage: true,
-          lineIndex: lineIndex,
-          lineStartOffset: lineStartOffset,
-          overlapsCode: overlapsCode,
-        );
-        if (parsed != null) {
-          if (parsed.occurrence != null) {
-            out.add(parsed.occurrence!);
-          }
-          i = parsed.nextIndex;
-          continue;
+      }
+      final parsed = _parseStandardMarkdownLinkAt(
+        line,
+        start: i,
+        rangeEnd: rangeEnd,
+        isImage: true,
+        lineIndex: lineIndex,
+        lineStartOffset: lineStartOffset,
+        skipCodeSpan: skipCodeSpan,
+        overlapsCode: overlapsCode,
+      );
+      if (parsed != null) {
+        if (parsed.occurrence != null) {
+          out.add(parsed.occurrence!);
         }
+        if (parsed.labelEnd > parsed.labelStart) {
+          _extractLineLinkOccurrencesRange(
+            line,
+            rangeStart: parsed.labelStart,
+            rangeEnd: parsed.labelEnd,
+            lineIndex: lineIndex,
+            lineStartOffset: lineStartOffset,
+            codeRanges: codeRanges,
+            out: out,
+          );
+        }
+        i = parsed.nextIndex;
+        continue;
       }
     }
 
     // 2. Wiki link `[[...]]` or Standard Markdown link `[text](dest)`.
     if (u == _lBracketUnit) {
-      if (i + 1 < len && line.codeUnitAt(i + 1) == _lBracketUnit) {
-        final close = line.indexOf(']]', i + 2);
+      if (i + 1 < rangeEnd && line.codeUnitAt(i + 1) == _lBracketUnit) {
+        final close = _findWikiClose(line, i + 2, rangeEnd);
         if (close > i + 2 && !overlapsCode(i, close + 2)) {
           final rawMatch = line.substring(i, close + 2);
           final inner = line.substring(i + 2, close);
@@ -2709,18 +2740,36 @@ void _extractLineLinkOccurrences(
           i = close + 2;
           continue;
         }
-      } else if (!(i + 1 < len && line.codeUnitAt(i + 1) == 0x5E /* ^ */ )) {
+      }
+      if (!(i + 1 < rangeEnd && line.codeUnitAt(i + 1) == 0x5E /* ^ */ )) {
         final parsed = _parseStandardMarkdownLinkAt(
           line,
           start: i,
+          rangeEnd: rangeEnd,
           isImage: false,
           lineIndex: lineIndex,
           lineStartOffset: lineStartOffset,
+          skipCodeSpan: skipCodeSpan,
           overlapsCode: overlapsCode,
         );
         if (parsed != null) {
           if (parsed.occurrence != null) {
             out.add(parsed.occurrence!);
+          }
+          // Recursively scan the `[label]` interior so nested images/wikilinks
+          // (e.g. `[![badge](secret.png)](https://...)`, `[go [[secret]]](...)`)
+          // are never skipped for privacy redaction, referenced-media tracking,
+          // or rename rewrites.
+          if (parsed.labelEnd > parsed.labelStart) {
+            _extractLineLinkOccurrencesRange(
+              line,
+              rangeStart: parsed.labelStart,
+              rangeEnd: parsed.labelEnd,
+              lineIndex: lineIndex,
+              lineStartOffset: lineStartOffset,
+              codeRanges: codeRanges,
+              out: out,
+            );
           }
           i = parsed.nextIndex;
           continue;
@@ -2731,7 +2780,7 @@ void _extractLineLinkOccurrences(
     // 3. `@book:<uuid>(#anchor)?(|label)?`
     if (u == _atUnit && line.startsWith('@book:', i)) {
       final m = _bookBindPattern.matchAsPrefix(line, i);
-      if (m != null && !overlapsCode(m.start, m.end)) {
+      if (m != null && m.end <= rangeEnd && !overlapsCode(m.start, m.end)) {
         final id = m.group(1)!;
         final anchor = m.group(2);
         final label = m.group(3)?.trim();
@@ -2757,7 +2806,7 @@ void _extractLineLinkOccurrences(
     // 4. Bare `blink-blob://<sha256>`
     if (u == 0x62 /* b */ && line.startsWith('blink-blob://', i)) {
       final m = _bareBlinkBlobPattern.matchAsPrefix(line, i);
-      if (m != null && !overlapsCode(m.start, m.end)) {
+      if (m != null && m.end <= rangeEnd && !overlapsCode(m.start, m.end)) {
         final sha = m.group(1)!.toLowerCase();
         out.add(
           BfmRawLinkOccurrence(
@@ -2777,6 +2826,25 @@ void _extractLineLinkOccurrences(
 
     i++;
   }
+}
+
+/// Finds the closing `]]` of a wikilink/embed starting at [contentStart],
+/// rejecting nested `[` or single `]` inside the target (matching
+/// `_wikiLinkPattern`'s `[^\[\]\n]+` semantics).
+int _findWikiClose(String line, int contentStart, int rangeEnd) {
+  for (var k = contentStart; k < rangeEnd; k++) {
+    final u = line.codeUnitAt(k);
+    if (u == _lBracketUnit) {
+      return -1;
+    }
+    if (u == _rBracketUnit) {
+      if (k + 1 < rangeEnd && line.codeUnitAt(k + 1) == _rBracketUnit) {
+        return k > contentStart ? k : -1;
+      }
+      return -1;
+    }
+  }
+  return -1;
 }
 
 BfmRawLinkOccurrence? _buildWikiOccurrence({
@@ -2876,22 +2944,33 @@ BfmRawLinkOccurrence? _buildWikiOccurrence({
   );
 }
 
-({BfmRawLinkOccurrence? occurrence, int nextIndex})?
+({
+  BfmRawLinkOccurrence? occurrence,
+  int labelStart,
+  int labelEnd,
+  int nextIndex,
+})?
 _parseStandardMarkdownLinkAt(
   String line, {
   required int start,
+  required int rangeEnd,
   required bool isImage,
   required int lineIndex,
   required int lineStartOffset,
+  required int Function(int index) skipCodeSpan,
   required bool Function(int start, int end) overlapsCode,
 }) {
-  final len = line.length;
   final labelStart = isImage ? start + 2 : start + 1;
   var j = labelStart;
   var bracketDepth = 1;
-  while (j < len && bracketDepth > 0) {
+  while (j < rangeEnd && bracketDepth > 0) {
+    final afterCode = skipCodeSpan(j);
+    if (afterCode != j) {
+      j = afterCode;
+      continue;
+    }
     final u = line.codeUnitAt(j);
-    if (u == 0x5C /* \ */ && j + 1 < len) {
+    if (u == 0x5C /* \ */ && j + 1 < rangeEnd) {
       j += 2;
       continue;
     }
@@ -2906,7 +2985,7 @@ _parseStandardMarkdownLinkAt(
     j++;
   }
   if (bracketDepth != 0 ||
-      j + 1 >= len ||
+      j + 1 >= rangeEnd ||
       line.codeUnitAt(j + 1) != _lParenUnit) {
     return null;
   }
@@ -2918,9 +2997,9 @@ _parseStandardMarkdownLinkAt(
   var parenDepth = 1;
   var inAngle = false;
   var quoteChar = 0;
-  while (k < len && parenDepth > 0) {
+  while (k < rangeEnd && parenDepth > 0) {
     final u = line.codeUnitAt(k);
-    if (u == 0x5C /* \ */ && k + 1 < len) {
+    if (u == 0x5C /* \ */ && k + 1 < rangeEnd) {
       k += 2;
       continue;
     }
@@ -2962,14 +3041,19 @@ _parseStandardMarkdownLinkAt(
     return null;
   }
   final endIndex = k + 1;
-  if (overlapsCode(start, endIndex)) {
+  if (overlapsCode(start, labelStart) || overlapsCode(labelEnd, endIndex)) {
     return null;
   }
 
   final rawLabel = line.substring(labelStart, labelEnd);
   final rawInside = line.substring(parenStart + 1, k).trim();
   if (rawInside.isEmpty) {
-    return (occurrence: null, nextIndex: endIndex);
+    return (
+      occurrence: null,
+      labelStart: labelStart,
+      labelEnd: labelEnd,
+      nextIndex: endIndex,
+    );
   }
 
   var isAngleBracketed = false;
@@ -2978,7 +3062,12 @@ _parseStandardMarkdownLinkAt(
   if (rawInside.startsWith('<')) {
     final gt = rawInside.indexOf('>');
     if (gt <= 1) {
-      return (occurrence: null, nextIndex: endIndex);
+      return (
+        occurrence: null,
+        labelStart: labelStart,
+        labelEnd: labelEnd,
+        nextIndex: endIndex,
+      );
     }
     isAngleBracketed = true;
     destSpec = rawInside.substring(1, gt).trim();
@@ -3000,7 +3089,12 @@ _parseStandardMarkdownLinkAt(
   }
 
   if (destSpec.isEmpty) {
-    return (occurrence: null, nextIndex: endIndex);
+    return (
+      occurrence: null,
+      labelStart: labelStart,
+      labelEnd: labelEnd,
+      nextIndex: endIndex,
+    );
   }
 
   final rawMatch = line.substring(start, endIndex);
@@ -3020,12 +3114,19 @@ _parseStandardMarkdownLinkAt(
         legacyId: sha,
         isAngleBracketed: isAngleBracketed,
       ),
+      labelStart: labelStart,
+      labelEnd: labelEnd,
       nextIndex: endIndex,
     );
   }
 
   if (_externalSchemePattern.hasMatch(destSpec)) {
-    return (occurrence: null, nextIndex: endIndex);
+    return (
+      occurrence: null,
+      labelStart: labelStart,
+      labelEnd: labelEnd,
+      nextIndex: endIndex,
+    );
   }
 
   final hashIdx = destSpec.indexOf('#');
@@ -3036,7 +3137,12 @@ _parseStandardMarkdownLinkAt(
       : null;
   if (rawPath.isEmpty) {
     // Pure in-document anchor `#heading`.
-    return (occurrence: null, nextIndex: endIndex);
+    return (
+      occurrence: null,
+      labelStart: labelStart,
+      labelEnd: labelEnd,
+      nextIndex: endIndex,
+    );
   }
 
   return (
@@ -3054,6 +3160,8 @@ _parseStandardMarkdownLinkAt(
       title: title,
       isAngleBracketed: isAngleBracketed,
     ),
+    labelStart: labelStart,
+    labelEnd: labelEnd,
     nextIndex: endIndex,
   );
 }

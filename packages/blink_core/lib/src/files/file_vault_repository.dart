@@ -416,7 +416,14 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     final VaultFileRecord record;
     final bool reusedExisting;
     if (reused != null) {
-      record = reused;
+      // Always reconcile privacy (and links if freshly discovered from disk) so
+      // an unindexed file inside a `.blink-private` folder never leaks as
+      // `normal` (`INV-03`).
+      await derivations.deriveFile(
+        reused.file.fileId,
+        refreshAffectedLinks: reused.newlyInserted,
+      );
+      record = index.byId(reused.file.fileId) ?? reused.file;
       reusedExisting = true;
     } else {
       final safeName = rules.sanitizeFileName(fileName, fallback: 'attachment');
@@ -596,9 +603,9 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       if (normDir.isNotEmpty) {
         final dirKey = rules.canonicalKey(rules.toLogicalRelPath(normDir));
         where.add(
-          '(vf.canonical_key = ? OR substr(vf.canonical_key, 1, ?) = ?)',
+          '(vf.canonical_key = ? OR substr(vf.canonical_key, 1, length(?)) = ?)',
         );
-        args.addAll(<Object?>[dirKey, dirKey.length + 1, '$dirKey/']);
+        args.addAll(<Object?>[dirKey, '$dirKey/', '$dirKey/']);
       }
     }
 
@@ -609,14 +616,14 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
         break;
       case FileVaultMode.blinks:
         where.add("vf.kind = 'markdown' AND vf.ext = 'md'");
-        where.add('substr(vf.canonical_key, 1, ?) = ?');
-        args.addAll(<Object?>[blinksPrefix.length, blinksPrefix]);
+        where.add('substr(vf.canonical_key, 1, length(?)) = ?');
+        args.addAll(<Object?>[blinksPrefix, blinksPrefix]);
       case FileVaultMode.notes:
         where.add("vf.kind IN ('markdown', 'text')");
         where.add(
-          "NOT (vf.kind = 'markdown' AND vf.ext = 'md' AND substr(vf.canonical_key, 1, ?) = ?)",
+          "NOT (vf.kind = 'markdown' AND vf.ext = 'md' AND substr(vf.canonical_key, 1, length(?)) = ?)",
         );
-        args.addAll(<Object?>[blinksPrefix.length, blinksPrefix]);
+        args.addAll(<Object?>[blinksPrefix, blinksPrefix]);
       case FileVaultMode.media:
         where.add("vf.kind IN ('image', 'video', 'audio')");
       case FileVaultMode.unreferencedMedia:
@@ -915,12 +922,12 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     final where = <String>[
       if (scope != PrivacyScope.normalOnly) 'vf.deleted_at IS NULL',
       includeSubtags
-          ? '(ft.tag = ? OR substr(ft.tag, 1, ?) = ?)'
+          ? '(ft.tag = ? OR substr(ft.tag, 1, length(?)) = ?)'
           : 'ft.tag = ?',
     ];
     final args = <Object?>[
       norm,
-      if (includeSubtags) ...<Object?>[norm.length + 1, '$norm/'],
+      if (includeSubtags) ...<Object?>['$norm/', '$norm/'],
     ];
     final rows = db().select(
       'SELECT DISTINCT vf.file_id, vf.rel_path, vf.canonical_key, '
@@ -1023,7 +1030,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     }
   }
 
-  VaultFileRecord? _findSameDirDuplicate({
+  ({VaultFileRecord file, bool newlyInserted})? _findSameDirDuplicate({
     required String targetDir,
     required int byteSize,
     required String sha256,
@@ -1047,7 +1054,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       }
       final diskFile = layout.fileOf(rec.osRelPath);
       if (diskFile.existsSync() && sha256OfFileSync(diskFile) == sha256) {
-        return rec;
+        return (file: rec, newlyInserted: false);
       }
     }
 
@@ -1072,15 +1079,19 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       }
       if (sha256OfFileSync(entity) == sha256) {
         final osRel = targetDir.isEmpty ? name : '$targetDir/$name';
-        return index.activeByOsRelPath(osRel) ??
-            index.insert(
-              NewVaultFile(
-                osRelPath: osRel,
-                byteSize: byteSize,
-                mtimeMs: stat.modified.toUtc().millisecondsSinceEpoch,
-                contentSha256: sha256,
-              ),
-            );
+        final existing = index.activeByOsRelPath(osRel);
+        if (existing != null) {
+          return (file: existing, newlyInserted: false);
+        }
+        final inserted = index.insert(
+          NewVaultFile(
+            osRelPath: osRel,
+            byteSize: byteSize,
+            mtimeMs: stat.modified.toUtc().millisecondsSinceEpoch,
+            contentSha256: sha256,
+          ),
+        );
+        return (file: inserted, newlyInserted: true);
       }
     }
     return null;

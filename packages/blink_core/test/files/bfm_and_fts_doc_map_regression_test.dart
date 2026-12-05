@@ -296,5 +296,63 @@ void main() {
       );
       expect(await vault.search.search('tokenOld55'), isEmpty);
     });
+
+    test('BfmEngine.extractForIndex handles unclosed [[, nested images/wikilinks in standard links, and inline code in labels', () {
+      const bfm = BfmEngine();
+      final extracted = bfm.extractForIndex(
+        '草稿 [[未闭合 后来引用 [[机密目标]]\n'
+        '[![badge](secret_badge.png)](https://example.com)\n'
+        '[点我 [[机密目标]]](https://example.com)\n'
+        '[看 `[[fake]]` 和 [[real]]](https://example.com)\n'
+        '[`code`](secret.md)\n',
+      );
+
+      final targets = extracted.linkOccurrences
+          .map((o) => '${o.kind.wireValue}:${o.rawTarget}')
+          .toList();
+      expect(
+        targets,
+        equals(<String>[
+          'wikilink:机密目标',
+          'markdown_image:secret_badge.png',
+          'wikilink:机密目标',
+          'wikilink:real',
+          'markdown_link:secret.md',
+        ]),
+      );
+    });
+
+    test('SqliteFileVaultSearchService paginates past limit * 4 when filtering by mode', () async {
+      final vault = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: Directory(p.join(tempRoot.path, 'v_search_mode_paging')),
+          expectedChannel: BlinkChannel.blinkDev,
+          deviceName: 'SearchPagingHost',
+          clock: () => DateTime(2026, 12, 5, 12, 0, 0),
+        ),
+      );
+      addTearDown(vault.close);
+
+      // Create 35 high-scoring notes matching `SharedPagingToken`, far more than
+      // `limit * 4 = 20`, plus 1 blink matching the same keyword.
+      for (var i = 0; i < 35; i++) {
+        await vault.repository.createNote(
+          title: '高分笔记$i',
+          bodyMd:
+              '# SharedPagingToken 高分笔记$i\n'
+              'SharedPagingToken SharedPagingToken SharedPagingToken 正文 $i\n',
+        );
+      }
+      final blink = await vault.repository.createBlink(
+        bodyMd: '这是一条包含 SharedPagingToken 的小记',
+      );
+
+      final hits = await vault.search.search(
+        'SharedPagingToken',
+        mode: FileVaultMode.blinks,
+        limit: 5,
+      );
+      expect(hits.map((h) => h.fileId), equals(<String>[blink.fileId]));
+    });
   });
 }

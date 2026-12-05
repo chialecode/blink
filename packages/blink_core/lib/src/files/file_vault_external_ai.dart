@@ -196,9 +196,23 @@ final class DefaultFileVaultExternalAiRepository
     if (spansToRedact.isEmpty) {
       return rawText;
     }
-    spansToRedact.sort((a, b) => b.$1.compareTo(a.$1));
+    // Merge overlapping / nested spans (e.g. a private image nested inside a
+    // link to a private note) before applying right-to-left replacements.
+    spansToRedact.sort((a, b) {
+      final cmp = a.$1.compareTo(b.$1);
+      return cmp != 0 ? cmp : b.$2.compareTo(a.$2);
+    });
+    final merged = <(int, int)>[];
+    for (final span in spansToRedact) {
+      if (merged.isEmpty || span.$1 > merged.last.$2) {
+        merged.add(span);
+      } else if (span.$2 > merged.last.$2) {
+        merged[merged.length - 1] = (merged.last.$1, span.$2);
+      }
+    }
     var out = rawText;
-    for (final (start, end) in spansToRedact) {
+    for (var i = merged.length - 1; i >= 0; i--) {
+      final (start, end) = merged[i];
       out = out.replaceRange(start, end, '[private-ref]');
     }
     return out;

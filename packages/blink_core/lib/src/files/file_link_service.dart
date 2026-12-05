@@ -635,14 +635,22 @@ final class DefaultFileLinkService implements FileLinkService {
       }
     }
     if (movedIds.isNotEmpty) {
-      final placeholders = List<String>.filled(movedIds.length, '?').join(', ');
-      final rows = db().select(
-        'SELECT DISTINCT source_file_id FROM file_links '
-        "WHERE resolution_status = 'resolved' AND target_file_id IN ($placeholders)",
-        movedIds.toList(growable: false),
-      );
-      for (final r in rows) {
-        candidateSourceIds.add(r['source_file_id'] as String);
+      final idList = movedIds.toList(growable: false);
+      const chunkSize = 200;
+      for (var i = 0; i < idList.length; i += chunkSize) {
+        final chunk = idList.sublist(
+          i,
+          i + chunkSize > idList.length ? idList.length : i + chunkSize,
+        );
+        final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+        final rows = db().select(
+          'SELECT DISTINCT source_file_id FROM file_links '
+          "WHERE resolution_status = 'resolved' AND target_file_id IN ($placeholders)",
+          chunk,
+        );
+        for (final r in rows) {
+          candidateSourceIds.add(r['source_file_id'] as String);
+        }
       }
     }
 
@@ -666,6 +674,7 @@ final class DefaultFileLinkService implements FileLinkService {
           movedSrc != null &&
           _parentDir(movedSrc.oldRelPath) != _parentDir(movedSrc.newRelPath);
 
+      final fileRewrites = <PlannedLinkRewrite>[];
       for (final occ in extracted.linkOccurrences) {
         final resolved = resolveOccurrence(
           occ,
@@ -702,7 +711,7 @@ final class DefaultFileLinkService implements FileLinkService {
         if (newRawLink == null || newRawLink == occ.rawMatch) {
           continue;
         }
-        rewrites.add(
+        fileRewrites.add(
           PlannedLinkRewrite(
             sourceFileId: srcId,
             sourceOsRelPath: srcRecord.osRelPath,
@@ -719,6 +728,7 @@ final class DefaultFileLinkService implements FileLinkService {
           ),
         );
       }
+      rewrites.addAll(_coalesceNestedRewrites(fileRewrites));
     }
 
     return RenameMovePlan(
@@ -871,27 +881,29 @@ final class DefaultFileLinkService implements FileLinkService {
         } catch (_) {}
       }
       try {
-        await _moveEntityOnDisk(
-          fromOsRelPath: to,
-          toOsRelPath: from,
-          isDirectory: plan.isDirectory,
-          movedFiles: plan.movedFiles
-              .map(
-                (m) => PlannedFileMove(
-                  fileId: m.fileId,
-                  oldOsRelPath: m.newOsRelPath,
-                  newOsRelPath: m.oldOsRelPath,
-                  oldRelPath: m.newRelPath,
-                  newRelPath: m.oldRelPath,
-                ),
-              )
-              .toList(growable: false),
-        );
-        if (plan.isDirectory) {
-          index.movePrefix(to, from);
-        } else if (plan.movedFiles.isNotEmpty) {
-          index.move(plan.movedFiles.single.fileId, from);
-        }
+        await pathLock.run('', () async {
+          await _moveEntityOnDisk(
+            fromOsRelPath: to,
+            toOsRelPath: from,
+            isDirectory: plan.isDirectory,
+            movedFiles: plan.movedFiles
+                .map(
+                  (m) => PlannedFileMove(
+                    fileId: m.fileId,
+                    oldOsRelPath: m.newOsRelPath,
+                    newOsRelPath: m.oldOsRelPath,
+                    oldRelPath: m.newRelPath,
+                    newRelPath: m.oldRelPath,
+                  ),
+                )
+                .toList(growable: false),
+          );
+          if (plan.isDirectory) {
+            index.movePrefix(to, from);
+          } else if (plan.movedFiles.isNotEmpty) {
+            index.move(plan.movedFiles.single.fileId, from);
+          }
+        });
       } catch (_) {}
       rethrow;
     }
@@ -1202,11 +1214,21 @@ final class DefaultFileLinkService implements FileLinkService {
     if (suggested.isEmpty) {
       return null;
     }
+    final coalescedByFile = <PlannedLinkRewrite>[];
+    final bySource = <String, List<PlannedLinkRewrite>>{};
+    for (final rw in suggested) {
+      bySource
+          .putIfAbsent(rw.sourceFileId, () => <PlannedLinkRewrite>[])
+          .add(rw);
+    }
+    for (final list in bySource.values) {
+      coalescedByFile.addAll(_coalesceNestedRewrites(list));
+    }
     return ExternalMoveLinkNotice(
       movedFileId: move.fileId,
       oldOsRelPath: move.fromOsRelPath,
       newOsRelPath: move.toOsRelPath,
-      suggestedRewrites: suggested,
+      suggestedRewrites: coalescedByFile,
     );
   }
 
@@ -1601,6 +1623,81 @@ final class DefaultFileLinkService implements FileLinkService {
     }
   }
 
+  /// Merges any inner link rewrites (such as `![badge](a.png)` inside
+  /// `[![badge](a.png)](b.md)`) into their enclosing outer rewrite so each file
+  /// gets strictly non-overlapping rewrite spans.
+  static List<PlannedLinkRewrite> _coalesceNestedRewrites(
+    List<PlannedLinkRewrite> fileRewrites,
+  ) {
+    if (fileRewrites.length <= 1) {
+      return fileRewrites;
+    }
+    // Sort by startOffset ascending, then longer span first so enclosing outer
+    // links always precede their nested children.
+    final sorted = List<PlannedLinkRewrite>.of(fileRewrites)
+      ..sort((a, b) {
+        final startCmp = a.startOffset.compareTo(b.startOffset);
+        if (startCmp != 0) {
+          return startCmp;
+        }
+        return b.endOffset.compareTo(a.endOffset);
+      });
+
+    final out = <PlannedLinkRewrite>[];
+    var i = 0;
+    while (i < sorted.length) {
+      final outer = sorted[i];
+      final nested = <PlannedLinkRewrite>[];
+      var j = i + 1;
+      while (j < sorted.length && sorted[j].endOffset <= outer.endOffset) {
+        if (sorted[j].startOffset >= outer.startOffset) {
+          nested.add(sorted[j]);
+        }
+        j++;
+      }
+      if (nested.isEmpty) {
+        out.add(outer);
+        i = j;
+        continue;
+      }
+      // Recursively coalesce any deeply nested spans, then splice them into
+      // `outer.newRawLink` (outer's label prefix stays at the exact same
+      // relative offsets as in `outer.oldRawLink`).
+      final resolvedNested = _coalesceNestedRewrites(nested)
+        ..sort((a, b) => b.startOffset.compareTo(a.startOffset));
+      var combinedNew = outer.newRawLink;
+      for (final inner in resolvedNested) {
+        final relStart = inner.startOffset - outer.startOffset;
+        final relEnd = inner.endOffset - outer.startOffset;
+        if (relStart >= 0 &&
+            relEnd <= combinedNew.length &&
+            combinedNew.substring(relStart, relEnd) == inner.oldRawLink) {
+          combinedNew = combinedNew.replaceRange(
+            relStart,
+            relEnd,
+            inner.newRawLink,
+          );
+        }
+      }
+      out.add(
+        PlannedLinkRewrite(
+          sourceFileId: outer.sourceFileId,
+          sourceOsRelPath: outer.sourceOsRelPath,
+          postMoveSourceOsRelPath: outer.postMoveSourceOsRelPath,
+          lineIndex: outer.lineIndex,
+          startOffset: outer.startOffset,
+          endOffset: outer.endOffset,
+          syntaxKind: outer.syntaxKind,
+          direction: outer.direction,
+          oldRawLink: outer.oldRawLink,
+          newRawLink: combinedNew,
+        ),
+      );
+      i = j;
+    }
+    return out;
+  }
+
   static String _applyRewritesToText(
     String text,
     List<PlannedLinkRewrite> descendingRewrites,
@@ -1734,7 +1831,8 @@ final class DefaultFileLinkService implements FileLinkService {
     if (segments.isEmpty ||
         segments.any((s) => s == '.' || s == '..') ||
         FileVaultLayout.isReservedRootEntry(rel) ||
-        FileVaultLayout.isBlinkTempName(segments.last)) {
+        FileVaultLayout.isBlinkTempName(segments.last) ||
+        segments.last == FileVaultLayout.privateFolderMarker) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Invalid or reserved vault path: $osRelPath',
