@@ -14,6 +14,7 @@ import 'package:blink_client/ui/bfm_preview_view.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/file_tab_bar.dart';
 import 'package:blink_client/ui/media_mode_page.dart';
+import 'package:blink_client/ui/quick_note_insert_menu.dart';
 
 /// Shared generalized multi-tab workbench for format 2 `文件` and `笔记` modes
 /// (`DEC-035`, `docs/ui.md` §4.5).
@@ -1423,9 +1424,20 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
     );
   }
 
+  void _handleQuickInsertApplied(QuickNoteInsertAction action) {
+    if (action == QuickNoteInsertAction.privateTag && !_isPrivate) {
+      setState(() => _isPrivate = true);
+    }
+  }
+
   Widget _buildComposerCapsule(BlinkColorTokens tokens) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+    final keyboardInset = widget.isMobile
+        ? MediaQuery.viewInsetsOf(context).bottom
+        : 0.0;
+    final horizontalPad = widget.isMobile ? 12.0 : 16.0;
+
+    final capsule = Container(
+      padding: EdgeInsets.fromLTRB(horizontalPad, 10, horizontalPad, 14),
       decoration: BoxDecoration(
         color: tokens.canvas,
         border: Border(top: BorderSide(color: tokens.borderHairline, width: 1)),
@@ -1438,7 +1450,12 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
             decoration: BoxDecoration(
               color: tokens.sidebar,
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: tokens.borderHairline, width: 1),
+              border: Border.all(
+                color: _isPrivate
+                    ? tokens.privacyPrivate
+                    : tokens.borderHairline,
+                width: 1,
+              ),
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -1479,11 +1496,17 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
                   focusNode: _focusNode,
                   minLines: 1,
                   maxLines: 6,
-                  style: BlinkTypography.editorBody(tokens),
+                  keyboardType: TextInputType.multiline,
+                  style: widget.isMobile
+                      ? BlinkTypography.editorBody(tokens)
+                            .copyWith(fontSize: 16)
+                      : BlinkTypography.editorBody(tokens),
                   decoration: InputDecoration(
                     border: InputBorder.none,
                     isDense: true,
-                    hintText: '写一条小记… (Ctrl+Enter 发送)',
+                    hintText: widget.isMobile
+                        ? '记一条小记…'
+                        : '写一条小记… (Ctrl+Enter 发送)',
                     hintStyle: BlinkTypography.body(
                       tokens,
                       color: tokens.textMuted,
@@ -1493,6 +1516,13 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
                 const SizedBox(height: 6),
                 Row(
                   children: <Widget>[
+                    BlinkQuickNoteInsertButton(
+                      controller: _composerController,
+                      focusNode: _focusNode,
+                      isMobile: widget.isMobile,
+                      onInserted: _handleQuickInsertApplied,
+                    ),
+                    const SizedBox(width: 6),
                     InkWell(
                       key: const Key('file_memo_private_toggle'),
                       borderRadius: BorderRadius.circular(999),
@@ -1500,7 +1530,7 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
                       child: Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
-                          vertical: 3,
+                          vertical: 4,
                         ),
                         decoration: BoxDecoration(
                           color: _isPrivate
@@ -1551,6 +1581,19 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
             ),
           ),
         ),
+      ),
+    );
+
+    if (!widget.isMobile) {
+      return capsule;
+    }
+    return SafeArea(
+      top: false,
+      left: false,
+      right: false,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: keyboardInset),
+        child: capsule,
       ),
     );
   }

@@ -302,9 +302,16 @@ class BlinkSyntaxTextController extends TextEditingController {
         trigger.triggerStart > trigger.triggerEnd) {
       return false;
     }
+    var replaceEnd = trigger.triggerEnd;
+    if (trigger.kind == AutocompleteTriggerKind.wikiLink &&
+        replacement.endsWith(']]') &&
+        replaceEnd + 2 <= text.length &&
+        text.substring(replaceEnd, replaceEnd + 2) == ']]') {
+      replaceEnd += 2;
+    }
     final nextText = text.replaceRange(
       trigger.triggerStart,
-      trigger.triggerEnd,
+      replaceEnd,
       replacement,
     );
     final nextOffset = trigger.triggerStart + replacement.length;
