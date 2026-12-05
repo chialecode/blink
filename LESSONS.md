@@ -20,3 +20,7 @@
 - **NSIS 静默安装写不进文件时不会失败。** `/S` 下 `File` 遇到被占用或没有写权限的文件只置错误标志就跳过，安装器照常写卸载项、返回 0，留下新旧混装；`File` 前 `ClearErrors`、之后检查 `${Errors}` 并以退出码 `8` 结束（写卸载项之前）。证据：[#27](https://github.com/chialecode/blink/issues/27)。出现 1 次。
 - **NSIS 的 `/D=` 必须放在命令行最后且不加引号。** 加了引号 NSIS 不认它，引号里的内容还会混进其他参数；`GetOptions` 也取不到整段加了引号的 `"/X=带空格的值"`，要先换成 `/X="带空格的值"` 再取。证据：[#26](https://github.com/chialecode/blink/pull/26)。出现 1 次。
 - **单实例互斥量没了不等于进程已经结束。** 进程退出时先放开互斥量，映像与 DLL 要到进程真正结束才放开；只等互斥量再停 0.25 秒，安装器写文件时撞上占用（#27 之后是退出码 `8`，之前是静默的新旧混装）。按完整程序路径等进程结束（等待句柄有信号），NSIS 里等到 exe 能以写方式打开。证据：[#31](https://github.com/chialecode/blink/issues/31)。出现 1 次。
+
+## 桌面与原生插件
+
+- **`tray_manager 0.9.0`（`nativeapi 0.6.2`）里 `MenuItemClickedEvent` 必须监听在 `MenuItem` 上，不能监听在 `Menu` 上。** `Menu.addListener` 与 `MenuItem.addListener` 共享同一签名 `FutureOr<void> Function(MenuEvent)`，在 `Menu` 上匹配 `MenuItemClickedEvent` 静态分析不报错，但原生实现（Windows/macOS/Linux）里 `Menu` 只派发 `MenuOpenedEvent`/`MenuClosedEvent`，点击事件仅在被点击的 `MenuItem` 实例上派发；回调内应经 `Timer.run` 让出后再执行退出或销毁，避免在原生事件投递栈中同步释放菜单项。证据：[#82](https://github.com/chialecode/blink/issues/82)（2026-12-05）。出现 1 次。

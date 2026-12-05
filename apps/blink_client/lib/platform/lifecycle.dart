@@ -568,12 +568,20 @@ class DesktopLifecycleController extends ChangeNotifier {
     }
     _exited = true;
     if (_onBeforeExit != null) {
-      await _onBeforeExit();
+      try {
+        await _onBeforeExit();
+      } catch (error) {
+        _lastShutdownPersistenceError ??= error;
+      }
     }
     if (!_quiet) {
       await _maximizedSubscription?.cancel();
       _maximizedSubscription = null;
-      await windowAdapter.destroy();
+      try {
+        await windowAdapter.destroy();
+      } catch (error) {
+        _lastShutdownPersistenceError ??= error;
+      }
     }
     _exitProcess(0);
   }
