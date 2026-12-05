@@ -28,6 +28,24 @@ final class DirectShelfTransport implements SyncTransport {
     _client.connectionTimeout = requestTimeout;
   }
 
+  /// Creates a direct sync transport configured for M5 format 2 file-level sync (`X-Blink-Protocol: 3`).
+  factory DirectShelfTransport.forFileSync({
+    required Uri baseUri,
+    required BlinkChannel expectedChannel,
+    String? deviceToken,
+    String? transportId,
+    Duration requestTimeout = const Duration(seconds: 15),
+    HttpClient? httpClient,
+  }) => DirectShelfTransport(
+    baseUri: baseUri,
+    expectedChannel: expectedChannel,
+    deviceToken: deviceToken,
+    transportId: transportId,
+    protocolVersion: currentFileSyncProtocolVersion,
+    requestTimeout: requestTimeout,
+    httpClient: httpClient,
+  );
+
   final Uri baseUri;
   final BlinkChannel expectedChannel;
   final String? deviceToken;
@@ -78,7 +96,14 @@ final class DirectShelfTransport implements SyncTransport {
       throw BlinkException(
         code: BlinkErrorCode.protocolMismatch,
         message:
-            'Peer protocol v${health.protocolVersion} != expected v$protocolVersion',
+            '同步协议版本不兼容（对端 v${health.protocolVersion}，本机 v$protocolVersion）：请先升级 BLINK 后再同步。',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: 'sync_protocol_mismatch_upgrade_required',
+            message:
+                'Peer protocol v${health.protocolVersion} != expected v$protocolVersion',
+          ),
+        ],
       );
     }
     return health;

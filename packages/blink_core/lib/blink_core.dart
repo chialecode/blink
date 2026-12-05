@@ -189,6 +189,31 @@ export 'src/sync/direct_shelf_server.dart' show DirectShelfServer;
 export 'src/sync/direct_shelf_transport.dart' show DirectShelfTransport;
 export 'src/sync/encrypted_relay_transport.dart'
     show EncryptedRelayTransport, RelayObjectStore;
+export 'src/sync/file_direct_shelf_server.dart' show FileDirectShelfServer;
+export 'src/sync/file_sync_engine.dart' show FileSyncEngine;
+export 'src/sync/file_sync_models.dart'
+    show
+        FileDownloadState,
+        FileIngestOpsResult,
+        FileSyncConfig,
+        FileSyncDeviceProfile,
+        FileSyncDiagnosticCodes,
+        FileSyncEntityTypes,
+        FileSyncNotice,
+        FileSyncOpTypes,
+        FileSyncRowEntity,
+        FileSyncRowEntityHandler,
+        FileSyncRunResult,
+        LegacyEntryFileMatch,
+        SyncTargetPlatformCapabilities;
+export 'src/sync/file_sync_path_mapper.dart'
+    show
+        FileSyncPathMapper,
+        MappedLocalPath,
+        conflictCopyMaxUtf16Units,
+        conflictCopyMaxUtf8Bytes;
+export 'src/sync/file_sync_schema.dart'
+    show fileSyncTables, initializeFileSyncSchema;
 export 'src/sync/lan_discovery.dart'
     show
         DiscoveredLanPeer,
@@ -223,6 +248,7 @@ export 'src/sync/sync_models.dart'
         SyncPeerHealth,
         SyncRunResult,
         SyncStatusSnapshot,
+        currentFileSyncProtocolVersion,
         currentSyncProtocolVersion;
 export 'src/sync/sync_transport.dart' show SyncStateStore, SyncTransport;
 export 'src/sync/webdav_client.dart' show WebDavClient;
