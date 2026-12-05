@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:blink_client/app/blink_brand_mark.dart';
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/editor_controller.dart';
+import 'package:blink_client/application/external_changes_controller.dart';
 import 'package:blink_client/application/file_opener_registry.dart';
 import 'package:blink_client/application/file_workspace_controller.dart';
 import 'package:blink_client/application/search_controller.dart';
@@ -14,7 +15,9 @@ import 'package:blink_client/application/tasks_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/default_file_openers.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
+import 'package:blink_client/ui/external_changes_panel.dart';
 import 'package:blink_client/ui/file_explorer_sidebar.dart';
+import 'package:blink_client/ui/file_history_panel.dart';
 import 'package:blink_client/ui/file_mode_views.dart';
 import 'package:blink_client/ui/files_page.dart';
 import 'package:blink_client/ui/memos_page.dart';
@@ -55,8 +58,26 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     vaultProvider: () => widget.workspace.vault,
   );
   late final BlinkFilesController _filesController = BlinkFilesController();
+  late final BlinkExternalChangesController _externalChangesController =
+      BlinkExternalChangesController(
+        onUnreadCountChanged: (count) {
+          widget.workspace.fileWorkspace.explorer.setPendingExternalChangeCount(
+            count,
+          );
+        },
+        onRefreshWorkspace: () async {
+          await widget.workspace.refreshAll();
+        },
+        onBanner: (message, {bool isError = false}) {
+          widget.workspace.showBanner(message, isError: isError);
+        },
+      );
 
   VaultManager? _lastBoundVault;
+  FileVault? _lastBoundFileVault;
+  VaultMigrationStatusSnapshot? _migrationStatus;
+  String? _lastMigrationInspectedPath;
+  VaultStorageFormat? _lastMigrationInspectedFormat;
   bool _searchDialogVisible = false;
 
   void _ensureOpenersInstalled() {
@@ -104,6 +125,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     _searchController.dispose();
     _tasksController.dispose();
     _filesController.dispose();
+    _externalChangesController.dispose();
     super.dispose();
   }
 
@@ -115,6 +137,89 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       unawaited(_memoEditorController.flushDraftNow());
     } else if (state == AppLifecycleState.resumed) {
       widget.workspace.sync.onAppResumed();
+      if (widget.workspace.isFileNativeMode) {
+        unawaited(_externalChangesController.scanNow());
+      }
+    }
+  }
+
+  Future<void> _openExternalChangesPanel() async {
+    if (!mounted || !widget.workspace.isFileNativeMode) {
+      return;
+    }
+    await showBlinkExternalChangesDialog(
+      context: context,
+      controller: _externalChangesController,
+      onOpenFile: (fileId) {
+        widget.workspace.fileWorkspace.openFile(
+          fileId,
+          activate: true,
+          revealInTree: true,
+        );
+      },
+    );
+  }
+
+  Future<void> _openFileHistoryPanel(VaultFileRecord file) async {
+    if (!mounted || !widget.workspace.isFileNativeMode) {
+      return;
+    }
+    await showBlinkFileHistoryDialog(
+      context: context,
+      workspace: widget.workspace,
+      file: file,
+    );
+  }
+
+  Future<void> _openMigrationDialog() async {
+    if (!mounted) {
+      return;
+    }
+    await showBlinkMigrationDialog(
+      context: context,
+      workspace: widget.workspace,
+      onCompleted: () => unawaited(_refreshMigrationStatus(force: true)),
+    );
+  }
+
+  Future<void> _refreshMigrationStatus({bool force = false}) async {
+    final vaultDir = widget.workspace.effectiveVaultDir;
+    final format = widget.workspace.storageFormat;
+    if (!force &&
+        _lastMigrationInspectedPath == vaultDir.path &&
+        _lastMigrationInspectedFormat == format) {
+      return;
+    }
+    _lastMigrationInspectedPath = vaultDir.path;
+    _lastMigrationInspectedFormat = format;
+
+    // Fast synchronous pre-check so normal vaults with no `.blink/migration.json`
+    // avoid spawning background async file handles on every mount/rebuild.
+    final phase = MigrationLogStore.probePhaseSync(vaultDir);
+    if (phase == null) {
+      if (mounted && _migrationStatus != null) {
+        setState(() => _migrationStatus = null);
+      }
+      return;
+    }
+
+    final deviceId =
+        widget.workspace.fileVault?.deviceId ??
+        widget.workspace.vault?.localDeviceId ??
+        'unknown-device';
+    try {
+      final snap = await const VaultMigrationService().inspectStatus(
+        vaultDir: vaultDir,
+        expectedChannel: widget.workspace.expectedChannel,
+        localDeviceId: deviceId,
+      );
+      if (mounted) {
+        setState(() => _migrationStatus = snap);
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _migrationStatus = null);
+      }
     }
   }
 
@@ -141,6 +246,17 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       unawaited(_tasksController.bindVault(current));
       unawaited(_memoEditorController.loadInboxDraft(resetIfMissing: true));
     }
+    final currentFileVault = widget.workspace.fileVault;
+    if (!identical(currentFileVault, _lastBoundFileVault)) {
+      _lastBoundFileVault = currentFileVault;
+      unawaited(
+        _externalChangesController.bindVault(
+          currentFileVault,
+          fileWorkspace: widget.workspace.fileWorkspace,
+        ),
+      );
+    }
+    unawaited(_refreshMigrationStatus());
   }
 
   Future<void> _openSearchModal() async {
@@ -426,6 +542,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             widget.workspace.fileWorkspace,
             widget.workspace.lifecycle,
             widget.workspace.sync,
+            _externalChangesController,
           ]),
           builder: (context, _) {
             return LayoutBuilder(
@@ -700,9 +817,22 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       case BlinkNavDestination.explorer:
         return BlinkFileExplorerSidebar(
           workspace: widget.workspace,
+          externalChanges: _externalChangesController,
           isDrawer: isDrawer,
           onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
           onCollapse: onCollapse,
+          onOpenExternalChanges: () {
+            closeDrawerIfNeeded();
+            unawaited(_openExternalChangesPanel());
+          },
+          onOpenHistory: (file) {
+            closeDrawerIfNeeded();
+            unawaited(_openFileHistoryPanel(file));
+          },
+          onOpenMigration: () {
+            closeDrawerIfNeeded();
+            unawaited(_openMigrationDialog());
+          },
         );
       case BlinkNavDestination.memos:
         if (isFileNative) {
@@ -933,6 +1063,13 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             label: '媒体',
           ),
           const Spacer(),
+          if (widget.workspace.requiresMigration ||
+              _migrationStatus?.needsRecovery == true ||
+              _migrationStatus?.rollbackEligibility?.eligible == true)
+            _buildDesktopRailMigrationAction(
+              tokens: tokens,
+              itemWidth: itemWidth,
+            ),
           railIconAction(
             itemKey: const Key('open_search_button'),
             icon: Icons.search_rounded,
@@ -956,6 +1093,61 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             label: '设置',
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildDesktopRailMigrationAction({
+    required BlinkColorTokens tokens,
+    required double itemWidth,
+  }) {
+    final needsRecovery = _migrationStatus?.needsRecovery == true;
+    final isRollbackWindow =
+        !widget.workspace.requiresMigration &&
+        !needsRecovery &&
+        _migrationStatus?.rollbackEligibility?.eligible == true;
+    final tooltip = needsRecovery
+        ? '恢复未完成的格式迁移'
+        : isRollbackWindow
+        ? '迁移 30 天回滚与旧档管理'
+        : '升级为文件目录（format 2）';
+    final dotColor = needsRecovery ? tokens.statusWarn : tokens.accentPrimary;
+
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        key: const Key('desktop_rail_migration_entry'),
+        borderRadius: BorderRadius.circular(8),
+        onTap: () => unawaited(_openMigrationDialog()),
+        child: Container(
+          width: itemWidth,
+          height: 36,
+          margin: const EdgeInsets.symmetric(vertical: 2),
+          child: Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              Icon(
+                needsRecovery
+                    ? Icons.restore_rounded
+                    : Icons.drive_file_move_outlined,
+                size: 19,
+                color: dotColor,
+              ),
+              Positioned(
+                top: 6,
+                right: 10,
+                child: Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    color: dotColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1059,10 +1251,25 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     switch (widget.workspace.destination) {
       case BlinkNavDestination.explorer:
         if (!isFileNative) {
-          return BlinkLegacyExplorerPage(
+          final legacyPage = BlinkLegacyExplorerPage(
             workspace: widget.workspace,
             onExpandSidebar: expandSidebar,
             showExpandSidebarButton: showExpandSidebarButton,
+          );
+          if (isMobile ||
+              (!widget.workspace.requiresMigration &&
+                  _migrationStatus?.needsRecovery != true)) {
+            return legacyPage;
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Expanded(child: legacyPage),
+              _DesktopLegacyMigrationBar(
+                needsRecovery: _migrationStatus?.needsRecovery == true,
+                onOpenMigration: () => unawaited(_openMigrationDialog()),
+              ),
+            ],
           );
         }
         return BlinkFileTabWorkbench(
@@ -1070,6 +1277,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onExpandSidebar: expandSidebar,
           showExpandSidebarButton: showExpandSidebarButton,
           onNewNote: _flushAndCreateNote,
+          onOpenHistory: (file) => unawaited(_openFileHistoryPanel(file)),
         );
       case BlinkNavDestination.memos:
         if (isFileNative) {
@@ -1100,6 +1308,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             onExpandSidebar: expandSidebar,
             showExpandSidebarButton: showExpandSidebarButton,
             onNewNote: _flushAndCreateNote,
+            onOpenHistory: (file) => unawaited(_openFileHistoryPanel(file)),
           );
         }
         return BlinkNotesPage(
@@ -1161,6 +1370,58 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           showExpandSidebarButton: showExpandSidebarButton,
         );
     }
+  }
+}
+
+class _DesktopLegacyMigrationBar extends StatelessWidget {
+  const _DesktopLegacyMigrationBar({
+    required this.needsRecovery,
+    required this.onOpenMigration,
+  });
+
+  final bool needsRecovery;
+  final VoidCallback onOpenMigration;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+    final accent = needsRecovery ? tokens.statusWarn : tokens.accentPrimary;
+    final bg = needsRecovery ? tokens.statusWarnSubtle : tokens.accentSubtle;
+
+    return Container(
+      key: const Key('desktop_legacy_explorer_migration_bar'),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+      decoration: BoxDecoration(
+        color: bg,
+        border: Border(top: BorderSide(color: tokens.borderHairline, width: 1)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            needsRecovery
+                ? Icons.restore_rounded
+                : Icons.drive_file_move_outlined,
+            size: 18,
+            color: accent,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              needsRecovery
+                  ? '检测到未完成的数据文件夹格式迁移任务，点击立即恢复到一致状态。'
+                  : '可一键演练并升级为文件即正本目录（format 2），默认先完整备份且 30 天内支持无损恢复。',
+              style: BlinkTypography.metaLabel(tokens, color: accent),
+            ),
+          ),
+          const SizedBox(width: 12),
+          FilledButton(
+            key: const Key('desktop_legacy_explorer_open_migration_button'),
+            onPressed: onOpenMigration,
+            child: Text(needsRecovery ? '立即恢复迁移' : '升级为文件目录'),
+          ),
+        ],
+      ),
+    );
   }
 }
 
