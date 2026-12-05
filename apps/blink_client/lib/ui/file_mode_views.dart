@@ -1091,6 +1091,8 @@ class BlinkFileMemosPage extends StatefulWidget {
 }
 
 class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
+  static const BfmEngine _bfm = BfmEngine();
+
   final BlinkSyntaxTextController _composerController =
       BlinkSyntaxTextController();
   FocusNode? _ownedFocusNode;
@@ -1424,6 +1426,32 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
     );
   }
 
+  bool _composerHasPrivate() =>
+      _isPrivate || _bfm.parse(_composerController.text).hasPrivateToken;
+
+  void _toggleComposerPrivate() {
+    if (BlinkSyntaxTextController.isValueComposing(_composerController.value)) {
+      return;
+    }
+    if (_composerHasPrivate()) {
+      final currentText = _composerController.text;
+      final cleaned = _bfm.stripPrivateTokens(currentText);
+      if (cleaned != currentText) {
+        final nextOffset = _composerController.selection.isValid
+            ? _composerController.selection.baseOffset.clamp(0, cleaned.length)
+            : cleaned.length;
+        _composerController.value = TextEditingValue(
+          text: cleaned,
+          selection: TextSelection.collapsed(offset: nextOffset),
+          composing: TextRange.empty,
+        );
+      }
+      setState(() => _isPrivate = false);
+    } else {
+      setState(() => _isPrivate = true);
+    }
+  }
+
   void _handleQuickInsertApplied(QuickNoteInsertAction action) {
     if (action == QuickNoteInsertAction.privateTag && !_isPrivate) {
       setState(() => _isPrivate = true);
@@ -1436,152 +1464,162 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
         : 0.0;
     final horizontalPad = widget.isMobile ? 12.0 : 16.0;
 
-    final capsule = Container(
-      padding: EdgeInsets.fromLTRB(horizontalPad, 10, horizontalPad, 14),
-      decoration: BoxDecoration(
-        color: tokens.canvas,
-        border: Border(top: BorderSide(color: tokens.borderHairline, width: 1)),
-      ),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 740),
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(14, 10, 12, 8),
-            decoration: BoxDecoration(
-              color: tokens.sidebar,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _isPrivate
-                    ? tokens.privacyPrivate
-                    : tokens.borderHairline,
-                width: 1,
-              ),
+    final capsule = ListenableBuilder(
+      listenable: _composerController,
+      builder: (context, _) {
+        final hasPrivate = _composerHasPrivate();
+        return Container(
+          padding: EdgeInsets.fromLTRB(horizontalPad, 10, horizontalPad, 14),
+          decoration: BoxDecoration(
+            color: tokens.canvas,
+            border: Border(
+              top: BorderSide(color: tokens.borderHairline, width: 1),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                if (_editingBlink != null)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: Row(
-                      children: <Widget>[
-                        Text(
-                          '正在编辑小记',
-                          style: BlinkTypography.metaLabel(
-                            tokens,
-                            color: tokens.accentPrimary,
-                          ),
-                        ),
-                        const Spacer(),
-                        TextButton(
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                          ),
-                          onPressed: () {
-                            setState(() {
-                              _editingBlink = null;
-                              _composerController.clear();
-                              _isPrivate = false;
-                            });
-                          },
-                          child: const Text('取消'),
-                        ),
-                      ],
-                    ),
-                  ),
-                TextField(
-                  key: const Key('file_memo_composer_input'),
-                  controller: _composerController,
-                  focusNode: _focusNode,
-                  minLines: 1,
-                  maxLines: 6,
-                  keyboardType: TextInputType.multiline,
-                  style: widget.isMobile
-                      ? BlinkTypography.editorBody(tokens)
-                            .copyWith(fontSize: 16)
-                      : BlinkTypography.editorBody(tokens),
-                  decoration: InputDecoration(
-                    border: InputBorder.none,
-                    isDense: true,
-                    hintText: widget.isMobile
-                        ? '记一条小记…'
-                        : '写一条小记… (Ctrl+Enter 发送)',
-                    hintStyle: BlinkTypography.body(
-                      tokens,
-                      color: tokens.textMuted,
-                    ),
+          ),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 740),
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(14, 10, 12, 8),
+                decoration: BoxDecoration(
+                  color: tokens.sidebar,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: hasPrivate
+                        ? tokens.privacyPrivate
+                        : tokens.borderHairline,
+                    width: 1,
                   ),
                 ),
-                const SizedBox(height: 6),
-                Row(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
-                    BlinkQuickNoteInsertButton(
-                      controller: _composerController,
-                      focusNode: _focusNode,
-                      isMobile: widget.isMobile,
-                      onInserted: _handleQuickInsertApplied,
-                    ),
-                    const SizedBox(width: 6),
-                    InkWell(
-                      key: const Key('file_memo_private_toggle'),
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: () => setState(() => _isPrivate = !_isPrivate),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _isPrivate
-                              ? tokens.privacySubtle
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: _isPrivate
-                                ? tokens.privacyPrivate
-                                : tokens.borderHairline,
-                          ),
-                        ),
+                    if (_editingBlink != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
                         child: Row(
-                          mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                            Icon(
-                              _isPrivate
-                                  ? Icons.lock_rounded
-                                  : Icons.lock_open_rounded,
-                              size: 13,
-                              color: _isPrivate
-                                  ? tokens.privacyPrivate
-                                  : tokens.textSecondary,
-                            ),
-                            const SizedBox(width: 4),
                             Text(
-                              '私密',
+                              '正在编辑小记',
                               style: BlinkTypography.metaLabel(
                                 tokens,
-                                color: _isPrivate
-                                    ? tokens.privacyPrivate
-                                    : tokens.textSecondary,
+                                color: tokens.accentPrimary,
                               ),
+                            ),
+                            const Spacer(),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              onPressed: () {
+                                setState(() {
+                                  _editingBlink = null;
+                                  _composerController.clear();
+                                  _isPrivate = false;
+                                });
+                              },
+                              child: const Text('取消'),
                             ),
                           ],
                         ),
                       ),
+                    TextField(
+                      key: const Key('file_memo_composer_input'),
+                      controller: _composerController,
+                      focusNode: _focusNode,
+                      minLines: 1,
+                      maxLines: 6,
+                      keyboardType: TextInputType.multiline,
+                      style: widget.isMobile
+                          ? BlinkTypography.editorBody(tokens)
+                                .copyWith(fontSize: 16)
+                          : BlinkTypography.editorBody(tokens),
+                      decoration: InputDecoration(
+                        border: InputBorder.none,
+                        isDense: true,
+                        hintText: widget.isMobile
+                            ? '记一条小记…'
+                            : '写一条小记… (Ctrl+Enter 发送)',
+                        hintStyle: BlinkTypography.body(
+                          tokens,
+                          color: tokens.textMuted,
+                        ),
+                      ),
                     ),
-                    const Spacer(),
-                    FilledButton(
-                      key: const Key('file_memo_submit_button'),
-                      onPressed: _sending ? null : () => unawaited(_submit()),
-                      child: Text(_editingBlink != null ? '保存' : '发送'),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: <Widget>[
+                        BlinkQuickNoteInsertButton(
+                          controller: _composerController,
+                          focusNode: _focusNode,
+                          isMobile: widget.isMobile,
+                          onInserted: _handleQuickInsertApplied,
+                        ),
+                        const SizedBox(width: 6),
+                        InkWell(
+                          key: const Key('file_memo_private_toggle'),
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: _toggleComposerPrivate,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: hasPrivate
+                                  ? tokens.privacySubtle
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: hasPrivate
+                                    ? tokens.privacyPrivate
+                                    : tokens.borderHairline,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  hasPrivate
+                                      ? Icons.lock_rounded
+                                      : Icons.lock_open_rounded,
+                                  size: 13,
+                                  color: hasPrivate
+                                      ? tokens.privacyPrivate
+                                      : tokens.textSecondary,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '私密',
+                                  style: BlinkTypography.metaLabel(
+                                    tokens,
+                                    color: hasPrivate
+                                        ? tokens.privacyPrivate
+                                        : tokens.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        FilledButton(
+                          key: const Key('file_memo_submit_button'),
+                          onPressed: _sending
+                              ? null
+                              : () => unawaited(_submit()),
+                          child: Text(_editingBlink != null ? '保存' : '发送'),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
 
     if (!widget.isMobile) {

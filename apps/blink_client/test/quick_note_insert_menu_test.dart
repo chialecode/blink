@@ -317,6 +317,76 @@ void main() {
       expect(idem.text, '- [ ] 买牛奶');
       expect(idem.selection, const TextSelection.collapsed(offset: 6));
 
+      // Indented line-start preserves indent and remains idempotent / converts cleanly.
+      const indentedTodoAtZero = TextEditingValue(
+        text: '  - [ ] 买牛奶',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+      final indentedIdem = QuickNoteInsertHelper.transform(
+        indentedTodoAtZero,
+        QuickNoteInsertAction.todo,
+      )!;
+      expect(indentedIdem.text, '  - [ ] 买牛奶');
+      expect(indentedIdem.selection, const TextSelection.collapsed(offset: 8));
+
+      // Collapsed line-start converts between list/todo/ordered without stacking prefixes.
+      const bulletAtZero = TextEditingValue(
+        text: '- 买牛奶',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+      final bulletToTodo = QuickNoteInsertHelper.transform(
+        bulletAtZero,
+        QuickNoteInsertAction.todo,
+      )!;
+      expect(bulletToTodo.text, '- [ ] 买牛奶');
+      expect(bulletToTodo.selection, const TextSelection.collapsed(offset: 6));
+
+      final todoToBullet = QuickNoteInsertHelper.transform(
+        alreadyTodo,
+        QuickNoteInsertAction.bulletList,
+      )!;
+      expect(todoToBullet.text, '- 买牛奶');
+      expect(todoToBullet.selection, const TextSelection.collapsed(offset: 2));
+
+      const orderedAtZero = TextEditingValue(
+        text: '1. 买牛奶',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+      final orderedToTodo = QuickNoteInsertHelper.transform(
+        orderedAtZero,
+        QuickNoteInsertAction.todo,
+      )!;
+      expect(orderedToTodo.text, '- [ ] 买牛奶');
+      expect(orderedToTodo.selection, const TextSelection.collapsed(offset: 6));
+
+      const indentedBulletAtZero = TextEditingValue(
+        text: '  - 买牛奶',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+      final indentedBulletToTodo = QuickNoteInsertHelper.transform(
+        indentedBulletAtZero,
+        QuickNoteInsertAction.todo,
+      )!;
+      expect(indentedBulletToTodo.text, '  - [ ] 买牛奶');
+      expect(
+        indentedBulletToTodo.selection,
+        const TextSelection.collapsed(offset: 8),
+      );
+
+      const indentedBulletAfterSpaces = TextEditingValue(
+        text: '  - 买牛奶',
+        selection: TextSelection.collapsed(offset: 2),
+      );
+      final indentedBulletToOrdered = QuickNoteInsertHelper.transform(
+        indentedBulletAfterSpaces,
+        QuickNoteInsertAction.orderedList,
+      )!;
+      expect(indentedBulletToOrdered.text, '  1. 买牛奶');
+      expect(
+        indentedBulletToOrdered.selection,
+        const TextSelection.collapsed(offset: 5),
+      );
+
       // End of non-empty line: starts a new line with prefix.
       const atEnd = TextEditingValue(
         text: '今天安排',
@@ -483,6 +553,54 @@ void main() {
       )!;
       expect(wrappedTag.text, '计划 #阅读 笔记');
       expect(wrappedTag.selection, const TextSelection.collapsed(offset: 7));
+
+      // Double-`#` prevention: tapping tag right after `#`, before `#`, or selecting word after `#`.
+      const afterHash = TextEditingValue(
+        text: '#',
+        selection: TextSelection.collapsed(offset: 1),
+      );
+      final secondTag = QuickNoteInsertHelper.transform(
+        afterHash,
+        QuickNoteInsertAction.tag,
+      )!;
+      expect(secondTag.text, '#');
+      expect(secondTag.selection, const TextSelection.collapsed(offset: 1));
+
+      const midAfterHash = TextEditingValue(
+        text: '笔记 #',
+        selection: TextSelection.collapsed(offset: 4),
+      );
+      final midSecondTag = QuickNoteInsertHelper.transform(
+        midAfterHash,
+        QuickNoteInsertAction.tag,
+      )!;
+      expect(midSecondTag.text, '笔记 #');
+      expect(midSecondTag.selection, const TextSelection.collapsed(offset: 4));
+
+      const beforeExistingHash = TextEditingValue(
+        text: '#阅读',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+      final beforeHashTag = QuickNoteInsertHelper.transform(
+        beforeExistingHash,
+        QuickNoteInsertAction.tag,
+      )!;
+      expect(beforeHashTag.text, '#阅读');
+      expect(beforeHashTag.selection, const TextSelection.collapsed(offset: 1));
+
+      const wordAfterHashSelected = TextEditingValue(
+        text: '#阅读',
+        selection: TextSelection(baseOffset: 1, extentOffset: 3),
+      );
+      final noDoubleHashWrap = QuickNoteInsertHelper.transform(
+        wordAfterHashSelected,
+        QuickNoteInsertAction.tag,
+      )!;
+      expect(noDoubleHashWrap.text, '#阅读 ');
+      expect(
+        noDoubleHashWrap.selection,
+        const TextSelection.collapsed(offset: 4),
+      );
 
       // Wiki link & highlight wrap selection cleanly.
       const linkWrap = TextEditingValue(
@@ -1077,6 +1195,123 @@ void main() {
         );
         expect(captureField.controller?.text, '1. ');
         expect(captureField.focusNode?.hasFocus, isTrue);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Format 2 BlinkFileMemosPage & QuickCaptureOverlay: toggling privacy OFF strips #private and saves as normal blink',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(
+          () => _QuickNoteTestFixture.create(
+            initialDestination: BlinkNavDestination.memos,
+          ),
+        );
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Format 2 BlinkFileMemosPage: insert `#private` -> toggle privacy pill OFF -> saves normal blink.
+        final memoField = tester.widget<TextField>(
+          find.byKey(const Key('file_memo_composer_input')),
+        );
+        memoField.controller!.value = const TextEditingValue(
+          text: '普通小记想法',
+          selection: TextSelection.collapsed(offset: 6),
+        );
+        await tester.pump();
+
+        await tester.tap(find.byKey(const Key('quick_note_insert_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('quick_note_insert_private_tag')),
+        );
+        await tester.pumpAndSettle();
+        expect(memoField.controller?.text, '普通小记想法 #private ');
+
+        // Active IME composition must prevent toggle from mutating text.
+        const composingPrivate = TextEditingValue(
+          text: '普通小记想法 #private ',
+          selection: TextSelection.collapsed(offset: 16),
+          composing: TextRange(start: 0, end: 2),
+        );
+        memoField.controller!.value = composingPrivate;
+        await tester.tap(find.byKey(const Key('file_memo_private_toggle')));
+        await tester.pump();
+        expect(memoField.controller?.value, composingPrivate);
+
+        // Clear composing, toggle privacy pill OFF -> `#private` stripped cleanly.
+        memoField.controller!.value = const TextEditingValue(
+          text: '普通小记想法 #private ',
+          selection: TextSelection.collapsed(offset: 16),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('file_memo_private_toggle')));
+        await tester.pumpAndSettle();
+        expect(memoField.controller?.text, '普通小记想法');
+
+        await tester.tap(find.byKey(const Key('file_memo_submit_button')));
+        await _drainIo(
+          tester,
+          until: () => fixture.workspace.fileWorkspace.allBlinks.length == 1,
+        );
+        expect(
+          fixture.workspace.fileWorkspace.allBlinks.first.isPrivate,
+          false,
+        );
+        expect(
+          fixture.workspace.fileWorkspace.allBlinks.first.bodyMd,
+          '普通小记想法',
+        );
+
+        // 2. Global BlinkQuickCaptureOverlay: insert `#private` -> toggle privacy pill OFF -> saves normal blink.
+        fixture.workspace.fileWorkspace.openQuickCapture();
+        await tester.pumpAndSettle();
+        final captureField = tester.widget<TextField>(
+          find.byKey(const Key('quick_capture_input')),
+        );
+        captureField.controller!.value = const TextEditingValue(
+          text: '速记常规内容',
+          selection: TextSelection.collapsed(offset: 6),
+        );
+        await tester.pump();
+
+        await tester.tap(
+          find.byKey(const Key('quick_note_insert_button')).last,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('quick_note_insert_private_tag')),
+        );
+        await tester.pumpAndSettle();
+        expect(captureField.controller?.text, '速记常规内容 #private ');
+        expect(fixture.workspace.fileWorkspace.quickCapturePrivate, isTrue);
+
+        await tester.tap(find.byKey(const Key('quick_capture_private_toggle')));
+        await tester.pumpAndSettle();
+        expect(captureField.controller?.text, '速记常规内容');
+        expect(fixture.workspace.fileWorkspace.quickCapturePrivate, isFalse);
+
+        await tester.tap(find.byKey(const Key('quick_capture_submit_button')));
+        await _drainIo(
+          tester,
+          until: () => fixture.workspace.fileWorkspace.allBlinks.length == 2,
+        );
+        final savedQuickCapture = fixture.workspace.fileWorkspace.allBlinks
+            .firstWhere((item) => item.bodyMd == '速记常规内容');
+        expect(savedQuickCapture.isPrivate, isFalse);
         expect(tester.takeException(), isNull);
       },
     );

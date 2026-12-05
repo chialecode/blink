@@ -32,6 +32,8 @@ class BlinkQuickCaptureOverlay extends StatefulWidget {
 }
 
 class _BlinkQuickCaptureOverlayState extends State<BlinkQuickCaptureOverlay> {
+  static const BfmEngine _bfm = BfmEngine();
+
   late final BlinkSyntaxTextController _textController;
   final FocusNode _focusNode = FocusNode();
   bool _submitting = false;
@@ -142,14 +144,47 @@ class _BlinkQuickCaptureOverlayState extends State<BlinkQuickCaptureOverlay> {
     }
   }
 
+  bool _hasPrivateState() =>
+      widget.workspace.fileWorkspace.quickCapturePrivate ||
+      _bfm.parse(_textController.text).hasPrivateToken;
+
+  void _toggleQuickCapturePrivate() {
+    if (BlinkSyntaxTextController.isValueComposing(_textController.value)) {
+      return;
+    }
+    if (_hasPrivateState()) {
+      final currentText = _textController.text;
+      final cleaned = _bfm.stripPrivateTokens(currentText);
+      if (cleaned != currentText) {
+        final nextOffset = _textController.selection.isValid
+            ? _textController.selection.baseOffset.clamp(0, cleaned.length)
+            : cleaned.length;
+        _textController.value = TextEditingValue(
+          text: cleaned,
+          selection: TextSelection.collapsed(offset: nextOffset),
+          composing: TextRange.empty,
+        );
+      }
+      widget.workspace.fileWorkspace.updateQuickCaptureDraft(
+        text: cleaned,
+        isPrivate: false,
+      );
+    } else {
+      widget.workspace.fileWorkspace.updateQuickCaptureDraft(isPrivate: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = BlinkColorTokens.of(context);
 
     return ListenableBuilder(
-      listenable: widget.workspace.fileWorkspace,
+      listenable: Listenable.merge(<Listenable>[
+        widget.workspace.fileWorkspace,
+        _textController,
+      ]),
       builder: (context, _) {
-        final isPrivate = widget.workspace.fileWorkspace.quickCapturePrivate;
+        final isPrivate = _hasPrivateState();
         final canSubmit =
             !_submitting && _textController.text.trim().isNotEmpty;
 
@@ -316,12 +351,7 @@ class _BlinkQuickCaptureOverlayState extends State<BlinkQuickCaptureOverlay> {
                                         'quick_capture_private_toggle',
                                       ),
                                       borderRadius: BorderRadius.circular(999),
-                                      onTap: () => widget
-                                          .workspace
-                                          .fileWorkspace
-                                          .updateQuickCaptureDraft(
-                                            isPrivate: !isPrivate,
-                                          ),
+                                      onTap: _toggleQuickCapturePrivate,
                                       child: Container(
                                         padding: const EdgeInsets.symmetric(
                                           horizontal: 8,

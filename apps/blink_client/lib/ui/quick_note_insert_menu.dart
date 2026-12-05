@@ -272,14 +272,18 @@ abstract final class QuickNoteInsertHelper {
       final nextNl = text.indexOf('\n', start);
       final lineEnd = nextNl < 0 ? text.length : nextNl;
       final beforeOnLine = text.substring(lineStart, start);
-      final afterOnLine = text.substring(start, lineEnd);
 
       if (beforeOnLine.trim().isEmpty) {
-        final existingLen = _matchingTargetPrefixLength(afterOnLine, action);
+        final line = text.substring(lineStart, lineEnd);
+        final indent = _leadingIndentPattern.firstMatch(line)?.group(0) ?? '';
+        final body = line.substring(indent.length);
+        final bodyStart = lineStart + indent.length;
+
+        final existingLen = _matchingTargetPrefixLength(body, action);
         if (existingLen > 0) {
           return TextEditingValue(
             text: text,
-            selection: TextSelection.collapsed(offset: start + existingLen),
+            selection: TextSelection.collapsed(offset: bodyStart + existingLen),
             composing: TextRange.empty,
           );
         }
@@ -287,10 +291,15 @@ abstract final class QuickNoteInsertHelper {
             ? _nextOrdinalFromLineBefore(text, lineStart)
             : 1;
         final prefix = _prefixForAction(action, ordinal: ordinal);
-        final nextText = text.replaceRange(start, start, prefix);
+        final cleanedBody = _stripConflictingListPrefixIfApplicable(
+          body,
+          action,
+        );
+        final replacement = '$indent$prefix$cleanedBody';
+        final nextText = text.replaceRange(lineStart, lineEnd, replacement);
         return TextEditingValue(
           text: nextText,
-          selection: TextSelection.collapsed(offset: start + prefix.length),
+          selection: TextSelection.collapsed(offset: bodyStart + prefix.length),
           composing: TextRange.empty,
         );
       }
@@ -491,13 +500,25 @@ abstract final class QuickNoteInsertHelper {
     required int start,
     required int end,
   }) {
-    final needsLeadingSpace =
-        start > 0 &&
-        text[start - 1].trim().isNotEmpty &&
-        text[start - 1] != '#';
-    final lead = needsLeadingSpace ? ' ' : '';
+    final precededByHash = start > 0 && text[start - 1] == '#';
 
     if (start == end) {
+      if (precededByHash) {
+        return TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: start),
+          composing: TextRange.empty,
+        );
+      }
+      if (start < text.length && text[start] == '#') {
+        return TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: start + 1),
+          composing: TextRange.empty,
+        );
+      }
+      final needsLeadingSpace = start > 0 && text[start - 1].trim().isNotEmpty;
+      final lead = needsLeadingSpace ? ' ' : '';
       final inserted = '$lead#';
       final nextText = text.replaceRange(start, end, inserted);
       return TextEditingValue(
@@ -507,8 +528,16 @@ abstract final class QuickNoteInsertHelper {
       );
     }
 
+    final needsLeadingSpace =
+        !precededByHash && start > 0 && text[start - 1].trim().isNotEmpty;
+    final lead = needsLeadingSpace ? ' ' : '';
     final selected = text.substring(start, end);
-    final tagged = selected.startsWith('#') ? selected : '#$selected';
+    final String tagged;
+    if (precededByHash) {
+      tagged = selected.startsWith('#') ? selected.substring(1) : selected;
+    } else {
+      tagged = selected.startsWith('#') ? selected : '#$selected';
+    }
     final hasFollowingSpace = end < text.length && text[end] == ' ';
     final trail = hasFollowingSpace ? '' : ' ';
     final inserted = '$lead$tagged$trail';
@@ -691,6 +720,9 @@ class _BlinkQuickNoteInsertButtonState
     await showQuickNoteInsertSheet(
       context: context,
       onSelectAction: (action) {
+        if (!mounted) {
+          return;
+        }
         pickedAction = action;
         final applied = QuickNoteInsertHelper.apply(
           widget.controller,
