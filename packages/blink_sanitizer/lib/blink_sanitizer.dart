@@ -9,7 +9,8 @@ export 'src/css_sanitizer.dart'
         CssTokenType,
         CssTokenizer,
         sanitizeCssInlineStyle,
-        sanitizeCssStylesheet;
+        sanitizeCssStylesheet,
+        sanitizeStandaloneSvgStylesheet;
 export 'src/html_sanitizer.dart' show BlinkHtmlSanitizer, sanitizeBlinkHtml;
 export 'src/models.dart'
     show
@@ -25,3 +26,8 @@ export 'src/models.dart'
         SanitizeOptions,
         SanitizeProfile,
         SanitizeResult;
+export 'src/svg_sanitizer.dart'
+    show
+        StandaloneSvgLimits,
+        StandaloneSvgSanitizeResult,
+        sanitizeStandaloneSvg;

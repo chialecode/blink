@@ -9,7 +9,12 @@ enum SanitizeProfile {
   surface2Sandbox('surface2_sandbox'),
 
   /// Unified document reading block (`html_sanitized` from web clip or EPUB).
-  readingBlock('reading_block');
+  readingBlock('reading_block'),
+
+  /// Standalone local `.svg` image viewed offline in the Image Viewer
+  /// (`DEC-038` / `SPK-FV-03`): preserves static colors & local refs while
+  /// enforcing strict anti-DoS and zero-external-link gates.
+  standaloneSvg('standalone_svg');
 
   const SanitizeProfile(this.wireValue);
 
@@ -68,7 +73,11 @@ enum DiagnosticCode {
   invalidBlinkAttr('E_INVALID_BLINK_ATTR', DiagnosticSeverity.error),
   brokenBlinkRef('E_BROKEN_BLINK_REF', DiagnosticSeverity.error),
   privacyScopeViolation('E_PRIVACY_SCOPE_VIOLATION', DiagnosticSeverity.error),
-  surface1SvgText('W_SURFACE1_SVG_TEXT', DiagnosticSeverity.warning);
+  surface1SvgText('W_SURFACE1_SVG_TEXT', DiagnosticSeverity.warning),
+  svgDoctypeBlocked('E_SVG_DOCTYPE_BLOCKED', DiagnosticSeverity.error),
+  svgSizeExceeded('E_SVG_SIZE_EXCEEDED', DiagnosticSeverity.error),
+  svgComplexityExceeded('E_SVG_COMPLEXITY_EXCEEDED', DiagnosticSeverity.error),
+  svgInvalidDimension('E_SVG_INVALID_DIMENSION', DiagnosticSeverity.error);
 
   const DiagnosticCode(this.wireCode, this.defaultSeverity);
 
@@ -234,7 +243,8 @@ class SanitizeOptions {
     this.compileSurface2Refs = true,
   }) : producer =
            producer ??
-           (profile == SanitizeProfile.readingBlock
+           (profile == SanitizeProfile.readingBlock ||
+                   profile == SanitizeProfile.standaloneSvg
                ? HtmlProducer.externalContent
                : HtmlProducer.aiDerived);
 

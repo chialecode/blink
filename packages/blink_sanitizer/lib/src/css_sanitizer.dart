@@ -12,6 +12,14 @@ enum CssSanitizeContext {
 
   /// Inline `style="..."` attribute on untrusted external reading blocks.
   readingBlockInlineStyle,
+
+  /// Inline `style="..."` attribute inside standalone local `.svg` images
+  /// (`DEC-038`): permits static colors and local `url(#id)` refs while
+  /// blocking all external URLs, `@import`, and active CSS constructs.
+  standaloneSvgInlineStyle,
+
+  /// `<style>` stylesheet inside standalone local `.svg` images (`DEC-038`).
+  standaloneSvgStylesheet,
 }
 
 /// Token kinds emitted by [CssTokenizer] per W3C CSS Syntax Module Level 3.
@@ -645,13 +653,44 @@ CssSanitizeResult sanitizeCssInlineStyle(
 CssSanitizeResult sanitizeCssStylesheet(String rawCss) {
   final tokens = CssTokenizer(rawCss).tokenize();
   final diagnostics = <SanitizeDiagnostic>[];
-  final compiled = _compileRuleList(tokens, diagnostics: diagnostics, depth: 0);
+  final compiled = _compileRuleList(
+    tokens,
+    diagnostics: diagnostics,
+    depth: 0,
+    context: CssSanitizeContext.surface2Stylesheet,
+  );
   // Defense-in-depth: compiled CSS must never contain `<` (prevents `</style>` breakout).
   if (compiled.contains('<')) {
     diagnostics.add(
       const SanitizeDiagnostic(
         code: DiagnosticCode.disallowedAttr,
         message: 'Compiled CSS stylesheet rejected due to disallowed "<" token',
+        tagName: 'style',
+      ),
+    );
+    return CssSanitizeResult(css: '', diagnostics: diagnostics);
+  }
+  return CssSanitizeResult(css: compiled, diagnostics: diagnostics);
+}
+
+/// Sanitizes a `<style>` stylesheet block inside a standalone local `.svg`.
+///
+/// Permits static colors and local `url(#id)` paint/clip/mask references, while
+/// blocking all `@import`/`@font-face`/external URLs and active constructs.
+CssSanitizeResult sanitizeStandaloneSvgStylesheet(String rawCss) {
+  final tokens = CssTokenizer(rawCss).tokenize();
+  final diagnostics = <SanitizeDiagnostic>[];
+  final compiled = _compileRuleList(
+    tokens,
+    diagnostics: diagnostics,
+    depth: 0,
+    context: CssSanitizeContext.standaloneSvgStylesheet,
+  );
+  if (compiled.contains('<')) {
+    diagnostics.add(
+      const SanitizeDiagnostic(
+        code: DiagnosticCode.disallowedAttr,
+        message: 'Compiled SVG <style> rejected due to disallowed "<" token',
         tagName: 'style',
       ),
     );
@@ -747,6 +786,71 @@ const Set<String> _blockedUrlAtRules = <String>{
   'document',
   '-moz-document',
 };
+
+const Set<String> _allowedStandaloneSvgCssProperties = <String>{
+  'color',
+  'display',
+  'visibility',
+  'opacity',
+  'overflow',
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-miterlimit',
+  'stop-color',
+  'stop-opacity',
+  'clip-path',
+  'clip-rule',
+  'mask',
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+  'vector-effect',
+  'paint-order',
+  'shape-rendering',
+  'mix-blend-mode',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'font-style',
+  'letter-spacing',
+  'text-anchor',
+  'dominant-baseline',
+  'transform',
+  'transform-origin',
+};
+
+const Set<String> _svgLocalUrlCssProperties = <String>{
+  'fill',
+  'stroke',
+  'clip-path',
+  'mask',
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+};
+
+const Set<String> _standaloneSvgAllowedColorFunctions = <String>{
+  'rgb',
+  'rgba',
+  'hsl',
+  'hsla',
+};
+
+final RegExp _safeSvgLocalUrlFragmentPattern = RegExp(
+  r'^#[A-Za-z_][A-Za-z0-9_:-]{0,127}$',
+);
+
+final RegExp _validCssHexColorBodyPattern = RegExp(
+  r'^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$',
+);
 
 const Set<String> _allowedReadingBlockProperties = <String>{
   'text-align',
@@ -1160,6 +1264,7 @@ String _compileRuleList(
   List<CssToken> tokens, {
   required List<SanitizeDiagnostic> diagnostics,
   required int depth,
+  required CssSanitizeContext context,
   bool isKeyframesBody = false,
 }) {
   if (depth > _maxCssNestingDepth) {
@@ -1225,7 +1330,9 @@ String _compileRuleList(
         continue;
       }
 
-      if (!_allowedAtRules.contains(atName) || !foundBlock) {
+      if (context == CssSanitizeContext.standaloneSvgStylesheet ||
+          !_allowedAtRules.contains(atName) ||
+          !foundBlock) {
         diagnostics.add(
           SanitizeDiagnostic(
             code: DiagnosticCode.disallowedAttr,
@@ -1250,6 +1357,7 @@ String _compileRuleList(
         blockTokens,
         diagnostics: diagnostics,
         depth: depth + 1,
+        context: context,
         isKeyframesBody: atName == 'keyframes',
       );
       if (compiledBody.isNotEmpty) {
@@ -1293,7 +1401,7 @@ String _compileRuleList(
 
     final decls = _compileDeclarationList(
       blockTokens,
-      context: CssSanitizeContext.surface2Stylesheet,
+      context: context,
       diagnostics: diagnostics,
       ownerTag: 'style',
     );
@@ -1488,6 +1596,12 @@ String _compileDeclarationList(
       continue;
     }
 
+    final isStandaloneSvg =
+        context == CssSanitizeContext.standaloneSvgInlineStyle ||
+        context == CssSanitizeContext.standaloneSvgStylesheet;
+    final allowLocalSvgUrl =
+        isStandaloneSvg && _svgLocalUrlCssProperties.contains(propName);
+
     // Always inspect value for URLs / expressions / raw colors before property drop
     // so callers get precise security diagnostics.
     final hasBlockedUrl = _containsBlockedUrlOrScheme(
@@ -1495,14 +1609,21 @@ String _compileDeclarationList(
       diagnostics,
       ownerTag: ownerTag,
       propertyName: propName,
+      allowLocalSvgUrlRef: allowLocalSvgUrl,
     );
     if (hasBlockedUrl) {
       continue;
     }
 
-    final allowedProps = context == CssSanitizeContext.readingBlockInlineStyle
-        ? _allowedReadingBlockProperties
-        : _allowedStandardProperties;
+    final allowedProps = switch (context) {
+      CssSanitizeContext.readingBlockInlineStyle =>
+        _allowedReadingBlockProperties,
+      CssSanitizeContext.standaloneSvgInlineStyle ||
+      CssSanitizeContext.standaloneSvgStylesheet =>
+        _allowedStandaloneSvgCssProperties,
+      CssSanitizeContext.surface2Stylesheet ||
+      CssSanitizeContext.inlineStyle => _allowedStandardProperties,
+    };
 
     if (!allowedProps.contains(propName)) {
       diagnostics.add(
@@ -1539,6 +1660,8 @@ String _compileDeclarationList(
       propertyName: propName,
       diagnostics: diagnostics,
       ownerTag: ownerTag,
+      allowStaticColors: isStandaloneSvg,
+      allowLocalSvgUrlRef: allowLocalSvgUrl,
     );
     if (validatedValue != null && validatedValue.isNotEmpty) {
       outDecls.add('$propName: $validatedValue');
@@ -1586,12 +1709,18 @@ bool _containsBlockedUrlOrScheme(
   List<SanitizeDiagnostic> diagnostics, {
   String? ownerTag,
   String? propertyName,
+  bool allowLocalSvgUrlRef = false,
 }) {
   final attrName = ownerTag == 'style' ? null : 'style';
 
   for (var i = 0; i < tokens.length; i++) {
     final token = tokens[i];
     if (token.type == CssTokenType.url || token.type == CssTokenType.badUrl) {
+      if (allowLocalSvgUrlRef &&
+          token.type == CssTokenType.url &&
+          _safeSvgLocalUrlFragmentPattern.hasMatch(token.value.trim())) {
+        continue;
+      }
       diagnostics.add(
         SanitizeDiagnostic(
           code: DiagnosticCode.cssUrlBlocked,
@@ -1606,6 +1735,20 @@ bool _containsBlockedUrlOrScheme(
 
     if (token.type == CssTokenType.function &&
         _blockedUrlFunctions.contains(token.lowerValue)) {
+      if (allowLocalSvgUrlRef && token.lowerValue == 'url') {
+        final closeIdx = _findMatchingParen(tokens, i);
+        if (closeIdx < tokens.length) {
+          final args = _trimWhitespace(tokens.sublist(i + 1, closeIdx));
+          if (args.length == 1 &&
+              args.first.type == CssTokenType.string &&
+              _safeSvgLocalUrlFragmentPattern.hasMatch(
+                args.first.value.trim(),
+              )) {
+            i = closeIdx;
+            continue;
+          }
+        }
+      }
       diagnostics.add(
         SanitizeDiagnostic(
           code: DiagnosticCode.cssUrlBlocked,
@@ -1689,9 +1832,13 @@ String? _validateAndSerializeValue(
   required String propertyName,
   required List<SanitizeDiagnostic> diagnostics,
   String? ownerTag,
+  bool allowStaticColors = false,
+  bool allowLocalSvgUrlRef = false,
 }) {
   final attrName = ownerTag == 'style' ? null : 'style';
-  final checkNamedColors = !_nonColorIdentProperties.contains(propertyName);
+  final checkNamedColors =
+      !allowStaticColors && !_nonColorIdentProperties.contains(propertyName);
+  final normalizedTokens = <CssToken>[];
   var i = 0;
 
   while (i < tokens.length) {
@@ -1718,13 +1865,45 @@ String? _validateAndSerializeValue(
       return null;
     }
 
-    // Hardcoded hex colors (`#fff`, `#1e60d5`, `#11223344`)
-    if (token.type == CssTokenType.hash) {
+    // Local `#id` url token in standalone SVG paint/clip/mask properties.
+    if (token.type == CssTokenType.url) {
+      final trimmedUrl = token.value.trim();
+      if (allowLocalSvgUrlRef &&
+          _safeSvgLocalUrlFragmentPattern.hasMatch(trimmedUrl)) {
+        normalizedTokens.add(
+          CssToken(type: CssTokenType.url, value: trimmedUrl),
+        );
+        i++;
+        continue;
+      }
       diagnostics.add(
         SanitizeDiagnostic(
-          code: DiagnosticCode.rawColorLiteral,
-          message:
-              'Hardcoded hex color "#${token.value}" is forbidden; use var(--blink-*)',
+          code: DiagnosticCode.cssUrlBlocked,
+          message: 'CSS url(...) is blocked',
+          tagName: ownerTag,
+          attributeName: attrName,
+          detail: propertyName,
+        ),
+      );
+      return null;
+    }
+
+    // Hardcoded hex colors (`#fff`, `#1e60d5`, `#11223344`)
+    if (token.type == CssTokenType.hash) {
+      if (allowStaticColors &&
+          _validCssHexColorBodyPattern.hasMatch(token.value)) {
+        normalizedTokens.add(token);
+        i++;
+        continue;
+      }
+      diagnostics.add(
+        SanitizeDiagnostic(
+          code: allowStaticColors
+              ? DiagnosticCode.disallowedAttr
+              : DiagnosticCode.rawColorLiteral,
+          message: allowStaticColors
+              ? 'Malformed hex color "#${token.value}" in SVG CSS'
+              : 'Hardcoded hex color "#${token.value}" is forbidden; use var(--blink-*)',
           tagName: ownerTag,
           attributeName: attrName,
           detail: '#${token.value}',
@@ -1736,7 +1915,80 @@ String? _validateAndSerializeValue(
     // Hardcoded color functions (`rgb()`, `rgba()`, `hsl()`, `hsla()`, ...)
     if (token.type == CssTokenType.function) {
       final fnName = token.lowerValue;
+
+      if (allowLocalSvgUrlRef && fnName == 'url') {
+        final closeIdx = _findMatchingParen(tokens, i);
+        if (closeIdx >= tokens.length) {
+          diagnostics.add(
+            SanitizeDiagnostic(
+              code: DiagnosticCode.cssUrlBlocked,
+              message: 'Unclosed CSS url(',
+              tagName: ownerTag,
+              attributeName: attrName,
+              detail: propertyName,
+            ),
+          );
+          return null;
+        }
+        final argTokens = _trimWhitespace(tokens.sublist(i + 1, closeIdx));
+        if (argTokens.length == 1 &&
+            argTokens.first.type == CssTokenType.string &&
+            _safeSvgLocalUrlFragmentPattern.hasMatch(
+              argTokens.first.value.trim(),
+            )) {
+          normalizedTokens.add(
+            CssToken(
+              type: CssTokenType.url,
+              value: argTokens.first.value.trim(),
+            ),
+          );
+          i = closeIdx + 1;
+          continue;
+        }
+        diagnostics.add(
+          SanitizeDiagnostic(
+            code: DiagnosticCode.cssUrlBlocked,
+            message: 'Non-local CSS url(...) is blocked in standalone SVG',
+            tagName: ownerTag,
+            attributeName: attrName,
+            detail: propertyName,
+          ),
+        );
+        return null;
+      }
+
       if (_rawColorFunctions.contains(fnName)) {
+        if (allowStaticColors &&
+            _standaloneSvgAllowedColorFunctions.contains(fnName)) {
+          final closeIdx = _findMatchingParen(tokens, i);
+          if (closeIdx >= tokens.length) {
+            diagnostics.add(
+              SanitizeDiagnostic(
+                code: DiagnosticCode.disallowedAttr,
+                message: 'Unclosed CSS color function "$fnName("',
+                tagName: ownerTag,
+                attributeName: attrName,
+                detail: fnName,
+              ),
+            );
+            return null;
+          }
+          final argTokens = tokens.sublist(i + 1, closeIdx);
+          final inner = _validateAndSerializeValue(
+            argTokens,
+            propertyName: propertyName,
+            diagnostics: diagnostics,
+            ownerTag: ownerTag,
+            allowStaticColors: true,
+            allowLocalSvgUrlRef: false,
+          );
+          if (inner == null) {
+            return null;
+          }
+          normalizedTokens.addAll(tokens.sublist(i, closeIdx + 1));
+          i = closeIdx + 1;
+          continue;
+        }
         diagnostics.add(
           SanitizeDiagnostic(
             code: DiagnosticCode.rawColorLiteral,
@@ -1794,11 +2046,14 @@ String? _validateAndSerializeValue(
           propertyName: propertyName,
           diagnostics: diagnostics,
           ownerTag: ownerTag,
+          allowStaticColors: allowStaticColors,
+          allowLocalSvgUrlRef: false,
         );
         if (inner == null) {
           return null;
         }
       }
+      normalizedTokens.addAll(tokens.sublist(i, closeIdx + 1));
       i = closeIdx + 1;
       continue;
     }
@@ -1820,10 +2075,11 @@ String? _validateAndSerializeValue(
       return null;
     }
 
+    normalizedTokens.add(token);
     i++;
   }
 
-  return _serializeTokenList(tokens);
+  return _serializeTokenList(normalizedTokens);
 }
 
 bool _validateVarFunctionArgs(
@@ -2002,9 +2258,12 @@ String _serializeTokenList(List<CssToken> tokens) {
         buf.write('}');
       case CssTokenType.delim:
         buf.write(token.value);
+      case CssTokenType.url:
+        if (_safeSvgLocalUrlFragmentPattern.hasMatch(token.value)) {
+          buf.write('url(${token.value})');
+        }
       case CssTokenType.whitespace:
       case CssTokenType.badString:
-      case CssTokenType.url:
       case CssTokenType.badUrl:
       case CssTokenType.cdo:
       case CssTokenType.cdc:

@@ -5,6 +5,7 @@ import 'package:html/parser.dart' as html_parser;
 
 import 'css_sanitizer.dart';
 import 'models.dart';
+import 'svg_sanitizer.dart';
 
 /// Pure Dart HTML5/SVG + CSS whitelist sanitizer and `<blink-*>` contract validator.
 class BlinkHtmlSanitizer {
@@ -14,6 +15,9 @@ class BlinkHtmlSanitizer {
   /// strict tag/attribute/CSS/URL/`<blink-*>` whitelists, and deterministically
   /// rebuilds clean output HTML along with structured diagnostics.
   SanitizeResult sanitize(String rawHtml, {required SanitizeOptions options}) {
+    if (options.profile == SanitizeProfile.standaloneSvg) {
+      return sanitizeStandaloneSvg(rawHtml);
+    }
     final diagnostics = <SanitizeDiagnostic>[];
     final extractedRefs = <BlinkRefTarget>[];
     final out = StringBuffer();
