@@ -159,6 +159,53 @@ export 'src/files/vault_watcher.dart'
         VaultWatchStreamFactory,
         VaultWatcher,
         VaultWatcherConfig;
+export 'src/migration/legacy_outbox_converter.dart' show LegacyOutboxConverter;
+export 'src/migration/migration_log_store.dart' show MigrationLogStore;
+export 'src/migration/migration_mapper.dart'
+    show
+        MigrationMapper,
+        TransformedEntryBody,
+        migratedDiaryStemMaxUtf16Units,
+        migratedDiaryStemMaxUtf8Bytes;
+export 'src/migration/migration_models.dart'
+    show
+        ConvertedLegacyOp,
+        DiskFreeBytesProvider,
+        LegacyCleanupResult,
+        LegacyOutboxConversionResult,
+        MigratedFileKind,
+        MigratedFileManifestEntry,
+        MigrationBackupInfo,
+        MigrationConfig,
+        MigrationCounts,
+        MigrationDiagnosticCodes,
+        MigrationDryRunReport,
+        MigrationFaultHook,
+        MigrationLog,
+        MigrationOp,
+        MigrationOpKind,
+        MigrationPhase,
+        MigrationProgress,
+        MigrationProgressStage,
+        MigrationRecoveryOutcome,
+        MigrationRecoveryResult,
+        MigrationRenameItem,
+        MigrationResult,
+        MigrationRewriteItem,
+        MigrationWarning,
+        RollbackEligibility,
+        RollbackGate,
+        RollbackGateCheck,
+        RollbackOp,
+        RollbackOpKind,
+        RollbackPlan,
+        RollbackResult,
+        VaultMigrationStatusSnapshot,
+        currentMigrationLogVersion,
+        defaultMigrationRollbackWindow,
+        migrationDiskSpaceMultiplier,
+        migrationDiskSpaceOverheadBytes;
+export 'src/migration/vault_migration_service.dart' show VaultMigrationService;
 export 'src/mirror/mirror_exporter.dart' show MirrorExporter, MirrorStatus;
 export 'src/models/blink_models.dart'
     show
