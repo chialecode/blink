@@ -158,6 +158,7 @@ final class SqliteFtsSearchService implements FtsSearchService {
   final Database Function() _mainDbProvider;
   final Database Function() _ftsDbProvider;
   final BfmEngine _bfm;
+  final Expando<bool> _docMapVerified = Expando<bool>('fts_doc_map_verified');
 
   @override
   Future<List<FtsSearchHit>> search(
@@ -221,16 +222,13 @@ final class SqliteFtsSearchService implements FtsSearchService {
       if (!entry.isDeleted) {
         final plain = _bfm.toPlainText(entry.bodyMd);
         final tokenized = cjkFtsPretokenize(plain);
-        final targetTable = entry.isPrivate ? 'fts_private' : 'fts_normal';
-        ftsDb.execute(
-          'INSERT INTO $targetTable (doc_id, doc_kind, updated_at, content) '
-          'VALUES (?, ?, ?, ?)',
-          <Object?>[
-            entry.id,
-            'entry',
-            entry.updatedAtUtc.toUtc().toIso8601String(),
-            tokenized,
-          ],
+        _insertDocInTx(
+          ftsDb,
+          docId: entry.id,
+          docKind: 'entry',
+          updatedAtIso: entry.updatedAtUtc.toUtc().toIso8601String(),
+          tokenizedContent: tokenized,
+          isPrivate: entry.isPrivate,
         );
       }
       ftsDb.execute('COMMIT;');
@@ -248,16 +246,13 @@ final class SqliteFtsSearchService implements FtsSearchService {
       _removeDocInTx(ftsDb, task.id);
       if (!task.isDeleted) {
         final tokenized = cjkFtsPretokenize(task.title);
-        final targetTable = task.isPrivate ? 'fts_private' : 'fts_normal';
-        ftsDb.execute(
-          'INSERT INTO $targetTable (doc_id, doc_kind, updated_at, content) '
-          'VALUES (?, ?, ?, ?)',
-          <Object?>[
-            task.id,
-            'task',
-            task.updatedAtUtc.toUtc().toIso8601String(),
-            tokenized,
-          ],
+        _insertDocInTx(
+          ftsDb,
+          docId: task.id,
+          docKind: 'task',
+          updatedAtIso: task.updatedAtUtc.toUtc().toIso8601String(),
+          tokenizedContent: tokenized,
+          isPrivate: task.isPrivate,
         );
       }
       ftsDb.execute('COMMIT;');
@@ -305,6 +300,8 @@ final class SqliteFtsSearchService implements FtsSearchService {
 
     ftsDb.execute('BEGIN IMMEDIATE;');
     try {
+      _ensureDocMapSchemaInTx(ftsDb);
+      ftsDb.execute('DELETE FROM fts_doc_map;');
       ftsDb.execute('DELETE FROM fts_normal;');
       ftsDb.execute('DELETE FROM fts_private;');
 
@@ -314,34 +311,54 @@ final class SqliteFtsSearchService implements FtsSearchService {
       final insertPrivate = ftsDb.prepare(
         'INSERT INTO fts_private (doc_id, doc_kind, updated_at, content) VALUES (?, ?, ?, ?)',
       );
+      final insertMap = ftsDb.prepare(
+        'INSERT OR REPLACE INTO fts_doc_map (doc_id, is_private, fts_rowid) '
+        'VALUES (?, ?, ?)',
+      );
       try {
         for (final row in entryRows) {
           final id = row['id'] as String;
           final bodyMd = row['body_md'] as String;
-          final privacy = row['privacy_level'] as String;
+          final isPrivate =
+              (row['privacy_level'] as String) ==
+              PrivacyLevel.private.wireValue;
           final updatedAt = row['updated_at'] as String;
           final tokenized = cjkFtsPretokenize(_bfm.toPlainText(bodyMd));
-          final stmt = privacy == PrivacyLevel.private.wireValue
-              ? insertPrivate
-              : insertNormal;
+          final stmt = isPrivate ? insertPrivate : insertNormal;
           stmt.execute(<Object?>[id, 'entry', updatedAt, tokenized]);
+          insertMap.execute(<Object?>[
+            id,
+            isPrivate ? 1 : 0,
+            ftsDb.lastInsertRowId,
+          ]);
         }
 
         for (final row in taskRows) {
           final id = row['id'] as String;
           final title = row['title'] as String;
-          final privacy = row['privacy_level'] as String;
+          final isPrivate =
+              (row['privacy_level'] as String) ==
+              PrivacyLevel.private.wireValue;
           final updatedAt = row['updated_at'] as String;
           final tokenized = cjkFtsPretokenize(title);
-          final stmt = privacy == PrivacyLevel.private.wireValue
-              ? insertPrivate
-              : insertNormal;
+          final stmt = isPrivate ? insertPrivate : insertNormal;
           stmt.execute(<Object?>[id, 'task', updatedAt, tokenized]);
+          insertMap.execute(<Object?>[
+            id,
+            isPrivate ? 1 : 0,
+            ftsDb.lastInsertRowId,
+          ]);
         }
       } finally {
         insertNormal.close();
         insertPrivate.close();
+        insertMap.close();
       }
+      ftsDb.execute(
+        "INSERT INTO fts_meta (key, value) VALUES ('doc_map_ready', '1') "
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      );
+      _docMapVerified[ftsDb] = true;
       ftsDb.execute('COMMIT;');
     } catch (_) {
       ftsDb.execute('ROLLBACK;');
@@ -349,9 +366,79 @@ final class SqliteFtsSearchService implements FtsSearchService {
     }
   }
 
+  void _ensureDocMapSchemaInTx(Database ftsDb) {
+    ftsDb.execute('''
+CREATE TABLE IF NOT EXISTS fts_doc_map (
+  doc_id TEXT PRIMARY KEY,
+  is_private INTEGER NOT NULL CHECK(is_private IN (0, 1)),
+  fts_rowid INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fts_doc_map_rowid
+  ON fts_doc_map (is_private, fts_rowid);
+''');
+  }
+
+  void _ensureDocMapReadyInTx(Database ftsDb) {
+    if (_docMapVerified[ftsDb] == true) {
+      return;
+    }
+    _ensureDocMapSchemaInTx(ftsDb);
+    final rows = ftsDb.select(
+      "SELECT value FROM fts_meta WHERE key = 'doc_map_ready' LIMIT 1",
+    );
+    if (rows.isEmpty || rows.first['value'] != '1') {
+      ftsDb.execute(
+        'INSERT OR REPLACE INTO fts_doc_map (doc_id, is_private, fts_rowid) '
+        'SELECT doc_id, 0, rowid FROM fts_normal',
+      );
+      ftsDb.execute(
+        'INSERT OR REPLACE INTO fts_doc_map (doc_id, is_private, fts_rowid) '
+        'SELECT doc_id, 1, rowid FROM fts_private',
+      );
+      ftsDb.execute(
+        "INSERT INTO fts_meta (key, value) VALUES ('doc_map_ready', '1') "
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      );
+    }
+    _docMapVerified[ftsDb] = true;
+  }
+
+  void _insertDocInTx(
+    Database ftsDb, {
+    required String docId,
+    required String docKind,
+    required String updatedAtIso,
+    required String tokenizedContent,
+    required bool isPrivate,
+  }) {
+    final targetTable = isPrivate ? 'fts_private' : 'fts_normal';
+    ftsDb.execute(
+      'INSERT INTO $targetTable (doc_id, doc_kind, updated_at, content) '
+      'VALUES (?, ?, ?, ?)',
+      <Object?>[docId, docKind, updatedAtIso, tokenizedContent],
+    );
+    final rowid = ftsDb.lastInsertRowId;
+    ftsDb.execute(
+      'INSERT OR REPLACE INTO fts_doc_map (doc_id, is_private, fts_rowid) '
+      'VALUES (?, ?, ?)',
+      <Object?>[docId, isPrivate ? 1 : 0, rowid],
+    );
+  }
+
   void _removeDocInTx(Database ftsDb, String docId) {
-    ftsDb.execute('DELETE FROM fts_normal WHERE doc_id = ?', <Object?>[docId]);
-    ftsDb.execute('DELETE FROM fts_private WHERE doc_id = ?', <Object?>[docId]);
+    _ensureDocMapReadyInTx(ftsDb);
+    final mapped = ftsDb.select(
+      'SELECT is_private, fts_rowid FROM fts_doc_map WHERE doc_id = ? LIMIT 1',
+      <Object?>[docId],
+    );
+    if (mapped.isEmpty) {
+      return;
+    }
+    final isPrivate = (mapped.first['is_private'] as int) == 1;
+    final ftsRowid = mapped.first['fts_rowid'] as int;
+    final table = isPrivate ? 'fts_private' : 'fts_normal';
+    ftsDb.execute('DELETE FROM $table WHERE rowid = ?', <Object?>[ftsRowid]);
+    ftsDb.execute('DELETE FROM fts_doc_map WHERE doc_id = ?', <Object?>[docId]);
   }
 
   List<FtsSearchHit> _queryTable(
