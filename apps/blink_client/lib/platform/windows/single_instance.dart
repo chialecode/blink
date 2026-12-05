@@ -55,6 +55,15 @@ class SingleInstanceLock {
 
     final namePtr = mutexName.toNativeUtf16();
     try {
+      // Probe first without relying on thread-local GetLastError(), which the
+      // Dart VM runtime (TlsGetValue during GC/safepoint/JIT) can reset to 0
+      // between two separate FFI calls.
+      final existing = BlinkWin32.openMutexW(kWin32Synchronize, 0, namePtr);
+      if (existing != nullptr) {
+        CloseHandle(HANDLE(existing));
+        return SingleInstanceLock._(mutexName: mutexName, isPrimary: false);
+      }
+
       // Pre-resolve both FFI function pointers before calling CreateMutexW so
       // lazy lookup (GetProcAddress) cannot clobber thread-local LastError.
       final createMutex = BlinkWin32.createMutexW;

@@ -52,6 +52,7 @@ class ControlPipeClient {
     ControlCommand command, {
     bool retryOnNotFound = false,
     Duration connectTimeout = const Duration(seconds: 5),
+    Duration readTimeout = const Duration(seconds: 65),
     bool grantForegroundToServer = false,
   }) async {
     final payload = utf8.encode(
@@ -62,6 +63,7 @@ class ControlPipeClient {
       payload,
       retryOnNotFound: retryOnNotFound,
       connectTimeout: connectTimeout,
+      readTimeout: readTimeout,
       grantForegroundToServer: grantForegroundToServer,
     );
   }
@@ -80,6 +82,7 @@ class ControlPipeClient {
     List<int> requestBytes, {
     bool retryOnNotFound = false,
     Duration connectTimeout = const Duration(seconds: 5),
+    Duration readTimeout = const Duration(seconds: 65),
     bool grantForegroundToServer = false,
   }) async {
     if (!Platform.isWindows) {
@@ -89,11 +92,16 @@ class ControlPipeClient {
       );
     }
 
-    final deadline = DateTime.now().add(connectTimeout);
+    final connectWatch = Stopwatch()..start();
+    final connectTimeoutMs = connectTimeout.inMilliseconds;
     final pipeNamePtr = pipeName.toNativeUtf16();
     HANDLE? pipeHandle;
+    HANDLE? ioEvent;
+    Pointer<IoStatusBlock> iosb = nullptr;
+    Pointer<IoStatusBlock> cancelIosb = nullptr;
 
     try {
+      var clobberedErrorRetries = 0;
       while (true) {
         final created = CreateFile(
           PCWSTR(pipeNamePtr),
@@ -101,7 +109,7 @@ class ControlPipeClient {
           FILE_SHARE_NONE,
           nullptr,
           OPEN_EXISTING,
-          const FILE_FLAGS_AND_ATTRIBUTES(0),
+          FILE_FLAG_OVERLAPPED,
           null,
         );
 
@@ -110,7 +118,24 @@ class ControlPipeClient {
           break;
         }
 
-        final remainingMs = deadline.difference(DateTime.now()).inMilliseconds;
+        final remainingMs = connectTimeoutMs - connectWatch.elapsedMilliseconds;
+        if (created.error == ERROR_SUCCESS) {
+          // Dart VM runtime transitions (e.g. TlsGetValue during GC, safepoint,
+          // or JIT OSR) can reset thread-local LastError to 0 between the
+          // CreateFileW and GetLastError FFI calls. Retry immediately while
+          // bounded so we observe the real Win32 error code.
+          if (clobberedErrorRetries < 256 &&
+              (clobberedErrorRetries < 16 || remainingMs > 0)) {
+            clobberedErrorRetries++;
+            continue;
+          }
+          return const ControlClientResult(
+            status: ControlClientStatus.error,
+            detail: 'Timed out retrying CreateFile after clobbered LastError',
+          );
+        }
+        clobberedErrorRetries = 0;
+
         if (created.error == ERROR_PIPE_BUSY) {
           if (remainingMs <= 0) {
             return const ControlClientResult(
@@ -118,7 +143,14 @@ class ControlPipeClient {
               detail: 'Timed out waiting for busy control pipe',
             );
           }
-          BlinkWin32.waitNamedPipeW(pipeNamePtr, remainingMs.clamp(50, 500));
+          final waited = BlinkWin32.waitNamedPipeW(
+            pipeNamePtr,
+            remainingMs.clamp(1, 500),
+          );
+          if (waited == 0 &&
+              connectTimeoutMs - connectWatch.elapsedMilliseconds > 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
           continue;
         }
 
@@ -143,51 +175,137 @@ class ControlPipeClient {
         BlinkWin32.allowPipeServerForeground(pipeHandle);
       }
 
-      // Write full request payload.
-      final writeBuf = calloc<Uint8>(requestBytes.length);
-      final bytesWritten = calloc<Uint32>();
-      try {
-        writeBuf.asTypedList(requestBytes.length).setAll(0, requestBytes);
-        var offset = 0;
-        while (offset < requestBytes.length) {
-          final remaining = requestBytes.length - offset;
-          final res = WriteFile(
-            pipeHandle,
-            writeBuf + offset,
-            remaining,
-            bytesWritten,
-            nullptr,
-          );
-          if (!res.value) {
-            return ControlClientResult(
-              status: ControlClientStatus.error,
-              detail: 'WriteFile failed (${res.error})',
+      final eventRes = CreateEvent(nullptr, true, false, null);
+      if (!eventRes.value.isValid) {
+        return ControlClientResult(
+          status: ControlClientStatus.error,
+          detail: 'CreateEvent(client io) failed (${eventRes.error})',
+        );
+      }
+      ioEvent = eventRes.value;
+      iosb = calloc<IoStatusBlock>();
+      cancelIosb = calloc<IoStatusBlock>();
+
+      // Write full request payload via overlapped NtWriteFile (returning
+      // NTSTATUS directly, immune to GetLastError clobbering, and never
+      // calling FlushFileBuffers so oversized rejections cannot deadlock).
+      if (requestBytes.isNotEmpty) {
+        final writeWatch = Stopwatch()..start();
+        final writeTimeoutMs = connectTimeoutMs < 5000
+            ? 5000
+            : connectTimeoutMs;
+        final writeBuf = calloc<Uint8>(requestBytes.length);
+        try {
+          writeBuf.asTypedList(requestBytes.length).setAll(0, requestBytes);
+          var offset = 0;
+          while (offset < requestBytes.length) {
+            final remainingMs = writeTimeoutMs - writeWatch.elapsedMilliseconds;
+            if (remainingMs <= 0) {
+              return const ControlClientResult(
+                status: ControlClientStatus.error,
+                detail: 'Timed out writing control pipe request',
+              );
+            }
+
+            _resetNtIo(iosb, ioEvent);
+            final remaining = requestBytes.length - offset;
+            var status = BlinkWin32.ntWriteFile(
+              pipeHandle.cast<Void>(),
+              ioEvent.cast<Void>(),
+              nullptr,
+              nullptr,
+              iosb,
+              (writeBuf + offset).cast<Void>(),
+              remaining,
+              nullptr,
+              nullptr,
             );
+            if (status == kStatusPending) {
+              final waitRes = WaitForSingleObject(
+                ioEvent,
+                remainingMs.clamp(1, writeTimeoutMs),
+              );
+              if (waitRes.value != WAIT_OBJECT_0) {
+                _cancelAndDrainNtIo(pipeHandle, ioEvent, iosb, cancelIosb);
+                return const ControlClientResult(
+                  status: ControlClientStatus.error,
+                  detail: 'Timed out writing control pipe request',
+                );
+              }
+              status = iosb.ref.ntStatus;
+            }
+            if (status != kStatusSuccess) {
+              if (offset > 0 && _isPipeEofStatus(status)) {
+                // Server may have rejected an oversized request and already
+                // queued its error reply before closing the pipe.
+                break;
+              }
+              return ControlClientResult(
+                status: ControlClientStatus.error,
+                detail: 'NtWriteFile failed (0x${status.toRadixString(16)})',
+              );
+            }
+            final written = iosb.ref.information;
+            if (written <= 0) {
+              return const ControlClientResult(
+                status: ControlClientStatus.error,
+                detail: 'NtWriteFile wrote 0 bytes',
+              );
+            }
+            offset += written;
           }
-          final written = bytesWritten.value;
-          if (written == 0) {
-            return const ControlClientResult(
-              status: ControlClientStatus.error,
-              detail: 'WriteFile wrote 0 bytes',
-            );
-          }
-          offset += written;
+        } finally {
+          calloc.free(writeBuf);
         }
-        FlushFileBuffers(pipeHandle);
-      } finally {
-        calloc.free(writeBuf);
-        calloc.free(bytesWritten);
       }
 
-      // Read one line reply.
+      // Read one line reply via overlapped NtReadFile with bounded timeout.
       final replyBytes = <int>[];
+      final readWatch = Stopwatch()..start();
+      final readTimeoutMs = readTimeout.inMilliseconds;
       final readBuf = calloc<Uint8>(512);
-      final bytesRead = calloc<Uint32>();
       try {
         while (replyBytes.length <= kMaxControlLineBytes) {
-          final res = ReadFile(pipeHandle, readBuf, 512, bytesRead, nullptr);
-          final count = bytesRead.value;
-          if (count > 0) {
+          final remainingMs = readTimeoutMs - readWatch.elapsedMilliseconds;
+          if (remainingMs <= 0) {
+            return const ControlClientResult(
+              status: ControlClientStatus.error,
+              detail: 'Timed out reading control pipe reply',
+            );
+          }
+
+          _resetNtIo(iosb, ioEvent);
+          var status = BlinkWin32.ntReadFile(
+            pipeHandle.cast<Void>(),
+            ioEvent.cast<Void>(),
+            nullptr,
+            nullptr,
+            iosb,
+            readBuf.cast<Void>(),
+            512,
+            nullptr,
+            nullptr,
+          );
+          if (status == kStatusPending) {
+            final waitRes = WaitForSingleObject(
+              ioEvent,
+              remainingMs.clamp(1, readTimeoutMs),
+            );
+            if (waitRes.value != WAIT_OBJECT_0) {
+              _cancelAndDrainNtIo(pipeHandle, ioEvent, iosb, cancelIosb);
+              return const ControlClientResult(
+                status: ControlClientStatus.error,
+                detail: 'Timed out reading control pipe reply',
+              );
+            }
+            status = iosb.ref.ntStatus;
+          }
+
+          if (status == kStatusSuccess) {
+            final count = iosb.ref.information;
+            if (count <= 0) {
+              break;
+            }
             final chunk = readBuf.asTypedList(count);
             final nlIndex = chunk.indexOf(0x0A);
             if (nlIndex >= 0) {
@@ -195,23 +313,17 @@ class ControlPipeClient {
               break;
             }
             replyBytes.addAll(chunk);
-          }
-          if (!res.value) {
-            if (res.error == ERROR_BROKEN_PIPE || count == 0) {
-              break;
-            }
+          } else if (_isPipeEofStatus(status)) {
+            break;
+          } else {
             return ControlClientResult(
               status: ControlClientStatus.error,
-              detail: 'ReadFile failed (${res.error})',
+              detail: 'NtReadFile failed (0x${status.toRadixString(16)})',
             );
-          }
-          if (count == 0) {
-            break;
           }
         }
       } finally {
         calloc.free(readBuf);
-        calloc.free(bytesRead);
       }
 
       final line = utf8.decode(replyBytes, allowMalformed: true).trim();
@@ -243,6 +355,15 @@ class ControlPipeClient {
     } finally {
       if (pipeHandle != null && pipeHandle.isValid) {
         CloseHandle(pipeHandle);
+      }
+      if (ioEvent != null && ioEvent.isValid) {
+        CloseHandle(ioEvent);
+      }
+      if (iosb != nullptr) {
+        calloc.free(iosb);
+      }
+      if (cancelIosb != nullptr) {
+        calloc.free(cancelIosb);
       }
       calloc.free(pipeNamePtr);
     }
@@ -283,6 +404,7 @@ class ControlPipeServer {
     required String pipeName,
     required ControlCommandHandler onCommand,
     Duration commandTimeout = const Duration(seconds: 60),
+    Duration startTimeout = const Duration(seconds: 15),
   }) async {
     if (!Platform.isWindows) {
       throw UnsupportedError('ControlPipeServer is only supported on Windows');
@@ -291,13 +413,18 @@ class ControlPipeServer {
     final uiReceivePort = ReceivePort();
     final exitPort = ReceivePort();
     final exitCompleter = Completer<void>();
+    final readyCompleter = Completer<int>();
     exitPort.listen((_) {
       if (!exitCompleter.isCompleted) {
         exitCompleter.complete();
       }
+      if (!readyCompleter.isCompleted) {
+        readyCompleter.completeError(
+          StateError('ControlPipeServer isolate exited before becoming ready'),
+        );
+      }
       exitPort.close();
     });
-    final readyCompleter = Completer<int>();
 
     uiReceivePort.listen((dynamic message) {
       if (message is List && message.isNotEmpty) {
@@ -364,7 +491,7 @@ class ControlPipeServer {
     );
 
     try {
-      await readyCompleter.future.timeout(const Duration(seconds: 5));
+      await readyCompleter.future.timeout(startTimeout);
       return ControlPipeServer._(
         pipeName: pipeName,
         isolate: isolate,
@@ -374,10 +501,14 @@ class ControlPipeServer {
       );
     } catch (_) {
       SetEvent(HANDLE(Pointer<Void>.fromAddress(stopEventAddress)));
-      isolate.kill(priority: Isolate.immediate);
       try {
-        await exitCompleter.future.timeout(const Duration(seconds: 1));
-      } catch (_) {}
+        await exitCompleter.future.timeout(const Duration(seconds: 2));
+      } on TimeoutException {
+        isolate.kill(priority: Isolate.immediate);
+        try {
+          await exitCompleter.future.timeout(const Duration(seconds: 1));
+        } catch (_) {}
+      }
       CloseHandle(HANDLE(Pointer<Void>.fromAddress(stopEventAddress)));
       uiReceivePort.close();
       exitPort.close();
@@ -399,7 +530,7 @@ class ControlPipeServer {
     }
 
     try {
-      await _isolateExited.timeout(const Duration(seconds: 2));
+      await _isolateExited.timeout(const Duration(seconds: 5));
     } on TimeoutException {
       _isolate.kill(priority: Isolate.immediate);
       try {
@@ -425,10 +556,11 @@ Future<void> _pipeServerIsolateMain(List<Object?> args) async {
   HANDLE? ioEvent;
   HANDLE? pipe;
   Pointer<Utf16> pipeNamePtr = nullptr;
-  Pointer<OVERLAPPED> overlapped = nullptr;
+  Pointer<IoStatusBlock> iosb = nullptr;
+  Pointer<IoStatusBlock> cancelIosb = nullptr;
   Pointer<Pointer<Void>> waitHandles = nullptr;
-  Pointer<Uint32> transferred = nullptr;
   Pointer<Uint8> readBuf = nullptr;
+  var sentReady = false;
 
   try {
     final ioRes = CreateEvent(nullptr, true, false, null);
@@ -468,13 +600,14 @@ Future<void> _pipeServerIsolateMain(List<Object?> args) async {
     }
     pipe = createdPipe;
 
-    overlapped = calloc<OVERLAPPED>();
+    iosb = calloc<IoStatusBlock>();
+    cancelIosb = calloc<IoStatusBlock>();
     waitHandles = calloc<Pointer<Void>>(2);
     waitHandles[0] = stopEvent.cast<Void>();
     waitHandles[1] = ioEvent.cast<Void>();
-    transferred = calloc<Uint32>();
     readBuf = calloc<Uint8>(256);
 
+    sentReady = true;
     uiSendPort.send(<Object?>['ready', stopEventAddress]);
 
     while (true) {
@@ -484,49 +617,47 @@ Future<void> _pipeServerIsolateMain(List<Object?> args) async {
         break;
       }
 
-      _resetOverlapped(overlapped, ioEvent);
-      final connectRes = ConnectNamedPipe(pipe, overlapped);
-      if (!connectRes.value) {
-        if (connectRes.error == ERROR_IO_PENDING) {
-          final waitRes = WaitForMultipleObjects(
-            2,
-            waitHandles,
-            false,
-            INFINITE,
-          );
-          if (waitRes.value == WAIT_OBJECT_0) {
-            _cancelAndDrainOverlapped(pipe, overlapped, transferred);
-            break;
-          }
-          if (waitRes.value != WAIT_EVENT(WAIT_OBJECT_0 + 1)) {
-            _cancelAndDrainOverlapped(pipe, overlapped, transferred);
-            continue;
-          }
-          final ovRes = GetOverlappedResult(
-            pipe,
-            overlapped,
-            transferred,
-            false,
-          );
-          if (!ovRes.value) {
-            DisconnectNamedPipe(pipe);
-            continue;
-          }
-        } else if (connectRes.error != ERROR_PIPE_CONNECTED) {
-          DisconnectNamedPipe(pipe);
+      // Listen for the next client using NtFsControlFile(FSCTL_PIPE_LISTEN),
+      // which returns NTSTATUS directly and never depends on GetLastError().
+      _resetNtIo(iosb, ioEvent);
+      var listenStatus = BlinkWin32.ntFsControlFile(
+        pipe.cast<Void>(),
+        ioEvent.cast<Void>(),
+        nullptr,
+        nullptr,
+        iosb,
+        kFsctlPipeListen,
+        nullptr,
+        0,
+        nullptr,
+        0,
+      );
+      if (listenStatus == kStatusPending) {
+        final waitRes = WaitForMultipleObjects(2, waitHandles, false, INFINITE);
+        if (waitRes.value == WAIT_OBJECT_0) {
+          _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
+          break;
+        }
+        if (waitRes.value != WAIT_EVENT(WAIT_OBJECT_0 + 1)) {
+          _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
           continue;
         }
+        listenStatus = iosb.ref.ntStatus;
+      }
+      if (listenStatus != kStatusSuccess &&
+          listenStatus != kStatusPipeConnected) {
+        DisconnectNamedPipe(pipe);
+        continue;
       }
 
       // Connected: read one line (capped to kMaxControlLineBytes + 1).
       final lineRead = _readClientLineOverlapped(
         pipe: pipe,
-        stopEvent: stopEvent,
         ioEvent: ioEvent,
-        overlapped: overlapped,
+        iosb: iosb,
+        cancelIosb: cancelIosb,
         waitHandles: waitHandles,
         readBuf: readBuf,
-        transferred: transferred,
       );
 
       if (lineRead.stopRequested) {
@@ -564,17 +695,36 @@ Future<void> _pipeServerIsolateMain(List<Object?> args) async {
         }
       }
 
-      _writeClientLineOverlapped(
+      final wrote = _writeClientLineOverlapped(
         pipe: pipe,
-        stopEvent: stopEvent,
         ioEvent: ioEvent,
-        overlapped: overlapped,
+        iosb: iosb,
+        cancelIosb: cancelIosb,
         waitHandles: waitHandles,
-        transferred: transferred,
         responseLine: responseLine,
       );
-      FlushFileBuffers(pipe);
+      var stopRequested = false;
+      if (wrote) {
+        // Wait for the client to read the response and close its pipe handle
+        // (while draining any unread oversized request bytes so clients never
+        // deadlock), bounded by timeout and stopEvent.
+        stopRequested = _waitForClientDisconnectOverlapped(
+          pipe: pipe,
+          ioEvent: ioEvent,
+          iosb: iosb,
+          cancelIosb: cancelIosb,
+          waitHandles: waitHandles,
+          readBuf: readBuf,
+        );
+      }
       DisconnectNamedPipe(pipe);
+      if (stopRequested) {
+        break;
+      }
+    }
+  } catch (error) {
+    if (!sentReady) {
+      uiSendPort.send(<Object?>['error', '$error']);
     }
   } finally {
     if (pipe != null && pipe.isValid) {
@@ -587,14 +737,14 @@ Future<void> _pipeServerIsolateMain(List<Object?> args) async {
     if (pipeNamePtr != nullptr) {
       calloc.free(pipeNamePtr);
     }
-    if (overlapped != nullptr) {
-      calloc.free(overlapped);
+    if (iosb != nullptr) {
+      calloc.free(iosb);
+    }
+    if (cancelIosb != nullptr) {
+      calloc.free(cancelIosb);
     }
     if (waitHandles != nullptr) {
       calloc.free(waitHandles);
-    }
-    if (transferred != nullptr) {
-      calloc.free(transferred);
     }
     if (readBuf != nullptr) {
       calloc.free(readBuf);
@@ -616,86 +766,97 @@ class _PipeLineRead {
   final bool ioError;
 }
 
-void _resetOverlapped(Pointer<OVERLAPPED> overlapped, HANDLE ioEvent) {
+bool _isPipeEofStatus(int status) =>
+    status == kStatusPipeBroken ||
+    status == kStatusEndOfFile ||
+    status == kStatusPipeClosing;
+
+void _resetNtIo(Pointer<IoStatusBlock> iosb, HANDLE ioEvent) {
   ResetEvent(ioEvent);
-  final raw = overlapped.cast<Uint8>().asTypedList(sizeOf<OVERLAPPED>());
-  raw.fillRange(0, raw.length, 0);
-  overlapped.ref.hEvent = ioEvent;
+  iosb.ref
+    ..statusRaw = 0
+    ..information = 0;
 }
 
-void _cancelAndDrainOverlapped(
+void _cancelAndDrainNtIo(
   HANDLE pipe,
-  Pointer<OVERLAPPED> overlapped,
-  Pointer<Uint32> transferred,
+  HANDLE ioEvent,
+  Pointer<IoStatusBlock> iosb,
+  Pointer<IoStatusBlock> cancelIosb,
 ) {
-  final cancelRes = CancelIoEx(pipe, overlapped);
-  // Wait for kernel cancellation completion before reusing or freeing
-  // `overlapped` and any associated I/O buffers.
-  if (cancelRes.value || cancelRes.error == ERROR_NOT_FOUND) {
-    GetOverlappedResult(pipe, overlapped, transferred, true);
-  }
+  cancelIosb.ref
+    ..statusRaw = 0
+    ..information = 0;
+  BlinkWin32.ntCancelIoFileEx(pipe.cast<Void>(), iosb, cancelIosb);
+  // Only called after an Nt* I/O syscall returned STATUS_PENDING, so the
+  // kernel is guaranteed to signal `ioEvent` once the pending IRP finishes or
+  // cancels. Wait before reusing or freeing `iosb` and associated buffers.
+  WaitForSingleObject(ioEvent, INFINITE);
 }
 
 _PipeLineRead _readClientLineOverlapped({
   required HANDLE pipe,
-  required HANDLE stopEvent,
   required HANDLE ioEvent,
-  required Pointer<OVERLAPPED> overlapped,
+  required Pointer<IoStatusBlock> iosb,
+  required Pointer<IoStatusBlock> cancelIosb,
   required Pointer<Pointer<Void>> waitHandles,
   required Pointer<Uint8> readBuf,
-  required Pointer<Uint32> transferred,
 }) {
   final buffer = BytesBuilder(copy: false);
   const limit = kMaxControlLineBytes + 1;
-  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  const timeoutMs = 10000;
+  final watch = Stopwatch()..start();
 
   while (buffer.length < limit) {
-    final remainingMs = deadline.difference(DateTime.now()).inMilliseconds;
+    final remainingMs = timeoutMs - watch.elapsedMilliseconds;
     if (remainingMs <= 0) {
       return _PipeLineRead(bytes: buffer.takeBytes(), timedOut: true);
     }
 
-    _resetOverlapped(overlapped, ioEvent);
-    transferred.value = 0;
-    final readRes = ReadFile(pipe, readBuf, 256, transferred, overlapped);
-    int count;
+    _resetNtIo(iosb, ioEvent);
+    var status = BlinkWin32.ntReadFile(
+      pipe.cast<Void>(),
+      ioEvent.cast<Void>(),
+      nullptr,
+      nullptr,
+      iosb,
+      readBuf.cast<Void>(),
+      256,
+      nullptr,
+      nullptr,
+    );
 
-    if (readRes.value) {
-      count = transferred.value;
-    } else if (readRes.error == ERROR_IO_PENDING) {
+    if (status == kStatusPending) {
       final waitRes = WaitForMultipleObjects(
         2,
         waitHandles,
         false,
-        remainingMs.clamp(1, 5000),
+        remainingMs.clamp(1, timeoutMs),
       );
       if (waitRes.value == WAIT_OBJECT_0) {
-        _cancelAndDrainOverlapped(pipe, overlapped, transferred);
+        _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
         return _PipeLineRead(bytes: buffer.takeBytes(), stopRequested: true);
       }
       if (waitRes.value == WAIT_TIMEOUT) {
-        _cancelAndDrainOverlapped(pipe, overlapped, transferred);
+        _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
         return _PipeLineRead(bytes: buffer.takeBytes(), timedOut: true);
       }
       if (waitRes.value != WAIT_EVENT(WAIT_OBJECT_0 + 1)) {
-        _cancelAndDrainOverlapped(pipe, overlapped, transferred);
+        _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
         return _PipeLineRead(bytes: buffer.takeBytes(), ioError: true);
       }
-      final ovRes = GetOverlappedResult(pipe, overlapped, transferred, false);
-      if (!ovRes.value) {
-        if (ovRes.error == ERROR_BROKEN_PIPE) {
-          return _PipeLineRead(bytes: buffer.takeBytes());
-        }
-        return _PipeLineRead(bytes: buffer.takeBytes(), ioError: true);
-      }
-      count = transferred.value;
-    } else if (readRes.error == ERROR_BROKEN_PIPE) {
+      status = iosb.ref.ntStatus;
+    }
+
+    if (_isPipeEofStatus(status)) {
       return _PipeLineRead(bytes: buffer.takeBytes());
-    } else {
+    }
+    if (status != kStatusSuccess) {
       return _PipeLineRead(bytes: buffer.takeBytes(), ioError: true);
     }
 
-    if (count == 0) {
+    final count = iosb.ref.information;
+    if (count <= 0) {
       return _PipeLineRead(bytes: buffer.takeBytes());
     }
 
@@ -713,13 +874,12 @@ _PipeLineRead _readClientLineOverlapped({
   return _PipeLineRead(bytes: buffer.takeBytes());
 }
 
-void _writeClientLineOverlapped({
+bool _writeClientLineOverlapped({
   required HANDLE pipe,
-  required HANDLE stopEvent,
   required HANDLE ioEvent,
-  required Pointer<OVERLAPPED> overlapped,
+  required Pointer<IoStatusBlock> iosb,
+  required Pointer<IoStatusBlock> cancelIosb,
   required Pointer<Pointer<Void>> waitHandles,
-  required Pointer<Uint32> transferred,
   required String responseLine,
 }) {
   final bytes = utf8.encode(responseLine);
@@ -728,39 +888,103 @@ void _writeClientLineOverlapped({
     outBuf.asTypedList(bytes.length).setAll(0, bytes);
     var offset = 0;
     while (offset < bytes.length) {
-      _resetOverlapped(overlapped, ioEvent);
-      transferred.value = 0;
+      _resetNtIo(iosb, ioEvent);
       final remaining = bytes.length - offset;
-      final writeRes = WriteFile(
-        pipe,
-        outBuf + offset,
+      var status = BlinkWin32.ntWriteFile(
+        pipe.cast<Void>(),
+        ioEvent.cast<Void>(),
+        nullptr,
+        nullptr,
+        iosb,
+        (outBuf + offset).cast<Void>(),
         remaining,
-        transferred,
-        overlapped,
+        nullptr,
+        nullptr,
       );
-      int written;
-      if (writeRes.value) {
-        written = transferred.value;
-      } else if (writeRes.error == ERROR_IO_PENDING) {
+      if (status == kStatusPending) {
         final waitRes = WaitForMultipleObjects(2, waitHandles, false, 5000);
         if (waitRes.value != WAIT_EVENT(WAIT_OBJECT_0 + 1)) {
-          _cancelAndDrainOverlapped(pipe, overlapped, transferred);
-          return;
+          _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
+          return false;
         }
-        final ovRes = GetOverlappedResult(pipe, overlapped, transferred, false);
-        if (!ovRes.value) {
-          return;
-        }
-        written = transferred.value;
-      } else {
-        return;
+        status = iosb.ref.ntStatus;
       }
+      if (status != kStatusSuccess) {
+        return false;
+      }
+      final written = iosb.ref.information;
       if (written <= 0) {
-        return;
+        return false;
       }
       offset += written;
     }
+    return true;
   } finally {
     calloc.free(outBuf);
   }
+}
+
+/// Waits for the connected client to finish reading the queued reply and close
+/// its pipe handle, while discarding up to 64 KiB of any trailing inbound
+/// bytes (for example from an oversized request) so the client cannot block.
+///
+/// Returns `true` if `stopEvent` was signaled while waiting.
+bool _waitForClientDisconnectOverlapped({
+  required HANDLE pipe,
+  required HANDLE ioEvent,
+  required Pointer<IoStatusBlock> iosb,
+  required Pointer<IoStatusBlock> cancelIosb,
+  required Pointer<Pointer<Void>> waitHandles,
+  required Pointer<Uint8> readBuf,
+}) {
+  const maxDrainBytes = 64 * 1024;
+  const timeoutMs = 2000;
+  final watch = Stopwatch()..start();
+  var drainedBytes = 0;
+
+  while (drainedBytes < maxDrainBytes) {
+    final remainingMs = timeoutMs - watch.elapsedMilliseconds;
+    if (remainingMs <= 0) {
+      return false;
+    }
+
+    _resetNtIo(iosb, ioEvent);
+    var status = BlinkWin32.ntReadFile(
+      pipe.cast<Void>(),
+      ioEvent.cast<Void>(),
+      nullptr,
+      nullptr,
+      iosb,
+      readBuf.cast<Void>(),
+      256,
+      nullptr,
+      nullptr,
+    );
+    if (status == kStatusPending) {
+      final waitRes = WaitForMultipleObjects(
+        2,
+        waitHandles,
+        false,
+        remainingMs.clamp(1, timeoutMs),
+      );
+      if (waitRes.value == WAIT_OBJECT_0) {
+        _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
+        return true;
+      }
+      if (waitRes.value != WAIT_EVENT(WAIT_OBJECT_0 + 1)) {
+        _cancelAndDrainNtIo(pipe, ioEvent, iosb, cancelIosb);
+        return false;
+      }
+      status = iosb.ref.ntStatus;
+    }
+    if (status != kStatusSuccess) {
+      return false;
+    }
+    final count = iosb.ref.information;
+    if (count <= 0) {
+      return false;
+    }
+    drainedBytes += count;
+  }
+  return false;
 }
