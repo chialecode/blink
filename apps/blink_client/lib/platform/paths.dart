@@ -1,7 +1,28 @@
 import 'dart:io';
 
+import 'package:blink_core/blink_core.dart';
+
 import 'package:blink_client/platform/build_info.dart';
 import 'package:blink_client/platform/windows/win32_bindings.dart';
+
+/// Read-only probe result for Android co-rooted app-local storage layout
+/// (`SPK-FV-05` R2 / `docs/design/file-vault.md` §2 & §10).
+enum VaultStorageRootLayout {
+  /// Format 1 (or desktop separate roots): `settings/` and `run/` sit under `dataRoot`.
+  format1Root,
+
+  /// Android co-rooted format 2 vault: `settings/`, `run/`, and `share_inbox/`
+  /// sit under `<channelRoot>/.blink/` so they are hidden, unindexed, and unsynced.
+  format2Internal,
+
+  /// Android co-rooted vault with `.blink/migration.json` in `committing`:
+  /// routes to `.blink/` and signals startup to finish commit roll-forward before writing settings.
+  migrationPendingCommitting,
+
+  /// Android co-rooted vault with `.blink/migration.json` in `rolling_back`:
+  /// signals startup to finish rollback roll-forward before writing settings.
+  migrationPendingRollback,
+}
 
 /// Resolves BLINK's 3-root directory architecture (`DEC-031`, `INV-06`):
 ///
@@ -24,6 +45,9 @@ class BlinkPaths {
     Directory? vaultDirOverride,
     Directory? cacheDir,
     Directory? noBackupDir,
+    bool isAndroidCoRooted = false,
+    VaultStorageRootLayout storageRootLayout =
+        VaultStorageRootLayout.format1Root,
   }) : this._(
          dataRoot,
          defaultVaultDir,
@@ -33,6 +57,8 @@ class BlinkPaths {
          const <String>[],
          null,
          null,
+         isAndroidCoRooted,
+         storageRootLayout,
        );
 
   const BlinkPaths._(
@@ -44,6 +70,8 @@ class BlinkPaths {
     this._forbiddenRoots,
     this._isWindowsContext,
     this._canonicalBaseDir,
+    this.isAndroidCoRooted,
+    this.storageRootLayout,
   );
 
   /// Resolves application local state and default portable vault paths from
@@ -225,6 +253,8 @@ class BlinkPaths {
       forbiddenRoots,
       win,
       canonicalBase,
+      false,
+      VaultStorageRootLayout.format1Root,
     );
 
     // Enforce channel isolation guard on all resolved roots.
@@ -240,12 +270,44 @@ class BlinkPaths {
     return result;
   }
 
+  /// Read-only startup probe for an Android co-rooted channel directory
+  /// (`SPK-FV-05` R2). Inspects `.blink/migration.json` and root `vault.json`
+  /// without creating any directory or writing any file so startup never
+  /// dirties the root directory before migration recovery / vault open.
+  static VaultStorageRootLayout probeVaultStorageRootLayout(
+    Directory channelRoot,
+  ) {
+    final phase = MigrationLogStore.probePhaseSync(channelRoot);
+    if (phase != null) {
+      switch (phase) {
+        case MigrationPhase.committing:
+          return VaultStorageRootLayout.migrationPendingCommitting;
+        case MigrationPhase.rollingBack:
+          return VaultStorageRootLayout.migrationPendingRollback;
+        case MigrationPhase.done:
+          return VaultStorageRootLayout.format2Internal;
+        case MigrationPhase.building:
+          return VaultStorageRootLayout.format1Root;
+      }
+    }
+
+    final vaultJsonFile = File(_joinPath(channelRoot.path, 'vault.json', '/'));
+    final probe = FileVaultMetaStore.probeSync(vaultJsonFile);
+    if (probe.kind == VaultJsonKind.format2 ||
+        probe.kind == VaultJsonKind.newer) {
+      return VaultStorageRootLayout.format2Internal;
+    }
+    return VaultStorageRootLayout.format1Root;
+  }
+
   /// Resolves Android private sandbox roots (`docs/design/architecture.md` §4.1):
   /// - `blink` channel -> `<AppFilesDir>/blink`
   /// - `blink-dev` channel -> `<AppFilesDir>/blink-dev`
   /// - LRU media cache -> `<AppCacheDir>/media`
   ///
-  /// Never falls back to ephemeral `Directory.systemTemp`.
+  /// For co-rooted format 2 vaults (`SPK-FV-05` R2), routes `settings/` and
+  /// `run/` into `<channelRoot>/.blink/`. Never falls back to ephemeral
+  /// `Directory.systemTemp`.
   static BlinkPaths _resolveAndroidPaths({
     required BlinkBuildInfo buildInfo,
     required String rawDataOverride,
@@ -289,17 +351,23 @@ class BlinkPaths {
 
     final Directory resolvedDataRoot;
     final Directory resolvedDefaultVaultDir;
+    final bool isCoRooted;
+    final VaultStorageRootLayout storageLayout;
     if (hasExplicitDataDir) {
       resolvedDataRoot = Directory(rawDataOverride);
       resolvedDefaultVaultDir = Directory(
         _joinPath(resolvedDataRoot.path, 'vault', '/'),
       );
+      isCoRooted = false;
+      storageLayout = VaultStorageRootLayout.format1Root;
     } else {
       final channelRoot = Directory(
         _joinPath(trimmedFilesDir, channelSegment, '/'),
       );
       resolvedDataRoot = channelRoot;
       resolvedDefaultVaultDir = channelRoot;
+      isCoRooted = true;
+      storageLayout = probeVaultStorageRootLayout(channelRoot);
     }
 
     final trimmedCacheDir = androidCacheDir?.trim() ?? '';
@@ -321,6 +389,8 @@ class BlinkPaths {
       forbiddenRoots,
       false,
       canonicalBase,
+      isCoRooted,
+      storageLayout,
     );
 
     result.assertAllowedPath(resolvedDataRoot.path, label: 'dataRoot');
@@ -352,6 +422,60 @@ class BlinkPaths {
   final List<String> _forbiddenRoots;
   final bool? _isWindowsContext;
   final String? _canonicalBaseDir;
+
+  /// Whether Android default app-local state and portable vault share the same
+  /// channel root (`<AppFilesDir>/blink[-dev]`).
+  final bool isAndroidCoRooted;
+
+  /// Active app-local storage routing detected for [dataRoot] (`SPK-FV-05` R2).
+  final VaultStorageRootLayout storageRootLayout;
+
+  /// `true` when Android co-rooted `settings/` and `run/` must live under
+  /// `<dataRoot>/.blink/` instead of `<dataRoot>/`.
+  bool get routesAppLocalIntoBlinkInternal =>
+      isAndroidCoRooted &&
+      (storageRootLayout == VaultStorageRootLayout.format2Internal ||
+          storageRootLayout ==
+              VaultStorageRootLayout.migrationPendingCommitting);
+
+  /// `true` when startup must finish an interrupted `committing` or
+  /// `rolling_back` migration before writing `settings/` or `run/` files
+  /// (`SPK-FV-05` C-05 / R2).
+  bool get deferAppLocalWritesUntilMigrationRecovery =>
+      isAndroidCoRooted &&
+      (storageRootLayout == VaultStorageRootLayout.migrationPendingCommitting ||
+          storageRootLayout == VaultStorageRootLayout.migrationPendingRollback);
+
+  /// Re-probes the disk layout after a migration commit or rollback on Android
+  /// so config/lifecycle handles hot-refresh without a restart (`SPK-FV-05` R2).
+  BlinkPaths refreshStorageLayout() {
+    if (!isAndroidCoRooted) {
+      return this;
+    }
+    final nextLayout = probeVaultStorageRootLayout(dataRoot);
+    if (nextLayout == storageRootLayout) {
+      return this;
+    }
+    return BlinkPaths._(
+      dataRoot,
+      _defaultVaultDir,
+      vaultDirOverride,
+      _cacheDir,
+      noBackupDir,
+      _forbiddenRoots,
+      _isWindowsContext,
+      _canonicalBaseDir,
+      isAndroidCoRooted,
+      nextLayout,
+    );
+  }
+
+  String get _effectiveSep =>
+      (_isWindowsContext ?? Platform.isWindows) ? r'\' : '/';
+
+  Directory get _appLocalStateBaseDir => routesAppLocalIntoBlinkInternal
+      ? Directory(_joinPath(dataRoot.path, '.blink', _effectiveSep))
+      : dataRoot;
 
   /// Platform cache root (`<AppCacheDir>` on Android, `<dataRoot>/cache`
   /// elsewhere).
@@ -455,19 +579,19 @@ class BlinkPaths {
   Directory get webview2Dir =>
       Directory(_joinPath(dataRoot.path, 'webview2', Platform.pathSeparator));
 
-  /// Directory containing desktop settings files (`<dataRoot>/settings`).
-  Directory get settingsDir =>
-      Directory(_joinPath(dataRoot.path, 'settings', Platform.pathSeparator));
+  /// Directory containing desktop/app settings files (`<dataRoot>/settings`,
+  /// or `<dataRoot>/.blink/settings` on Android co-rooted format 2 vaults).
+  Directory get settingsDir => Directory(
+    _joinPath(_appLocalStateBaseDir.path, 'settings', _effectiveSep),
+  );
 
-  /// Desktop settings file (`<dataRoot>/settings/desktop.json`).
+  /// Desktop settings file (`<settingsDir>/desktop.json`).
   File get desktopSettingsFile =>
-      File(_joinPath(settingsDir.path, 'desktop.json', Platform.pathSeparator));
+      File(_joinPath(settingsDir.path, 'desktop.json', _effectiveSep));
 
-  /// Non-secret sync configuration file (`<dataRoot>/settings/sync.json`).
-  File get syncSettingsFile {
-    final sep = (_isWindowsContext ?? Platform.isWindows) ? r'\' : '/';
-    return File(_joinPath(settingsDir.path, 'sync.json', sep));
-  }
+  /// Non-secret sync configuration file (`<settingsDir>/sync.json`).
+  File get syncSettingsFile =>
+      File(_joinPath(settingsDir.path, 'sync.json', _effectiveSep));
 
   /// Channel-isolated encrypted credentials directory (`INV-08`, `INV-06`).
   ///
@@ -476,18 +600,24 @@ class BlinkPaths {
   /// excluded from Android backup. On desktop, placed under
   /// `<dataRoot>/credentials` (separate from `<BLINK_VAULT_DIR>`).
   Directory get credentialsDir {
-    final sep = (_isWindowsContext ?? Platform.isWindows) ? r'\' : '/';
     final base = noBackupDir ?? dataRoot;
-    return Directory(_joinPath(base.path, 'credentials', sep));
+    return Directory(_joinPath(base.path, 'credentials', _effectiveSep));
   }
 
-  /// Runtime state directory (`<dataRoot>/run`).
+  /// Runtime state directory (`<dataRoot>/run`, or `<dataRoot>/.blink/run` on
+  /// Android co-rooted format 2 vaults).
   Directory get runDir =>
-      Directory(_joinPath(dataRoot.path, 'run', Platform.pathSeparator));
+      Directory(_joinPath(_appLocalStateBaseDir.path, 'run', _effectiveSep));
 
-  /// Clean-exit lifecycle receipt (`<dataRoot>/run/lifecycle.json`).
+  /// Clean-exit lifecycle receipt (`<runDir>/lifecycle.json`).
   File get lifecycleFile =>
-      File(_joinPath(runDir.path, 'lifecycle.json', Platform.pathSeparator));
+      File(_joinPath(runDir.path, 'lifecycle.json', _effectiveSep));
+
+  /// Mobile share inbox directory (`<dataRoot>/.blink/share_inbox` on Android
+  /// co-rooted format 2 vaults, `<dataRoot>/share_inbox` otherwise).
+  Directory get shareInboxDir => Directory(
+    _joinPath(_appLocalStateBaseDir.path, 'share_inbox', _effectiveSep),
+  );
 
   static Directory _resolveSourceSandboxBase({
     required String sep,
