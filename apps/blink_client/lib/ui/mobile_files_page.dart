@@ -266,6 +266,9 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
       return;
     }
     final tokens = BlinkColorTokens.of(context);
+    final isDownloading = item.isFile && item.isDownloading;
+    final isVirtualFolder = item.isFolder && item.isVirtualFolder;
+    final canMutatePath = !isDownloading && !isVirtualFolder;
     final canShare = item.isFile && item.isDownloaded;
 
     await showModalBottomSheet<void>(
@@ -341,37 +344,89 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
                 Divider(height: 1, color: tokens.borderHairline),
                 ListTile(
                   key: const Key('mobile_action_rename'),
+                  enabled: canMutatePath,
                   minVerticalPadding: 10,
                   leading: Icon(
                     Icons.drive_file_rename_outline_rounded,
                     size: 20,
-                    color: tokens.textSecondary,
+                    color: canMutatePath
+                        ? tokens.textSecondary
+                        : tokens.textMuted,
                   ),
                   title: Text(
                     '重命名',
-                    style: BlinkTypography.controlLabel(tokens),
+                    style: BlinkTypography.controlLabel(tokens).copyWith(
+                      color: canMutatePath
+                          ? tokens.textPrimary
+                          : tokens.textMuted,
+                    ),
                   ),
-                  onTap: () {
-                    Navigator.of(sheetContext).pop();
-                    unawaited(_promptRenameItem(item));
-                  },
+                  subtitle: isDownloading
+                      ? Text(
+                          '文件下载中，请等待完成后再重命名',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.textMuted,
+                          ),
+                        )
+                      : isVirtualFolder
+                      ? Text(
+                          '该文件夹仅含未下载占位文件，请下载文件后再重命名',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.textMuted,
+                          ),
+                        )
+                      : null,
+                  onTap: canMutatePath
+                      ? () {
+                          Navigator.of(sheetContext).pop();
+                          unawaited(_promptRenameItem(item));
+                        }
+                      : null,
                 ),
                 ListTile(
                   key: const Key('mobile_action_move'),
+                  enabled: canMutatePath,
                   minVerticalPadding: 10,
                   leading: Icon(
                     Icons.drive_file_move_outlined,
                     size: 20,
-                    color: tokens.textSecondary,
+                    color: canMutatePath
+                        ? tokens.textSecondary
+                        : tokens.textMuted,
                   ),
                   title: Text(
                     '移动',
-                    style: BlinkTypography.controlLabel(tokens),
+                    style: BlinkTypography.controlLabel(tokens).copyWith(
+                      color: canMutatePath
+                          ? tokens.textPrimary
+                          : tokens.textMuted,
+                    ),
                   ),
-                  onTap: () {
-                    Navigator.of(sheetContext).pop();
-                    unawaited(_promptMoveItem(item));
-                  },
+                  subtitle: isDownloading
+                      ? Text(
+                          '文件下载中，请等待完成后再移动',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.textMuted,
+                          ),
+                        )
+                      : isVirtualFolder
+                      ? Text(
+                          '该文件夹仅含未下载占位文件，请下载文件后再移动',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.textMuted,
+                          ),
+                        )
+                      : null,
+                  onTap: canMutatePath
+                      ? () {
+                          Navigator.of(sheetContext).pop();
+                          unawaited(_promptMoveItem(item));
+                        }
+                      : null,
                 ),
                 if (item.isFolder) ...<Widget>[
                   if (item.isInheritedPrivate)
@@ -400,31 +455,44 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
                   else
                     ListTile(
                       key: const Key('mobile_action_toggle_private'),
+                      enabled: !isVirtualFolder,
                       minVerticalPadding: 10,
                       leading: Icon(
                         item.hasDirectPrivateMarker
                             ? Icons.lock_open_rounded
                             : Icons.lock_outline_rounded,
                         size: 20,
-                        color: tokens.privacyPrivate,
+                        color: isVirtualFolder
+                            ? tokens.textMuted
+                            : tokens.privacyPrivate,
                       ),
                       title: Text(
                         item.hasDirectPrivateMarker ? '取消私密文件夹' : '设为私密文件夹',
-                        style: BlinkTypography.controlLabel(tokens),
+                        style: BlinkTypography.controlLabel(tokens).copyWith(
+                          color: isVirtualFolder
+                              ? tokens.textMuted
+                              : tokens.textPrimary,
+                        ),
                       ),
                       subtitle: Text(
-                        item.hasDirectPrivateMarker
+                        isVirtualFolder
+                            ? '该文件夹仅含未下载占位文件，请先下载文件后再设置私密标记'
+                            : item.hasDirectPrivateMarker
                             ? '移除本文件夹的私密标记'
                             : '目录内文件将仅限本机隔离，不经云端中继',
                         style: BlinkTypography.metaLabel(
                           tokens,
-                          color: tokens.textSecondary,
+                          color: isVirtualFolder
+                              ? tokens.textMuted
+                              : tokens.textSecondary,
                         ),
                       ),
-                      onTap: () {
-                        Navigator.of(sheetContext).pop();
-                        unawaited(_controller.toggleFolderPrivate(item));
-                      },
+                      onTap: !isVirtualFolder
+                          ? () {
+                              Navigator.of(sheetContext).pop();
+                              unawaited(_controller.toggleFolderPrivate(item));
+                            }
+                          : null,
                     ),
                 ],
                 ListTile(
@@ -502,28 +570,40 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
                 Divider(height: 1, color: tokens.borderHairline),
                 ListTile(
                   key: const Key('mobile_action_delete'),
+                  enabled: canMutatePath,
                   minVerticalPadding: 10,
                   leading: Icon(
                     Icons.delete_outline_rounded,
                     size: 20,
-                    color: tokens.statusErr,
+                    color: canMutatePath ? tokens.statusErr : tokens.textMuted,
                   ),
                   title: Text(
                     '删除',
-                    style: BlinkTypography.controlLabel(tokens)
-                        .copyWith(color: tokens.statusErr),
+                    style: BlinkTypography.controlLabel(tokens).copyWith(
+                      color: canMutatePath
+                          ? tokens.statusErr
+                          : tokens.textMuted,
+                    ),
                   ),
                   subtitle: Text(
-                    item.isPlaceholder ? '删除此未下载文件记录' : '移入回收站，可随时还原',
+                    isDownloading
+                        ? '文件下载中，请等待完成后再删除'
+                        : isVirtualFolder
+                        ? '请进入文件夹逐一删除未下载占位文件'
+                        : item.isPlaceholder
+                        ? '删除此未下载文件记录'
+                        : '移入回收站，可随时还原',
                     style: BlinkTypography.metaLabel(
                       tokens,
                       color: tokens.textMuted,
                     ),
                   ),
-                  onTap: () {
-                    Navigator.of(sheetContext).pop();
-                    unawaited(_controller.deleteItem(item));
-                  },
+                  onTap: canMutatePath
+                      ? () {
+                          Navigator.of(sheetContext).pop();
+                          unawaited(_controller.deleteItem(item));
+                        }
+                      : null,
                 ),
               ],
             ),
@@ -534,6 +614,14 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
   }
 
   Future<void> _promptRenameItem(MobileFileItem item) async {
+    if (item.isFile && item.isDownloading) {
+      widget.workspace.showBanner('文件正在下载中，请等待下载完成后再重命名。', isError: true);
+      return;
+    }
+    if (item.isFolder && item.isVirtualFolder) {
+      widget.workspace.showBanner('该文件夹仅含未下载占位文件，请下载文件后再重命名。', isError: true);
+      return;
+    }
     final tokens = BlinkColorTokens.of(context);
     final isMdFile =
         item.isFile &&
@@ -619,6 +707,14 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
   }
 
   Future<void> _promptMoveItem(MobileFileItem item) async {
+    if (item.isFile && item.isDownloading) {
+      widget.workspace.showBanner('文件正在下载中，请等待下载完成后再移动。', isError: true);
+      return;
+    }
+    if (item.isFolder && item.isVirtualFolder) {
+      widget.workspace.showBanner('该文件夹仅含未下载占位文件，请下载文件后再移动。', isError: true);
+      return;
+    }
     final tokens = BlinkColorTokens.of(context);
     final folders = _controller.listMovableDestinationFolders(item);
 

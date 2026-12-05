@@ -135,6 +135,9 @@ class _ControllableFileSyncTransport implements SyncTransport {
   _ControllableFileSyncTransport({
     required this.remoteEngine,
     required this.remoteVault,
+    this.isRelayTransport = false,
+    this.excludesPrivateOps = false,
+    this.transportId = 'test:file-sync-direct',
   });
 
   final FileSyncEngine remoteEngine;
@@ -142,26 +145,30 @@ class _ControllableFileSyncTransport implements SyncTransport {
 
   BlinkException? nextBlobDownloadError;
   Completer<void>? blobDownloadGate;
+  int checkHealthCalls = 0;
   int blobDownloadCalls = 0;
 
   @override
-  String get transportId => 'test:file-sync-direct';
+  final String transportId;
 
   @override
-  bool get isRelayTransport => false;
+  final bool isRelayTransport;
 
   @override
-  bool get excludesPrivateOps => false;
+  final bool excludesPrivateOps;
 
   @override
-  Future<SyncPeerHealth> checkHealth() async => SyncPeerHealth(
-    protocolVersion: currentFileSyncProtocolVersion,
-    channel: remoteVault.meta.channel,
-    vaultId: remoteVault.meta.vaultId,
-    deviceId: remoteVault.deviceId,
-    deviceName: remoteVault.deviceName,
-    latestSeqId: remoteEngine.getLatestSeqId(),
-  );
+  Future<SyncPeerHealth> checkHealth() async {
+    checkHealthCalls++;
+    return SyncPeerHealth(
+      protocolVersion: currentFileSyncProtocolVersion,
+      channel: remoteVault.meta.channel,
+      vaultId: remoteVault.meta.vaultId,
+      deviceId: remoteVault.deviceId,
+      deviceName: remoteVault.deviceName,
+      latestSeqId: remoteEngine.getLatestSeqId(),
+    );
+  }
 
   @override
   Future<PushOpsResult> pushOps(List<SyncOpEnvelope> ops) async {
@@ -1288,5 +1295,641 @@ void main() {
       expect(state.errorMessage, contains('私密'));
       expect(vault.layout.fileOf('私密照片.png').existsSync(), isFalse);
     });
+
+    testWidgets(
+      'unsynced local large files cannot be evicted (INV-01): hidden in UI and refused by SyncController even after prior sync cycles',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.reset);
+
+        // Phase A: Brand-new unsynced vault with a local large PNG (> 1024B).
+        final fixture = await tester.runAsync(
+          () => _MobileTestFixture.create(
+            fileSyncConfig: const FileSyncConfig(
+              deviceProfile: FileSyncDeviceProfile.mobile,
+              mobileOnDemandThresholdBytes: 1024,
+            ),
+          ),
+        );
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        late VaultFileRecord localLargeRecord;
+        await tester.runAsync(() async {
+          final vault = fixture!.fileVault;
+          await vault.writer.writeBytes(
+            '本地相片.png',
+            _buildValidPngBytes(extraTextBytes: 1800),
+          );
+          await vault.scanAndDerive();
+          localLargeRecord = vault.index.activeByOsRelPath('本地相片.png')!;
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+
+        expect(fixture!.workspace.sync.hasFormat2SyncOccurred, isFalse);
+        expect(
+          fixture.workspace.sync.canEvictLocalCopy(localLargeRecord),
+          isFalse,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: BlinkTheme.day(),
+            home: Scaffold(
+              body: BlinkMobileFilesPage(
+                workspace: fixture.workspace,
+                shareAdapter: fixture.shareAdapter,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Long-press sheet must NOT offer `释放本机副本` on unsynced local file.
+        await tester.longPress(
+          find.byKey(const Key('mobile_file_item_本地相片.png')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('mobile_file_action_sheet')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('mobile_action_evict_local')),
+          findsNothing,
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // Fullscreen `⋯` sheet must also NOT offer `释放本机副本`.
+        await tester.tap(find.byKey(const Key('mobile_file_item_本地相片.png')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('blink_image_viewer')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('mobile_opener_more_button')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('mobile_opener_action_evict')),
+          findsNothing,
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // Direct API call must refuse and preserve the original file on disk.
+        final directUnsyncedRes = await tester.runAsync(
+          () => fixture.workspace.sync.evictLocalCopy(localLargeRecord.fileId),
+        );
+        expect(directUnsyncedRes!.evicted, isFalse);
+        expect(directUnsyncedRes.errorCode, BlinkErrorCode.conflictPreserved);
+        expect(
+          fixture.fileVault.layout.fileOf('本地相片.png').existsSync(),
+          isTrue,
+        );
+
+        // Phase B: Even AFTER a format 2 sync cycle succeeds, a brand-new local
+        // large file that was written locally and NOT pushed must STILL be blocked!
+        final desktopTemp = Directory.systemTemp.createTempSync(
+          'blink_evict_guard_76_',
+        );
+        addTearDown(() {
+          if (desktopTemp.existsSync()) {
+            try {
+              desktopTemp.deleteSync(recursive: true);
+            } catch (_) {}
+          }
+        });
+
+        late FileVault desktopVault;
+        late FileSyncEngine desktopEngine;
+        late VaultFileRecord newLocalOnly;
+        late FileEvictResult postSyncLocalEvict;
+
+        await tester.runAsync(() async {
+          desktopVault = await FileVault.create(
+            FileVaultConfig(
+              vaultDir: desktopTemp,
+              expectedChannel: BlinkChannel.blinkDev,
+              deviceName: 'Desktop-Guard',
+            ),
+          );
+          desktopEngine = FileSyncEngine(vault: desktopVault);
+          await desktopEngine.writeAndRecordFile(
+            osRelPath: '远端笔记.md',
+            bytes: Uint8List.fromList(utf8.encode('# 已同步')),
+          );
+          final transport = _ControllableFileSyncTransport(
+            remoteEngine: desktopEngine,
+            remoteVault: desktopVault,
+          );
+          await fixture.workspace.sync.fileSyncEngine!.syncWithTransport(
+            transport,
+          );
+          expect(fixture.workspace.sync.hasFormat2SyncOccurred, isTrue);
+
+          // Write a brand-new local-only large PNG (never pushed via sync).
+          await fixture.fileVault.writer.writeBytes(
+            '刚拍照片.png',
+            _buildValidPngBytes(extraTextBytes: 1800),
+          );
+          await fixture.fileVault.scanAndDerive();
+          newLocalOnly = fixture.fileVault.index.activeByOsRelPath('刚拍照片.png')!;
+
+          expect(
+            fixture.workspace.sync.canEvictLocalCopy(newLocalOnly),
+            isFalse,
+          );
+          postSyncLocalEvict = await fixture.workspace.sync.evictLocalCopy(
+            newLocalOnly.fileId,
+          );
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await desktopEngine.dispose();
+            await desktopVault.close();
+          });
+        });
+
+        expect(postSyncLocalEvict.evicted, isFalse);
+        expect(postSyncLocalEvict.errorCode, BlinkErrorCode.conflictPreserved);
+        expect(
+          fixture.fileVault.layout.fileOf('刚拍照片.png').existsSync(),
+          isTrue,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test('SyncController blocks #private on-demand download on injected/default relay transports and .blink-private folder fallback with 0 transport calls (INV-03)', () async {
+      final fixture = await _MobileTestFixture.create(
+        fileSyncConfig: const FileSyncConfig(
+          deviceProfile: FileSyncDeviceProfile.mobile,
+          mobileOnDemandThresholdBytes: 1024,
+        ),
+      );
+      addTearDown(fixture.dispose);
+
+      final desktopTemp = Directory.systemTemp.createTempSync(
+        'blink_priv_relay_76_',
+      );
+      addTearDown(() {
+        if (desktopTemp.existsSync()) {
+          try {
+            desktopTemp.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      });
+      final desktopVault = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: desktopTemp,
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      final desktopEngine = FileSyncEngine(vault: desktopVault);
+      addTearDown(() async {
+        await desktopEngine.dispose();
+        await desktopVault.close();
+      });
+
+      final privMarked = await desktopEngine.writeAndRecordFile(
+        osRelPath: '私密/机密图.png',
+        bytes: _buildValidPngBytes(extraTextBytes: 1800),
+        privacyLevel: PrivacyLevel.private,
+        privacySource: FilePrivacySource.folder,
+      );
+      // Also seed a placeholder whose sync privacy starts normal, then local
+      // folder receives `.blink-private` marker to test vault.privacy fallback.
+      final folderFallback = await desktopEngine.writeAndRecordFile(
+        osRelPath: '加密夹/附件.png',
+        bytes: _buildValidPngBytes(extraTextBytes: 1800),
+        privacyLevel: PrivacyLevel.normal,
+      );
+
+      final directTransport = _ControllableFileSyncTransport(
+        remoteEngine: desktopEngine,
+        remoteVault: desktopVault,
+      );
+      await fixture.workspace.sync.fileSyncEngine!.syncWithTransport(
+        directTransport,
+      );
+
+      // Place local `.blink-private` marker in `加密夹/` and refresh privacy index.
+      await fixture.fileVault.privacy.setFolderPrivate('加密夹', isPrivate: true);
+
+      // Relay transport with excludesPrivateOps: false to prove controller
+      // enforces `excludePrivateFromRelay` / `blockPrivateRelay` regardless.
+      final relayTransport = _ControllableFileSyncTransport(
+        remoteEngine: desktopEngine,
+        remoteVault: desktopVault,
+        isRelayTransport: true,
+        excludesPrivateOps: false,
+        transportId: 'test:injected-relay',
+      );
+
+      // 1. Explicit transport parameter on downloadFileContent.
+      final resExplicit = await fixture.workspace.sync.downloadFileContent(
+        privMarked.file.fileId,
+        transport: relayTransport,
+      );
+      expect(resExplicit, isNull);
+      expect(
+        fixture.workspace.sync
+            .fileTransferState(privMarked.file.fileId)
+            .errorCode,
+        BlinkErrorCode.privacyBlocked,
+      );
+      expect(relayTransport.blobDownloadCalls, 0);
+      expect(relayTransport.checkHealthCalls, 0);
+
+      // 2. Attached override / defaultTransport relay.
+      fixture.workspace.sync.attachFileSyncTransportOverride(relayTransport);
+      final resDefault = await fixture.workspace.sync.downloadFileContent(
+        privMarked.file.fileId,
+      );
+      expect(resDefault, isNull);
+      expect(
+        fixture.workspace.sync
+            .fileTransferState(privMarked.file.fileId)
+            .errorCode,
+        BlinkErrorCode.privacyBlocked,
+      );
+      expect(relayTransport.blobDownloadCalls, 0);
+      expect(relayTransport.checkHealthCalls, 0);
+
+      // 3. Local `.blink-private` folder privacy fallback blocks relay too.
+      final resFolderFallback = await fixture.workspace.sync
+          .downloadFileContent(folderFallback.file.fileId);
+      expect(resFolderFallback, isNull);
+      expect(
+        fixture.workspace.sync
+            .fileTransferState(folderFallback.file.fileId)
+            .errorCode,
+        BlinkErrorCode.privacyBlocked,
+      );
+      expect(relayTransport.blobDownloadCalls, 0);
+      expect(relayTransport.checkHealthCalls, 0);
+      expect(
+        fixture.fileVault.layout.fileOf('私密/机密图.png').existsSync(),
+        isFalse,
+      );
+      expect(
+        fixture.fileVault.layout.fileOf('加密夹/附件.png').existsSync(),
+        isFalse,
+      );
+    });
+
+    testWidgets(
+      'virtual placeholder folders and actively downloading files disable destructive/path actions in both list drawer and fullscreen opener',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.reset);
+
+        final desktopTemp = Directory.systemTemp.createTempSync(
+          'blink_virtual_dl_76_',
+        );
+        addTearDown(() {
+          if (desktopTemp.existsSync()) {
+            try {
+              desktopTemp.deleteSync(recursive: true);
+            } catch (_) {}
+          }
+        });
+
+        late FileVault desktopVault;
+        late FileSyncEngine desktopEngine;
+        late _ControllableFileSyncTransport transport;
+        late _MobileTestFixture mobile;
+        late String fileId;
+
+        await tester.runAsync(() async {
+          desktopVault = await FileVault.create(
+            FileVaultConfig(
+              vaultDir: desktopTemp,
+              expectedChannel: BlinkChannel.blinkDev,
+            ),
+          );
+          desktopEngine = FileSyncEngine(vault: desktopVault);
+          final created = await desktopEngine.writeAndRecordFile(
+            osRelPath: '虚拟目录/大片.png',
+            bytes: _buildValidPngBytes(extraTextBytes: 1800),
+          );
+          fileId = created.file.fileId;
+          transport = _ControllableFileSyncTransport(
+            remoteEngine: desktopEngine,
+            remoteVault: desktopVault,
+          );
+          mobile = await _MobileTestFixture.create(
+            fileSyncConfig: const FileSyncConfig(
+              deviceProfile: FileSyncDeviceProfile.mobile,
+              mobileOnDemandThresholdBytes: 1024,
+            ),
+            fileSyncTransport: transport,
+          );
+          await mobile.workspace.sync.fileSyncEngine!.syncWithTransport(
+            transport,
+          );
+          await mobile.workspace.fileWorkspace.refreshAll();
+        });
+
+        addTearDown(() async {
+          final gate = transport.blobDownloadGate;
+          if (gate != null && !gate.isCompleted) {
+            gate.complete();
+          }
+          await tester.runAsync(() async {
+            await mobile.dispose();
+            await desktopEngine.dispose();
+            await desktopVault.close();
+          });
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: BlinkTheme.day(),
+            home: Scaffold(
+              body: BlinkMobileFilesPage(
+                workspace: mobile.workspace,
+                shareAdapter: mobile.shareAdapter,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Long-press virtual folder `虚拟目录` (not present on disk) ->
+        //    rename, move, toggle-private, delete must all be disabled.
+        expect(
+          mobile.fileVault.layout.directoryOf('虚拟目录').existsSync(),
+          isFalse,
+        );
+        await tester.longPress(
+          find.byKey(const Key('mobile_folder_item_虚拟目录')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<ListTile>(find.byKey(const Key('mobile_action_rename')))
+              .enabled,
+          isFalse,
+        );
+        expect(
+          tester
+              .widget<ListTile>(find.byKey(const Key('mobile_action_move')))
+              .enabled,
+          isFalse,
+        );
+        expect(
+          tester
+              .widget<ListTile>(
+                find.byKey(const Key('mobile_action_toggle_private')),
+              )
+              .enabled,
+          isFalse,
+        );
+        expect(
+          tester
+              .widget<ListTile>(find.byKey(const Key('mobile_action_delete')))
+              .enabled,
+          isFalse,
+        );
+        // Dismiss action sheet.
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // 2. Enter `虚拟目录`, arm download gate, tap placeholder file, start download.
+        await tester.tap(find.byKey(const Key('mobile_folder_item_虚拟目录')));
+        await tester.pumpAndSettle();
+
+        transport.blobDownloadGate = Completer<void>();
+        await tester.tap(find.byKey(const Key('mobile_file_item_虚拟目录/大片.png')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('mobile_placeholder_download_button')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(mobile.workspace.sync.isFileDownloading(fileId), isTrue);
+
+        // 2a. Fullscreen `⋯` sheet disables `移入回收站` while downloading.
+        await tester.tap(find.byKey(const Key('mobile_opener_more_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(
+          tester
+              .widget<ListTile>(
+                find.byKey(const Key('mobile_opener_action_trash')),
+              )
+              .enabled,
+          isFalse,
+        );
+        // Dismiss sheet and navigate back to list while download is still in flight.
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.tap(find.byKey(const Key('mobile_opener_back_button')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // 2b. List long-press sheet disables rename, move, delete while downloading.
+        await tester.longPress(
+          find.byKey(const Key('mobile_file_item_虚拟目录/大片.png')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(
+          tester
+              .widget<ListTile>(find.byKey(const Key('mobile_action_rename')))
+              .enabled,
+          isFalse,
+        );
+        expect(
+          tester
+              .widget<ListTile>(find.byKey(const Key('mobile_action_move')))
+              .enabled,
+          isFalse,
+        );
+        expect(
+          tester
+              .widget<ListTile>(find.byKey(const Key('mobile_action_delete')))
+              .enabled,
+          isFalse,
+        );
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        // 2c. Direct SyncController mutation guards also throw conflictPreserved.
+        await expectLater(
+          mobile.workspace.sync.movePlaceholderFile(
+            fileId: fileId,
+            newLogicalRelPath: '虚拟目录/改名.png',
+          ),
+          throwsA(
+            isA<BlinkException>().having(
+              (e) => e.code,
+              'code',
+              BlinkErrorCode.conflictPreserved,
+            ),
+          ),
+        );
+        await expectLater(
+          mobile.workspace.sync.deletePlaceholderFile(fileId),
+          throwsA(
+            isA<BlinkException>().having(
+              (e) => e.code,
+              'code',
+              BlinkErrorCode.conflictPreserved,
+            ),
+          ),
+        );
+
+        // Release gate and wait for download completion cleanly.
+        transport.blobDownloadGate!.complete();
+        await _drainIo(
+          tester,
+          until: () =>
+              mobile.workspace.sync.fileDownloadState(fileId) ==
+              FileDownloadState.downloaded,
+        );
+        expect(
+          mobile.fileVault.layout.fileOf('虚拟目录/大片.png').existsSync(),
+          isTrue,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    test('concurrent attachFileVault and ensureFileVaultAttached preserve latest transport without leaking engines', () async {
+      final fixture = await _MobileTestFixture.create();
+      addTearDown(fixture.dispose);
+
+      final peerTemp = Directory.systemTemp.createTempSync(
+        'blink_concurrent_attach_76_',
+      );
+      addTearDown(() {
+        if (peerTemp.existsSync()) {
+          try {
+            peerTemp.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      });
+      final peerVault = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: peerTemp,
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      final peerEngine = FileSyncEngine(vault: peerVault);
+      addTearDown(() async {
+        await peerEngine.dispose();
+        await peerVault.close();
+      });
+
+      final transportA = _ControllableFileSyncTransport(
+        remoteEngine: peerEngine,
+        remoteVault: peerVault,
+        transportId: 'test:transport-a',
+      );
+      final transportB = _ControllableFileSyncTransport(
+        remoteEngine: peerEngine,
+        remoteVault: peerVault,
+        transportId: 'test:transport-b',
+      );
+
+      final sync = fixture.workspace.sync;
+      final vault = fixture.fileVault;
+
+      // Fire overlapping attaches without awaiting between them.
+      final f1 = sync.attachFileVault(vault, transport: transportA);
+      final f2 = sync.ensureFileVaultAttached(vault);
+      final f3 = sync.attachFileVault(vault, transport: transportB);
+      final f4 = sync.ensureFileVaultAttached(vault);
+      await Future.wait<void>(<Future<void>>[f1, f2, f3, f4]);
+
+      expect(sync.hasOpenFileVault, isTrue);
+      expect(sync.fileSyncEngine, isNotNull);
+      expect(
+        sync.fileSyncEngine!.defaultTransport?.transportId,
+        'test:transport-b',
+      );
+
+      // Detach cleanly via null attach.
+      await sync.attachFileVault(null);
+      expect(sync.hasOpenFileVault, isFalse);
+      expect(sync.fileSyncEngine, isNull);
+    });
+
+    testWidgets(
+      'legacy format 1 vault on < 600px preserves legacy 笔记 (nav_notes) mobile bottom nav tab',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
+        addTearDown(tester.view.reset);
+
+        final tempRoot = Directory.systemTemp.createTempSync(
+          'blink_legacy_m5_76_',
+        );
+        addTearDown(() {
+          if (tempRoot.existsSync()) {
+            try {
+              tempRoot.deleteSync(recursive: true);
+            } catch (_) {}
+          }
+        });
+
+        late DesktopLifecycleController lifecycle;
+        late BlinkWorkspaceController workspace;
+        await tester.runAsync(() async {
+          final dataRoot = Directory(
+            '${tempRoot.path}${Platform.pathSeparator}data',
+          )..createSync(recursive: true);
+          final paths = BlinkPaths(dataRoot: dataRoot);
+          paths.defaultVaultDir.createSync(recursive: true);
+
+          lifecycle = DesktopLifecycleController(
+            buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
+            paths: paths,
+            settingsStore: DesktopSettingsStore(
+              file: paths.desktopSettingsFile,
+            ),
+            windowAdapter: _NoopWindowAdapter(),
+            trayAdapter: _NoopTrayAdapter(),
+          );
+          await lifecycle.initializeStartup(
+            const LaunchOptions(mode: LaunchMode.normal, quiet: true),
+          );
+          workspace = BlinkWorkspaceController(
+            lifecycle: lifecycle,
+            filePicker: const NoopBlinkFilePicker(),
+            enableMirrorExporter: false,
+            preferLegacyFormat1ForNewVault: true,
+            isMobilePlatformOverride: true,
+          );
+          await workspace.initialize();
+        });
+
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await workspace.flushAndCloseForShutdown();
+            workspace.dispose();
+            lifecycle.dispose();
+          });
+        });
+
+        expect(workspace.isLegacyFormat1, isTrue);
+
+        await tester.pumpWidget(
+          BlinkApp(controller: lifecycle, workspaceController: workspace),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('mobile_bottom_nav')), findsOneWidget);
+        expect(find.byKey(const Key('nav_notes')), findsOneWidget);
+        expect(find.byKey(const Key('nav_explorer')), findsNothing);
+        expect(find.text('笔记'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

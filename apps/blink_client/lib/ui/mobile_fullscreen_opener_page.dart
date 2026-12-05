@@ -102,6 +102,10 @@ class _BlinkMobileFullscreenOpenerPageState
     VaultFileRecord record, {
     required bool isPlaceholder,
   }) async {
+    if (widget.workspace.sync.isFileDownloading(record.fileId)) {
+      widget.workspace.showBanner('文件正在下载中，请等待下载完成后再移入回收站。', isError: true);
+      return;
+    }
     try {
       await widget.workspace.flushPendingDrafts();
     } catch (_) {}
@@ -310,21 +314,40 @@ class _BlinkMobileFullscreenOpenerPageState
                 Divider(height: 1, color: tokens.borderHairline),
                 ListTile(
                   key: const Key('mobile_opener_action_trash'),
+                  enabled: !transferState.isDownloading,
                   minVerticalPadding: 10,
                   leading: Icon(
                     Icons.delete_outline_rounded,
                     size: 20,
-                    color: tokens.statusErr,
+                    color: transferState.isDownloading
+                        ? tokens.textMuted
+                        : tokens.statusErr,
                   ),
                   title: Text(
                     '移入回收站',
-                    style: BlinkTypography.controlLabel(tokens)
-                        .copyWith(color: tokens.statusErr),
+                    style: BlinkTypography.controlLabel(tokens).copyWith(
+                      color: transferState.isDownloading
+                          ? tokens.textMuted
+                          : tokens.statusErr,
+                    ),
                   ),
-                  onTap: () {
-                    Navigator.of(sheetContext).pop();
-                    unawaited(_handleTrash(record, isPlaceholder: !isReady));
-                  },
+                  subtitle: transferState.isDownloading
+                      ? Text(
+                          '文件下载完成后可移入回收站',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.textMuted,
+                          ),
+                        )
+                      : null,
+                  onTap: transferState.isDownloading
+                      ? null
+                      : () {
+                          Navigator.of(sheetContext).pop();
+                          unawaited(
+                            _handleTrash(record, isPlaceholder: !isReady),
+                          );
+                        },
                 ),
               ],
             ),

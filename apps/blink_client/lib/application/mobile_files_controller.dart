@@ -67,6 +67,7 @@ class MobileFileItem {
     required this.isPrivate,
     this.hasDirectPrivateMarker = false,
     this.isInheritedPrivate = false,
+    this.isVirtualFolder = false,
     this.fileRecord,
     this.fileKind,
     this.byteSize = 0,
@@ -87,6 +88,10 @@ class MobileFileItem {
 
   /// `true` when this folder inherits privacy from an ancestor folder.
   final bool isInheritedPrivate;
+
+  /// `true` when this folder is synthesized solely from deferred placeholder
+  /// files and does not yet exist as a directory on local disk.
+  final bool isVirtualFolder;
   final VaultFileRecord? fileRecord;
   final VaultFileKind? fileKind;
   final int byteSize;
@@ -481,6 +486,23 @@ class MobileFilesController extends ChangeNotifier {
     final sync = workspace.sync;
     final privatePrefixes = vault.privacy.listPrivateFolderPrefixes();
 
+    // Single-query deferred placeholder & active download lookup (`SPK-FV-02`,
+    // avoids N+1 per-file SQLite queries and full-vault disk `existsSync`).
+    final rawPlaceholders = sync.listPlaceholderFiles();
+    final placeholderIds = <String>{
+      for (final item in rawPlaceholders) item.fileId,
+    };
+    final downloadingIds = sync.downloadingFileIds;
+    FileDownloadState resolveDownloadState(String fileId) {
+      if (downloadingIds.contains(fileId)) {
+        return FileDownloadState.downloading;
+      }
+      if (placeholderIds.contains(fileId)) {
+        return FileDownloadState.placeholder;
+      }
+      return FileDownloadState.downloaded;
+    }
+
     // Load all active indexed files once (includes deferred mobile placeholders).
     final allIndexed = vault.index.activeUnder('');
     final visibleIndexed = <VaultFileRecord>[];
@@ -489,12 +511,7 @@ class MobileFilesController extends ChangeNotifier {
       if (_shouldExcludeIndexedFile(rec.osRelPath, showHidden: showHidden)) {
         continue;
       }
-      final state = sync.fileDownloadState(rec.fileId);
-      final existsOnDisk = vault.layout.fileOf(rec.osRelPath).existsSync();
-      if (!existsOnDisk && state == FileDownloadState.downloaded) {
-        // File vanished from disk and is not a deferred placeholder.
-        continue;
-      }
+      final state = resolveDownloadState(rec.fileId);
       visibleIndexed.add(rec);
       if (state != FileDownloadState.downloaded) {
         placeholderFiles.add(rec);
@@ -532,14 +549,17 @@ class MobileFilesController extends ChangeNotifier {
         final folderDisplay = slash < 0
             ? '根目录'
             : rec.relPath.substring(0, slash);
-        final state = sync.fileDownloadState(rec.fileId);
+        final state = resolveDownloadState(rec.fileId);
         return MobileRecentFileItem(
           record: rec,
           displayName: FileTreeNode.formatDisplayName(baseName, isFile: true),
           folderDisplayPath: folderDisplay,
           isPrivate: privacyMap[rec.fileId]?.isPrivate ?? false,
           downloadState: state,
-          canEvictLocalCopy: sync.canEvictLocalCopy(rec),
+          canEvictLocalCopy:
+              state == FileDownloadState.downloaded &&
+              sync.hasFormat2SyncOccurred &&
+              sync.canEvictLocalCopy(rec),
         );
       }),
     );
@@ -582,6 +602,7 @@ class MobileFilesController extends ChangeNotifier {
         privatePrefixes: privatePrefixes,
         queryLower: trimmedQuery,
         showHidden: showHidden,
+        resolveDownloadState: resolveDownloadState,
       );
     } else if (_activeFilter != MobileFileFilter.all) {
       final matching =
@@ -593,7 +614,13 @@ class MobileFilesController extends ChangeNotifier {
               return cmp != 0 ? cmp : a.canonicalKey.compareTo(b.canonicalKey);
             });
       _entries = List<MobileFileItem>.unmodifiable(
-        matching.map((rec) => _recordToMobileFileItem(rec, privacyMap)),
+        matching.map(
+          (rec) => _recordToMobileFileItem(
+            rec,
+            privacyMap,
+            downloadState: resolveDownloadState(rec.fileId),
+          ),
+        ),
       );
     } else {
       _entries = _buildDirectoryEntries(
@@ -604,6 +631,7 @@ class MobileFilesController extends ChangeNotifier {
         privacyMap: privacyMap,
         privatePrefixes: privatePrefixes,
         showHidden: showHidden,
+        resolveDownloadState: resolveDownloadState,
       );
     }
 
@@ -618,6 +646,7 @@ class MobileFilesController extends ChangeNotifier {
     required Map<String, FilePrivacyState> privacyMap,
     required Set<String> privatePrefixes,
     required bool showHidden,
+    required FileDownloadState Function(String fileId) resolveDownloadState,
   }) {
     final foldersByKey = <String, MobileFileItem>{};
     final filesByKey = <String, MobileFileItem>{};
@@ -688,7 +717,11 @@ class MobileFilesController extends ChangeNotifier {
         } else if (entity is File) {
           final rec = indexedByOsRel[childRel];
           if (rec != null) {
-            filesByKey[key] = _recordToMobileFileItem(rec, privacyMap);
+            filesByKey[key] = _recordToMobileFileItem(
+              rec,
+              privacyMap,
+              downloadState: resolveDownloadState(rec.fileId),
+            );
           } else {
             final ext = vaultFileExtension(childRel);
             final kind = VaultFileKind.fromExtension(ext);
@@ -732,7 +765,11 @@ class MobileFilesController extends ChangeNotifier {
         final key = canonicalKey(toLogicalRelPath(rec.osRelPath));
         filesByKey.putIfAbsent(
           key,
-          () => _recordToMobileFileItem(rec, privacyMap),
+          () => _recordToMobileFileItem(
+            rec,
+            privacyMap,
+            downloadState: resolveDownloadState(rec.fileId),
+          ),
         );
       } else {
         // Virtual parent folder containing deeper placeholder file(s).
@@ -763,6 +800,7 @@ class MobileFilesController extends ChangeNotifier {
             isPrivate: isPriv,
             hasDirectPrivateMarker: false,
             isInheritedPrivate: isPriv,
+            isVirtualFolder: true,
             mtimeMs: rec.mtimeMs,
           );
         }
@@ -795,6 +833,7 @@ class MobileFilesController extends ChangeNotifier {
     required Set<String> privatePrefixes,
     required String queryLower,
     required bool showHidden,
+    required FileDownloadState Function(String fileId) resolveDownloadState,
   }) {
     final matchingFolders = <MobileFileItem>[];
     if (_activeFilter == MobileFileFilter.all) {
@@ -809,8 +848,10 @@ class MobileFilesController extends ChangeNotifier {
             !folderRel.toLowerCase().contains(queryLower)) {
           continue;
         }
-        final hasDirect = workspace.fileWorkspace.explorer
-            .hasDirectPrivateMarker(folderRel);
+        final isVirtual = !vault.layout.directoryOf(folderRel).existsSync();
+        final hasDirect =
+            !isVirtual &&
+            workspace.fileWorkspace.explorer.hasDirectPrivateMarker(folderRel);
         final isPriv =
             hasDirect ||
             _isDirPrivate(vault, folderRel, privatePrefixes: privatePrefixes);
@@ -824,6 +865,7 @@ class MobileFilesController extends ChangeNotifier {
             isPrivate: isPriv,
             hasDirectPrivateMarker: hasDirect,
             isInheritedPrivate: isPriv && !hasDirect,
+            isVirtualFolder: isVirtual,
           ),
         );
       }
@@ -848,7 +890,13 @@ class MobileFilesController extends ChangeNotifier {
           (rec.title?.toLowerCase().contains(queryLower) ?? false);
       final matchesBody = _ftsSearchHitIds.contains(rec.fileId);
       if (matchesName || matchesBody) {
-        matchingFiles.add(_recordToMobileFileItem(rec, privacyMap));
+        matchingFiles.add(
+          _recordToMobileFileItem(
+            rec,
+            privacyMap,
+            downloadState: resolveDownloadState(rec.fileId),
+          ),
+        );
       }
     }
     matchingFiles.sort((a, b) {
@@ -867,11 +915,17 @@ class MobileFilesController extends ChangeNotifier {
 
   MobileFileItem _recordToMobileFileItem(
     VaultFileRecord rec,
-    Map<String, FilePrivacyState> privacyMap,
-  ) {
+    Map<String, FilePrivacyState> privacyMap, {
+    FileDownloadState? downloadState,
+  }) {
     final baseName = pathBasename(rec.osRelPath);
     final parent = FileWorkspaceController.parentFolderOf(rec.osRelPath);
-    final downloadState = workspace.sync.fileDownloadState(rec.fileId);
+    final effectiveState =
+        downloadState ?? workspace.sync.fileDownloadState(rec.fileId);
+    final canEvict =
+        effectiveState == FileDownloadState.downloaded &&
+        workspace.sync.hasFormat2SyncOccurred &&
+        workspace.sync.canEvictLocalCopy(rec);
     return MobileFileItem(
       osRelPath: rec.osRelPath,
       parentOsRelPath: parent,
@@ -883,8 +937,8 @@ class MobileFilesController extends ChangeNotifier {
       fileKind: rec.kind,
       byteSize: rec.byteSize,
       mtimeMs: rec.mtimeMs,
-      downloadState: downloadState,
-      canEvictLocalCopy: workspace.sync.canEvictLocalCopy(rec),
+      downloadState: effectiveState,
+      canEvictLocalCopy: canEvict,
     );
   }
 
@@ -967,6 +1021,14 @@ class MobileFilesController extends ChangeNotifier {
       workspace.showBanner('嵌套数据文件夹受保护，无法在当前视图中删除。', isError: true);
       return false;
     }
+    if (item.isFile && item.isDownloading) {
+      workspace.showBanner('该文件正在下载中，请等待下载完成后再删除。', isError: true);
+      return false;
+    }
+    if (item.isFolder && item.isVirtualFolder) {
+      workspace.showBanner('该目录仅包含尚未下载的文件，请进入目录操作具体文件。', isError: true);
+      return false;
+    }
     if (item.isFile && item.isPlaceholder && item.fileRecord != null) {
       try {
         final deleted = await workspace.sync.deletePlaceholderFile(
@@ -992,7 +1054,7 @@ class MobileFilesController extends ChangeNotifier {
     MobileFileItem item,
     String toOsRelPath,
   ) async {
-    if (!item.isFile || item.fileRecord == null) {
+    if (!item.isFile || item.fileRecord == null || item.isDownloading) {
       return false;
     }
     try {
@@ -1017,6 +1079,10 @@ class MobileFilesController extends ChangeNotifier {
 
   Future<void> toggleFolderPrivate(MobileFileItem item) async {
     if (!item.isFolder) {
+      return;
+    }
+    if (item.isVirtualFolder) {
+      workspace.showBanner('该目录尚无本机实体文件夹，请先下载目录内文件后再设置私密。', isError: true);
       return;
     }
     if (item.isInheritedPrivate) {
