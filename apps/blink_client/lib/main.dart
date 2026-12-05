@@ -111,10 +111,13 @@ Future<void> main(List<String> args) async {
     },
     deferredExitDelay: const Duration(milliseconds: 80),
     onBeforeExit: () async {
-      await pipeServer?.stop();
-      pipeServer = null;
-      singleInstanceLock?.release();
-      singleInstanceLock = null;
+      try {
+        await pipeServer?.stop();
+      } finally {
+        pipeServer = null;
+        singleInstanceLock?.release();
+        singleInstanceLock = null;
+      }
     },
     exitProcess: exit,
   );

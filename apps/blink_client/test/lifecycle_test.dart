@@ -139,6 +139,14 @@ class _FakeChromeWindowAdapter extends _FakeWindowAdapter
   }
 }
 
+class _ThrowingDestroyWindowAdapter extends _FakeWindowAdapter {
+  @override
+  Future<void> destroy() async {
+    destroyCalls++;
+    throw StateError('simulated window destroy failure');
+  }
+}
+
 class _FakeTrayAdapter implements DesktopTrayAdapter {
   bool initSucceeds = true;
   int initCalls = 0;
@@ -501,6 +509,34 @@ void main() {
         expect(controller.lastShutdownPersistenceError, isA<StateError>());
       },
     );
+
+    test('onBeforeExit and window destroy errors never strand shutdown before exitProcess', () async {
+      final failingWindow = _ThrowingDestroyWindowAdapter();
+      final controller = DesktopLifecycleController(
+        buildInfo: buildInfo,
+        paths: paths,
+        settingsStore: store,
+        windowAdapter: failingWindow,
+        trayAdapter: tray,
+        onBeforeExit: () async {
+          throw StateError('simulated pipe stop failure');
+        },
+        exitProcess: exitCodes.add,
+        nowUtc: () => fixedUtc,
+      );
+      await controller.initializeStartup(
+        const LaunchOptions(mode: LaunchMode.background, quiet: false),
+      );
+
+      final ok = await controller.performShutdown(ExitReason.trayQuit);
+
+      expect(ok, isTrue);
+      expect(exitCodes, const <int>[0]);
+      expect(tray.destroyCalls, 1);
+      expect(failingWindow.destroyCalls, 1);
+      expect(paths.lifecycleFile.existsSync(), isTrue);
+      expect(controller.lastShutdownPersistenceError, isA<StateError>());
+    });
 
     test('immersive window chrome delegates drag, minimize, maximize, snap bounds, and close policy', () async {
       final chromeWindow = _FakeChromeWindowAdapter();
