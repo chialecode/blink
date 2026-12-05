@@ -360,7 +360,6 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     if (node.isNestedVault) {
       return;
     }
-    final tokens = BlinkColorTokens.of(context);
     final isMdFile =
         node.isFile &&
         node.name.toLowerCase().endsWith('.md') &&
@@ -368,75 +367,40 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     final initialText = isMdFile
         ? node.name.substring(0, node.name.length - 3)
         : node.name;
-    final controller = TextEditingController(text: initialText);
-    try {
-      final rawNewName = await showDialog<String>(
-        context: context,
-        builder: (dialogContext) {
-          return AlertDialog(
-            key: const Key('rename_node_dialog'),
-            backgroundColor: tokens.canvas,
-            surfaceTintColor: Colors.transparent,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(color: tokens.borderHairline, width: 1),
-            ),
-            title: Text(
-              node.isFolder ? '重命名文件夹' : '重命名文件',
-              style: BlinkTypography.sectionHeading(tokens),
-            ),
-            content: TextField(
-              key: const Key('rename_node_input'),
-              controller: controller,
-              autofocus: true,
-              decoration: InputDecoration(
-                hintText: '输入新名称',
-                suffixText: isMdFile ? '.md' : null,
-                isDense: true,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
-            ),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                key: const Key('rename_node_confirm_button'),
-                onPressed: () =>
-                    Navigator.of(dialogContext).pop(controller.text),
-                child: const Text('确定'),
-              ),
-            ],
-          );
-        },
-      );
-      if (rawNewName == null || rawNewName.trim().isEmpty || !mounted) {
-        return;
-      }
-      var finalName = sanitizeFileName(rawNewName.trim(), fallback: node.name);
-      if (isMdFile && !finalName.toLowerCase().endsWith('.md')) {
-        finalName = '$finalName.md';
-      }
-      if (finalName == node.name) {
-        return;
-      }
-      final destRel = node.parentOsRelPath.isEmpty
-          ? finalName
-          : '${node.parentOsRelPath}/$finalName';
-      await promptAndExecuteFileMove(
-        context: context,
-        fileWorkspace: _fileWorkspace,
-        fromOsRelPath: node.osRelPath,
-        toOsRelPath: destRel,
-        onBeforeMutate: widget.workspace.flushPendingDrafts,
-      );
-    } finally {
-      controller.dispose();
+    final caseInsensitive = _fileWorkspace.vault?.config.caseInsensitive;
+    final isFolderNoteFile =
+        node.isFile &&
+        isFolderNotePath(node.osRelPath, caseInsensitive: caseInsensitive);
+    final rawNewName = await showDialog<String>(
+      context: context,
+      builder: (_) => _RenameNodeDialog(
+        node: node,
+        initialText: initialText,
+        isMdFile: isMdFile,
+        isFolderNoteFile: isFolderNoteFile,
+        caseInsensitive: caseInsensitive,
+      ),
+    );
+    if (rawNewName == null || rawNewName.trim().isEmpty || !mounted) {
+      return;
     }
+    var finalName = sanitizeFileName(rawNewName.trim(), fallback: node.name);
+    if (isMdFile && !finalName.toLowerCase().endsWith('.md')) {
+      finalName = '$finalName.md';
+    }
+    if (finalName == node.name) {
+      return;
+    }
+    final destRel = node.parentOsRelPath.isEmpty
+        ? finalName
+        : '${node.parentOsRelPath}/$finalName';
+    await promptAndExecuteFileMove(
+      context: context,
+      fileWorkspace: _fileWorkspace,
+      fromOsRelPath: node.osRelPath,
+      toOsRelPath: destRel,
+      onBeforeMutate: widget.workspace.flushPendingDrafts,
+    );
   }
 
   Future<void> _promptMoveNode(FileTreeNode node) async {
@@ -557,6 +521,18 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
 
     final items = <PopupMenuEntry<String>>[
       if (node.isFolder) ...<PopupMenuEntry<String>>[
+        if (node.hasFolderNote)
+          const PopupMenuItem<String>(
+            key: Key('tree_ctx_open_folder_note'),
+            value: 'open_folder_note',
+            child: Text('打开文件夹笔记'),
+          )
+        else
+          const PopupMenuItem<String>(
+            key: Key('tree_ctx_create_folder_note'),
+            value: 'create_folder_note',
+            child: Text('创建文件夹笔记'),
+          ),
         const PopupMenuItem<String>(
           key: Key('tree_ctx_new_note'),
           value: 'new_note',
@@ -678,6 +654,18 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     }
 
     switch (action) {
+      case 'open_folder_note':
+        await _openFolderNoteRow(node);
+      case 'create_folder_note':
+        try {
+          await widget.workspace.flushPendingDrafts();
+        } catch (_) {}
+        final created = await _fileWorkspace.createOrOpenFolderNote(
+          node.osRelPath,
+        );
+        if (created != null) {
+          widget.onItemSelected?.call();
+        }
       case 'new_note':
         try {
           await widget.workspace.flushPendingDrafts();
@@ -717,14 +705,38 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     }
   }
 
+  Future<void> _openFolderNoteRow(FileTreeNode node) async {
+    final folderNotePath = node.folderNoteOsRelPath;
+    if (folderNotePath == null) {
+      _explorer.selectPath(node.osRelPath);
+      _explorer.toggleFolder(node.osRelPath);
+      return;
+    }
+    _explorer.selectPath(node.osRelPath);
+    _explorer.expandFolder(node.osRelPath);
+    try {
+      await widget.workspace.flushPendingDrafts();
+    } catch (_) {}
+    await _fileWorkspace.openFileByPath(
+      folderNotePath,
+      activate: true,
+      revealInTree: false,
+    );
+    widget.onItemSelected?.call();
+  }
+
   Future<void> _openFileNode(FileTreeNode node) async {
     if (node.isNestedVault) {
       widget.workspace.showBanner('该子目录包含独立的 vault.json，已按隔离规则跳过。');
       return;
     }
     if (node.isFolder) {
-      _explorer.selectPath(node.osRelPath);
-      _explorer.toggleFolder(node.osRelPath);
+      if (node.hasFolderNote) {
+        await _openFolderNoteRow(node);
+      } else {
+        _explorer.selectPath(node.osRelPath);
+        _explorer.toggleFolder(node.osRelPath);
+      }
       return;
     }
     try {
@@ -1091,8 +1103,17 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     BlinkColorTokens tokens,
     FileTreeNode node,
   ) {
+    final isActiveFolderNote =
+        node.hasFolderNote &&
+        _explorer.activeFilePath != null &&
+        isFolderNoteOf(
+          node.osRelPath,
+          _explorer.activeFilePath!,
+          caseInsensitive: _fileWorkspace.vault?.config.caseInsensitive,
+        );
     final isActiveFile =
-        node.isFile && _explorer.activeFilePath == node.osRelPath;
+        (node.isFile && _explorer.activeFilePath == node.osRelPath) ||
+        isActiveFolderNote;
     final isSelected = _explorer.selectedPath == node.osRelPath;
     final isDropHover = _hoveredDropTargetPath == node.osRelPath;
 
@@ -1117,6 +1138,21 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
             node.fileKind ?? VaultFileKind.other,
             fileName: node.name,
           );
+
+    final TextStyle labelStyle = BlinkTypography.controlLabel(tokens).copyWith(
+      fontSize: 13,
+      color: fg,
+      fontWeight: (isActiveFile || node.hasFolderNote)
+          ? FontWeight.w500
+          : FontWeight.w400,
+      decoration: node.hasFolderNote
+          ? TextDecoration.underline
+          : TextDecoration.none,
+      decorationColor: isActiveFolderNote
+          ? tokens.accentPrimary
+          : tokens.textSecondary.withValues(alpha: 0.55),
+      decorationThickness: 1.0,
+    );
 
     Widget rowContent = GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -1143,19 +1179,34 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         ),
         child: Row(
           children: <Widget>[
-            SizedBox(
-              width: 16,
-              height: 16,
-              child: node.isFolder
-                  ? Icon(
-                      node.isExpanded
-                          ? Icons.keyboard_arrow_down_rounded
-                          : Icons.keyboard_arrow_right_rounded,
-                      size: 15,
-                      color: tokens.textMuted,
-                    )
-                  : null,
-            ),
+            if (node.isFolder)
+              MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  key: Key('file_tree_folder_chevron_${node.osRelPath}'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    _treeFocusNode.requestFocus();
+                    _explorer.selectPath(node.osRelPath);
+                    _explorer.toggleFolder(node.osRelPath);
+                  },
+                  child: SizedBox(
+                    width: 18,
+                    height: kFileTreeRowExtent,
+                    child: Center(
+                      child: Icon(
+                        node.isExpanded
+                            ? Icons.keyboard_arrow_down_rounded
+                            : Icons.keyboard_arrow_right_rounded,
+                        size: 15,
+                        color: tokens.textMuted,
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else
+              const SizedBox(width: 18, height: 16),
             const SizedBox(width: 2),
             Icon(
               iconData,
@@ -1168,16 +1219,23 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
             ),
             const SizedBox(width: 6),
             Expanded(
-              child: Text(
-                node.displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: BlinkTypography.controlLabel(tokens).copyWith(
-                  fontSize: 13,
-                  color: fg,
-                  fontWeight: isActiveFile ? FontWeight.w500 : FontWeight.w400,
-                ),
-              ),
+              child: node.hasFolderNote
+                  ? MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: Text(
+                        node.displayName,
+                        key: Key('file_tree_folder_name_${node.osRelPath}'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: labelStyle,
+                      ),
+                    )
+                  : Text(
+                      node.displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: labelStyle,
+                    ),
             ),
             if (node.isPrivate) ...<Widget>[
               const SizedBox(width: 4),
@@ -1370,6 +1428,148 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
               ],
             ),
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _RenameNodeDialog extends StatefulWidget {
+  const _RenameNodeDialog({
+    required this.node,
+    required this.initialText,
+    required this.isMdFile,
+    required this.isFolderNoteFile,
+    required this.caseInsensitive,
+  });
+
+  final FileTreeNode node;
+  final String initialText;
+  final bool isMdFile;
+  final bool isFolderNoteFile;
+  final bool? caseInsensitive;
+
+  @override
+  State<_RenameNodeDialog> createState() => _RenameNodeDialogState();
+}
+
+class _RenameNodeDialogState extends State<_RenameNodeDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialText,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+    final node = widget.node;
+
+    return AlertDialog(
+      key: const Key('rename_node_dialog'),
+      backgroundColor: tokens.canvas,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: tokens.borderHairline, width: 1),
+      ),
+      title: Text(
+        node.isFolder ? '重命名文件夹' : '重命名文件',
+        style: BlinkTypography.sectionHeading(tokens),
+      ),
+      content: ValueListenableBuilder<TextEditingValue>(
+        valueListenable: _controller,
+        builder: (context, value, _) {
+          var breaksFolderNote = false;
+          final trimmed = value.text.trim();
+          if (widget.isFolderNoteFile && trimmed.isNotEmpty) {
+            var candidateName = sanitizeFileName(trimmed, fallback: node.name);
+            if (widget.isMdFile &&
+                !candidateName.toLowerCase().endsWith('.md')) {
+              candidateName = '$candidateName.md';
+            }
+            final candidateDest = node.parentOsRelPath.isEmpty
+                ? candidateName
+                : '${node.parentOsRelPath}/$candidateName';
+            breaksFolderNote = doesRenameBreakFolderNote(
+              fromOsRelPath: node.osRelPath,
+              toOsRelPath: candidateDest,
+              caseInsensitive: widget.caseInsensitive,
+            );
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              TextField(
+                key: const Key('rename_node_input'),
+                controller: _controller,
+                autofocus: true,
+                decoration: InputDecoration(
+                  hintText: '输入新名称',
+                  suffixText: widget.isMdFile ? '.md' : null,
+                  isDense: true,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                onSubmitted: (submitted) =>
+                    Navigator.of(context).pop(submitted),
+              ),
+              if (breaksFolderNote) ...<Widget>[
+                const SizedBox(height: 10),
+                Container(
+                  key: const Key('rename_folder_note_warning'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: tokens.statusWarnSubtle,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: tokens.statusWarn.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        size: 16,
+                        color: tokens.statusWarn,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '改名后将不再作为文件夹笔记',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.statusWarn,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          );
+        },
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('rename_node_confirm_button'),
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: const Text('确定'),
         ),
       ],
     );

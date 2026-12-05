@@ -68,6 +68,7 @@ class MobileFileItem {
     this.hasDirectPrivateMarker = false,
     this.isInheritedPrivate = false,
     this.isVirtualFolder = false,
+    this.folderNoteOsRelPath,
     this.fileRecord,
     this.fileKind,
     this.byteSize = 0,
@@ -92,6 +93,10 @@ class MobileFileItem {
   /// `true` when this folder is synthesized solely from deferred placeholder
   /// files and does not yet exist as a directory on local disk.
   final bool isVirtualFolder;
+
+  /// Direct same-name folder note path (`X/X.md`) when this row is a folder
+  /// carrying a folder note, or `null` otherwise.
+  final String? folderNoteOsRelPath;
   final VaultFileRecord? fileRecord;
   final VaultFileKind? fileKind;
   final int byteSize;
@@ -102,6 +107,7 @@ class MobileFileItem {
   bool get isFolder => itemKind == MobileFileItemKind.folder;
   bool get isFile => itemKind == MobileFileItemKind.file;
   bool get isNestedVault => itemKind == MobileFileItemKind.nestedVault;
+  bool get hasFolderNote => isFolder && folderNoteOsRelPath != null;
   bool get isPlaceholder => downloadState == FileDownloadState.placeholder;
   bool get isDownloading => downloadState == FileDownloadState.downloading;
   bool get isDownloaded => downloadState == FileDownloadState.downloaded;
@@ -307,6 +313,7 @@ class MobileFilesController extends ChangeNotifier {
   String _searchQuery = '';
 
   List<MobileFileItem> _entries = const <MobileFileItem>[];
+  MobileFileItem? _currentFolderNote;
   List<MobileRecentFileItem> _recentEdited = const <MobileRecentFileItem>[];
   Map<MobileFileFilter, int> _filterCounts = const <MobileFileFilter, int>{
     MobileFileFilter.all: 0,
@@ -324,6 +331,7 @@ class MobileFilesController extends ChangeNotifier {
   MobileFileFilter get activeFilter => _activeFilter;
   String get searchQuery => _searchQuery;
   List<MobileFileItem> get entries => _entries;
+  MobileFileItem? get currentFolderNote => _currentFolderNote;
   List<MobileRecentFileItem> get recentEdited => _recentEdited;
 
   int countForFilter(MobileFileFilter filter) => _filterCounts[filter] ?? 0;
@@ -471,6 +479,7 @@ class MobileFilesController extends ChangeNotifier {
     final vault = workspace.fileVault;
     if (vault == null || !vault.isOpen) {
       _entries = const <MobileFileItem>[];
+      _currentFolderNote = null;
       _recentEdited = const <MobileRecentFileItem>[];
       _filterCounts = const <MobileFileFilter, int>{
         MobileFileFilter.all: 0,
@@ -593,6 +602,7 @@ class MobileFilesController extends ChangeNotifier {
     );
 
     // 3. Build visible rows according to search query & active filter.
+    _currentFolderNote = null;
     final trimmedQuery = _searchQuery.trim().toLowerCase();
     if (trimmedQuery.isNotEmpty) {
       _entries = _buildSearchEntries(
@@ -623,7 +633,7 @@ class MobileFilesController extends ChangeNotifier {
         ),
       );
     } else {
-      _entries = _buildDirectoryEntries(
+      final rawEntries = _buildDirectoryEntries(
         vault: vault,
         folderOsRelPath: _currentFolder,
         visibleIndexed: visibleIndexed,
@@ -633,6 +643,44 @@ class MobileFilesController extends ChangeNotifier {
         showHidden: showHidden,
         resolveDownloadState: resolveDownloadState,
       );
+      if (_currentFolder.isNotEmpty) {
+        final caseInsensitive = vault.config.caseInsensitive;
+        final folderNoteCandidates = rawEntries
+            .where(
+              (item) =>
+                  item.isFile &&
+                  isFolderNoteOf(
+                    _currentFolder,
+                    item.osRelPath,
+                    caseInsensitive: caseInsensitive,
+                  ),
+            )
+            .toList(growable: false);
+        if (folderNoteCandidates.isNotEmpty) {
+          final expectedNameNfc = toNfc('${pathBasename(_currentFolder)}.md');
+          MobileFileItem selectedNote = folderNoteCandidates.first;
+          for (final candidate in folderNoteCandidates) {
+            if (toNfc(candidate.name) == expectedNameNfc) {
+              selectedNote = candidate;
+              break;
+            }
+          }
+          _currentFolderNote = selectedNote;
+          if (!workspace.lifecycle.settings.showFolderNotesInTree) {
+            _entries = List<MobileFileItem>.unmodifiable(
+              rawEntries.where(
+                (item) => item.osRelPath != selectedNote.osRelPath,
+              ),
+            );
+          } else {
+            _entries = rawEntries;
+          }
+        } else {
+          _entries = rawEntries;
+        }
+      } else {
+        _entries = rawEntries;
+      }
     }
 
     _safeNotify();
@@ -701,6 +749,23 @@ class MobileFilesController extends ChangeNotifier {
                     childRel,
                     privatePrefixes: privatePrefixes,
                   ));
+          String? folderNoteRel;
+          if (!isNested) {
+            folderNoteRel = vault.repository
+                .findFolderNote(childRel)
+                ?.osRelPath;
+            if (folderNoteRel == null) {
+              final expectedRel = folderNotePathForFolder(childRel);
+              if (expectedRel != null &&
+                  FileSystemEntity.typeSync(
+                        vault.layout.absolutePathOf(expectedRel),
+                        followLinks: false,
+                      ) ==
+                      FileSystemEntityType.file) {
+                folderNoteRel = expectedRel;
+              }
+            }
+          }
           foldersByKey[key] = MobileFileItem(
             osRelPath: childRel,
             parentOsRelPath: folderOsRelPath,
@@ -712,6 +777,7 @@ class MobileFilesController extends ChangeNotifier {
             isPrivate: isPriv,
             hasDirectPrivateMarker: hasDirect,
             isInheritedPrivate: isPriv && !hasDirect,
+            folderNoteOsRelPath: folderNoteRel,
             mtimeMs: stat.modified.millisecondsSinceEpoch,
           );
         } else if (entity is File) {
@@ -1014,6 +1080,19 @@ class MobileFilesController extends ChangeNotifier {
     );
     reload();
     return created;
+  }
+
+  /// Creates (with `# <folderName>`) or opens the same-name folder note of
+  /// [folderOsRelPath] and returns its [VaultFileRecord].
+  Future<VaultFileRecord?> createOrOpenFolderNote(
+    String folderOsRelPath,
+  ) async {
+    final record = await workspace.fileWorkspace.createOrOpenFolderNote(
+      folderOsRelPath,
+      openInTab: false,
+    );
+    reload();
+    return record;
   }
 
   Future<bool> deleteItem(MobileFileItem item) async {

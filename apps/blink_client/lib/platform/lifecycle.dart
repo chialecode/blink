@@ -361,6 +361,7 @@ class DesktopLifecycleController extends ChangeNotifier {
     AttachmentPlacement? attachmentPlacement,
     MarkdownLinkStyle? attachmentLinkStyle,
     bool? showHiddenFiles,
+    bool? showFolderNotesInTree,
   }) {
     String? validatedBlinks;
     if (blinksFolder != null) {
@@ -405,6 +406,7 @@ class DesktopLifecycleController extends ChangeNotifier {
       attachmentPlacement: attachmentPlacement,
       attachmentLinkStyle: attachmentLinkStyle,
       showHiddenFiles: showHiddenFiles,
+      showFolderNotesInTree: showFolderNotesInTree,
     );
     if (updated == _settings) {
       return null;

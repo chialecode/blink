@@ -1762,6 +1762,22 @@ class _FilesAndFoldersSettingsSectionState
               lifecycle.updateFileFolderSettings(showHiddenFiles: value);
             },
           ),
+          SwitchListTile(
+            key: const Key('settings_show_folder_notes_switch'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(
+              '在文件树子项中显示文件夹笔记',
+              style: BlinkTypography.controlLabel(tokens),
+            ),
+            subtitle: Text(
+              '关闭时与文件夹同名的 Markdown 文件默认作为文件夹名称入口折叠隐藏，开启后同时在文件夹子项中显示',
+              style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+            ),
+            value: settings.showFolderNotesInTree,
+            onChanged: (value) {
+              lifecycle.updateFileFolderSettings(showFolderNotesInTree: value);
+            },
+          ),
           const SizedBox(height: 14),
           Divider(height: 1, color: tokens.borderHairline),
           const SizedBox(height: 16),

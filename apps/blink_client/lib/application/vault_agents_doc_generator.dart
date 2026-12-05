@@ -54,6 +54,8 @@ abstract final class VaultAgentsDocGenerator {
   - 每条小记对应一个独立 `.md` 文件，按创建时间自动归档到对应年/月目录；不要随意打乱小记的时间归档目录结构。
 - **新笔记默认位置（Notes）**：`$notesDir/`
   - 新建长笔记默认存放在 `$notesDir/`，用户也可在数据文件夹任意位置自建主题子文件夹。
+- **文件夹笔记（Folder Notes）**：`<文件夹>/<同名>.md`
+  - 非根目录文件夹内与该文件夹同名的直属 `.md` 文件（例如 `读书/读书.md`）会被 BLINK 识别为该文件夹的导航页；重命名文件夹时请注意保持同名，根目录文件以及 `README.md`、`index.md` 均按普通笔记处理。
 - **附件存放位置（Attachments）**：$attachmentRule
   - 保留有意义的原文件名；避免在文件名中使用 `<>:"/\\|?*`、结尾点号/空格或 Windows 保留设备名。
 

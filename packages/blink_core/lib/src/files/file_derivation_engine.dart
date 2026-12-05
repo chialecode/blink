@@ -11,6 +11,7 @@ import 'file_vault_layout.dart';
 import 'file_vault_models.dart';
 import 'file_vault_schema.dart';
 import 'file_vault_search.dart';
+import 'folder_notes.dart';
 import 'path_rules.dart' as rules;
 import 'vault_file_index.dart';
 
@@ -67,6 +68,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     required this.links,
     required this.search,
     required this._resetSearchIndex,
+    this._caseInsensitive,
   });
 
   final FileVaultLayout layout;
@@ -78,6 +80,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
   final FileLinkService links;
   final FileVaultSearchService search;
   final Future<void> Function() _resetSearchIndex;
+  final bool? _caseInsensitive;
 
   @override
   Future<DerivationReport> deriveFile(
@@ -163,6 +166,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     final postSnapshot = links.buildLookupSnapshot();
     final reviewEvents = <PrivacyReviewEvent>[];
     final moveNotices = <ExternalMoveLinkNotice>[];
+    final folderNoteMismatches = <ExternalFolderNoteMismatch>[];
     var derivedCount = 0;
     var removedCount = 0;
 
@@ -197,6 +201,15 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
       );
       if (notice != null) {
         moveNotices.add(notice);
+      }
+      if (postSnapshot.byFileId.containsKey(move.fileId)) {
+        final mismatch = detectExternalFolderNoteMismatch(
+          move,
+          caseInsensitive: _caseInsensitive,
+        );
+        if (mismatch != null) {
+          folderNoteMismatches.add(mismatch);
+        }
       }
     }
 
@@ -336,6 +349,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
       removedFiles: removedCount,
       privacyReviewEvents: reviewEvents,
       externalMoveNotices: moveNotices,
+      externalFolderNoteMismatches: folderNoteMismatches,
     );
   }
 

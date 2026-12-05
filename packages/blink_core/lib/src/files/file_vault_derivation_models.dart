@@ -4,6 +4,7 @@ import '../bfm/bfm_engine.dart';
 import '../errors/blink_error.dart';
 import '../models/blink_models.dart';
 import 'file_vault_models.dart';
+import 'folder_notes.dart';
 import 'path_rules.dart' as rules;
 
 /// Where pasted or dropped note attachments are stored (`docs/design/file-vault.md` §5).
@@ -397,6 +398,30 @@ final class PlannedFileMove {
   final String newRelPath;
 }
 
+/// A companion file rename executed atomically within the same batch as an
+/// enclosing folder rename (e.g. renaming `Y/X.md` -> `Y/Y.md` when folder
+/// `X/` is renamed to `Y/`).
+@immutable
+final class CompanionFileRename {
+  const CompanionFileRename({
+    required this.fileId,
+    required this.oldOsRelPath,
+    required this.intermediateOsRelPath,
+    required this.finalOsRelPath,
+  });
+
+  final String fileId;
+
+  /// Path before the folder rename (`X/X.md`).
+  final String oldOsRelPath;
+
+  /// Path immediately after the enclosing folder rename (`Y/X.md`).
+  final String intermediateOsRelPath;
+
+  /// Final path after the companion rename (`Y/Y.md`).
+  final String finalOsRelPath;
+}
+
 /// Precomputed plan for an in-app rename or move (before touching disk).
 @immutable
 final class RenameMovePlan {
@@ -406,14 +431,19 @@ final class RenameMovePlan {
     required this.isDirectory,
     required List<PlannedFileMove> movedFiles,
     required List<PlannedLinkRewrite> rewrites,
+    List<CompanionFileRename> companionRenames = const <CompanionFileRename>[],
   }) : movedFiles = List<PlannedFileMove>.unmodifiable(movedFiles),
-       rewrites = List<PlannedLinkRewrite>.unmodifiable(rewrites);
+       rewrites = List<PlannedLinkRewrite>.unmodifiable(rewrites),
+       companionRenames = List<CompanionFileRename>.unmodifiable(
+         companionRenames,
+       );
 
   final String fromOsRelPath;
   final String toOsRelPath;
   final bool isDirectory;
   final List<PlannedFileMove> movedFiles;
   final List<PlannedLinkRewrite> rewrites;
+  final List<CompanionFileRename> companionRenames;
 
   int get affectedLinkCount => rewrites.length;
 
@@ -448,8 +478,12 @@ final class MoveBatchUndoHandle {
     required List<PlannedFileMove> movedFiles,
     required List<FileRewriteSnapshot> rewrittenFiles,
     required this.executedAtUtc,
+    List<CompanionFileRename> companionRenames = const <CompanionFileRename>[],
   }) : movedFiles = List<PlannedFileMove>.unmodifiable(movedFiles),
-       rewrittenFiles = List<FileRewriteSnapshot>.unmodifiable(rewrittenFiles);
+       rewrittenFiles = List<FileRewriteSnapshot>.unmodifiable(rewrittenFiles),
+       companionRenames = List<CompanionFileRename>.unmodifiable(
+         companionRenames,
+       );
 
   final String batchId;
   final String fromOsRelPath;
@@ -457,6 +491,7 @@ final class MoveBatchUndoHandle {
   final bool isDirectory;
   final List<PlannedFileMove> movedFiles;
   final List<FileRewriteSnapshot> rewrittenFiles;
+  final List<CompanionFileRename> companionRenames;
   final DateTime executedAtUtc;
 }
 
@@ -540,15 +575,22 @@ final class DerivationReport {
     List<PrivacyReviewEvent> privacyReviewEvents = const <PrivacyReviewEvent>[],
     List<ExternalMoveLinkNotice> externalMoveNotices =
         const <ExternalMoveLinkNotice>[],
+    List<ExternalFolderNoteMismatch> externalFolderNoteMismatches =
+        const <ExternalFolderNoteMismatch>[],
   }) : privacyReviewEvents = List<PrivacyReviewEvent>.unmodifiable(
          privacyReviewEvents,
        ),
        externalMoveNotices = List<ExternalMoveLinkNotice>.unmodifiable(
          externalMoveNotices,
-       );
+       ),
+       externalFolderNoteMismatches =
+           List<ExternalFolderNoteMismatch>.unmodifiable(
+             externalFolderNoteMismatches,
+           );
 
   final int derivedFiles;
   final int removedFiles;
   final List<PrivacyReviewEvent> privacyReviewEvents;
   final List<ExternalMoveLinkNotice> externalMoveNotices;
+  final List<ExternalFolderNoteMismatch> externalFolderNoteMismatches;
 }

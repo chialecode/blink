@@ -164,6 +164,20 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
                   ),
                 ),
               ),
+              if (!_controller.isAtRoot &&
+                  _controller.currentFolderNote == null)
+                ListTile(
+                  key: const Key('mobile_files_create_folder_note'),
+                  leading: Icon(
+                    Icons.article_outlined,
+                    color: tokens.accentPrimary,
+                  ),
+                  title: Text(
+                    '创建文件夹笔记',
+                    style: BlinkTypography.controlLabel(tokens),
+                  ),
+                  onTap: () => Navigator.of(sheetContext).pop('folder_note'),
+                ),
               ListTile(
                 key: const Key('mobile_files_new_note'),
                 leading: Icon(
@@ -200,6 +214,13 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
     }
     if (action == 'note') {
       final created = await _controller.createNewNoteInCurrentFolder();
+      if (created != null && mounted) {
+        await _openFileFullscreen(created.fileId);
+      }
+    } else if (action == 'folder_note') {
+      final created = await _controller.createOrOpenFolderNote(
+        _controller.currentFolder,
+      );
       if (created != null && mounted) {
         await _openFileFullscreen(created.fileId);
       }
@@ -342,6 +363,33 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
                   ),
                 ),
                 Divider(height: 1, color: tokens.borderHairline),
+                if (item.isFolder && !isVirtualFolder)
+                  ListTile(
+                    key: Key(
+                      item.hasFolderNote
+                          ? 'mobile_action_open_folder_note'
+                          : 'mobile_action_create_folder_note',
+                    ),
+                    minVerticalPadding: 10,
+                    leading: Icon(
+                      Icons.article_outlined,
+                      size: 20,
+                      color: tokens.accentPrimary,
+                    ),
+                    title: Text(
+                      item.hasFolderNote ? '打开文件夹笔记' : '创建文件夹笔记',
+                      style: BlinkTypography.controlLabel(tokens),
+                    ),
+                    onTap: () async {
+                      Navigator.of(sheetContext).pop();
+                      final record = await _controller.createOrOpenFolderNote(
+                        item.osRelPath,
+                      );
+                      if (record != null && mounted) {
+                        await _openFileFullscreen(record.fileId);
+                      }
+                    },
+                  ),
                 ListTile(
                   key: const Key('mobile_action_rename'),
                   enabled: canMutatePath,
@@ -622,7 +670,6 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
       widget.workspace.showBanner('该文件夹仅含未下载占位文件，请下载文件后再重命名。', isError: true);
       return;
     }
-    final tokens = BlinkColorTokens.of(context);
     final isMdFile =
         item.isFile &&
         item.name.length > 3 &&
@@ -630,79 +677,44 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
     final initialText = isMdFile
         ? item.name.substring(0, item.name.length - 3)
         : item.name;
-    final textController = TextEditingController(text: initialText);
+    final caseInsensitive = widget.workspace.fileVault?.config.caseInsensitive;
+    final isFolderNoteFile =
+        item.isFile &&
+        isFolderNotePath(item.osRelPath, caseInsensitive: caseInsensitive);
 
-    try {
-      final rawNewName = await showDialog<String>(
-        context: context,
-        builder: (dialogContext) {
-          return AlertDialog(
-            key: const Key('mobile_rename_dialog'),
-            backgroundColor: tokens.canvas,
-            surfaceTintColor: Colors.transparent,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(color: tokens.borderHairline, width: 1),
-            ),
-            title: Text(
-              item.isFolder ? '重命名文件夹' : '重命名文件',
-              style: BlinkTypography.sectionHeading(tokens),
-            ),
-            content: TextField(
-              key: const Key('mobile_rename_input'),
-              controller: textController,
-              autofocus: true,
-              decoration: InputDecoration(
-                hintText: '输入新名称',
-                suffixText: isMdFile ? '.md' : null,
-                isDense: true,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              onSubmitted: (value) => Navigator.of(dialogContext).pop(value),
-            ),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                key: const Key('mobile_rename_confirm'),
-                onPressed: () =>
-                    Navigator.of(dialogContext).pop(textController.text),
-                child: const Text('确定'),
-              ),
-            ],
-          );
-        },
+    final rawNewName = await showDialog<String>(
+      context: context,
+      builder: (_) => _MobileRenameItemDialog(
+        item: item,
+        initialText: initialText,
+        isMdFile: isMdFile,
+        isFolderNoteFile: isFolderNoteFile,
+        caseInsensitive: caseInsensitive,
+      ),
+    );
+    if (rawNewName == null || rawNewName.trim().isEmpty || !mounted) {
+      return;
+    }
+    var finalName = sanitizeFileName(rawNewName.trim(), fallback: item.name);
+    if (isMdFile && !finalName.toLowerCase().endsWith('.md')) {
+      finalName = '$finalName.md';
+    }
+    if (finalName == item.name) {
+      return;
+    }
+    final destRel = item.parentOsRelPath.isEmpty
+        ? finalName
+        : '${item.parentOsRelPath}/$finalName';
+    if (item.isFile && item.isPlaceholder) {
+      await _controller.movePlaceholderItem(item, destRel);
+    } else {
+      final moved = await _promptAndExecuteMobileMove(
+        fromOsRelPath: item.osRelPath,
+        toOsRelPath: destRel,
       );
-      if (rawNewName == null || rawNewName.trim().isEmpty || !mounted) {
-        return;
+      if (moved && item.isFolder) {
+        _controller.remapCurrentFolderAfterMove(item.osRelPath, destRel);
       }
-      var finalName = sanitizeFileName(rawNewName.trim(), fallback: item.name);
-      if (isMdFile && !finalName.toLowerCase().endsWith('.md')) {
-        finalName = '$finalName.md';
-      }
-      if (finalName == item.name) {
-        return;
-      }
-      final destRel = item.parentOsRelPath.isEmpty
-          ? finalName
-          : '${item.parentOsRelPath}/$finalName';
-      if (item.isFile && item.isPlaceholder) {
-        await _controller.movePlaceholderItem(item, destRel);
-      } else {
-        final moved = await _promptAndExecuteMobileMove(
-          fromOsRelPath: item.osRelPath,
-          toOsRelPath: destRel,
-        );
-        if (moved && item.isFolder) {
-          _controller.remapCurrentFolderAfterMove(item.osRelPath, destRel);
-        }
-      }
-    } finally {
-      textController.dispose();
     }
   }
 
@@ -903,6 +915,7 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
       listenable: _controller,
       builder: (context, _) {
         final entries = _controller.entries;
+        final currentFolderNote = _controller.currentFolderNote;
         final recent = _controller.recentEdited;
         final breadcrumbs = _controller.breadcrumbs;
         final showRecentSection =
@@ -930,12 +943,27 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
                       SliverToBoxAdapter(
                         child: _buildRecentSection(tokens, recent),
                       ),
-                    if (entries.isEmpty)
+                    if (currentFolderNote != null)
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          12,
+                          8,
+                          12,
+                          entries.isEmpty ? 24 : 2,
+                        ),
+                        sliver: SliverToBoxAdapter(
+                          child: _buildFolderNoteEntryCard(
+                            tokens,
+                            currentFolderNote,
+                          ),
+                        ),
+                      ),
+                    if (entries.isEmpty && currentFolderNote == null)
                       SliverFillRemaining(
                         hasScrollBody: false,
                         child: _buildEmptyState(tokens),
                       )
-                    else
+                    else if (entries.isNotEmpty)
                       SliverPadding(
                         padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
                         sliver: SliverList.separated(
@@ -1268,6 +1296,122 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
     );
   }
 
+  Widget _buildFolderNoteEntryCard(
+    BlinkColorTokens tokens,
+    MobileFileItem folderNote,
+  ) {
+    return Material(
+      color: tokens.accentSubtle,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(
+          color: tokens.accentPrimary.withValues(alpha: 0.35),
+          width: 1,
+        ),
+      ),
+      child: InkWell(
+        key: const Key('mobile_folder_note_entry'),
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => unawaited(_handleTapFileItem(folderNote)),
+        onLongPress: () => unawaited(_showItemActionSheet(folderNote)),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 56),
+          padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+          child: Row(
+            children: <Widget>[
+              Icon(
+                Icons.article_outlined,
+                size: 22,
+                color: folderNote.isPrivate
+                    ? tokens.privacyPrivate
+                    : tokens.accentPrimary,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Flexible(
+                          child: Text(
+                            folderNote.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: BlinkTypography.controlLabel(tokens)
+                                .copyWith(
+                                  color: tokens.accentPrimary,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: tokens.canvas,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: tokens.accentPrimary.withValues(
+                                alpha: 0.35,
+                              ),
+                            ),
+                          ),
+                          child: Text(
+                            '文件夹笔记',
+                            style: BlinkTypography.badge(
+                              color: tokens.accentPrimary,
+                            ).copyWith(fontSize: 11),
+                          ),
+                        ),
+                        if (folderNote.isPrivate) ...<Widget>[
+                          const SizedBox(width: 6),
+                          Icon(
+                            Icons.lock_outline_rounded,
+                            key: Key(
+                              'mobile_item_private_${folderNote.osRelPath}',
+                            ),
+                            size: 14,
+                            color: tokens.privacyPrivate,
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '打开当前文件夹导航页',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: BlinkTypography.metaLabel(
+                        tokens,
+                        color: tokens.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                key: const Key('mobile_folder_note_more'),
+                tooltip: '更多操作',
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                onPressed: () => unawaited(_showItemActionSheet(folderNote)),
+                icon: Icon(
+                  Icons.more_horiz_rounded,
+                  size: 18,
+                  color: tokens.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildEmptyState(BlinkColorTokens tokens) {
     final hasQuery = _controller.searchQuery.trim().isNotEmpty;
     final filter = _controller.activeFilter;
@@ -1495,6 +1639,149 @@ class _MobileFileRow extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _MobileRenameItemDialog extends StatefulWidget {
+  const _MobileRenameItemDialog({
+    required this.item,
+    required this.initialText,
+    required this.isMdFile,
+    required this.isFolderNoteFile,
+    required this.caseInsensitive,
+  });
+
+  final MobileFileItem item;
+  final String initialText;
+  final bool isMdFile;
+  final bool isFolderNoteFile;
+  final bool? caseInsensitive;
+
+  @override
+  State<_MobileRenameItemDialog> createState() =>
+      _MobileRenameItemDialogState();
+}
+
+class _MobileRenameItemDialogState extends State<_MobileRenameItemDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialText,
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+    final item = widget.item;
+
+    return AlertDialog(
+      key: const Key('mobile_rename_dialog'),
+      backgroundColor: tokens.canvas,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: tokens.borderHairline, width: 1),
+      ),
+      title: Text(
+        item.isFolder ? '重命名文件夹' : '重命名文件',
+        style: BlinkTypography.sectionHeading(tokens),
+      ),
+      content: ValueListenableBuilder<TextEditingValue>(
+        valueListenable: _controller,
+        builder: (context, value, _) {
+          var breaksFolderNote = false;
+          final trimmed = value.text.trim();
+          if (widget.isFolderNoteFile && trimmed.isNotEmpty) {
+            var candidateName = sanitizeFileName(trimmed, fallback: item.name);
+            if (widget.isMdFile &&
+                !candidateName.toLowerCase().endsWith('.md')) {
+              candidateName = '$candidateName.md';
+            }
+            final candidateDest = item.parentOsRelPath.isEmpty
+                ? candidateName
+                : '${item.parentOsRelPath}/$candidateName';
+            breaksFolderNote = doesRenameBreakFolderNote(
+              fromOsRelPath: item.osRelPath,
+              toOsRelPath: candidateDest,
+              caseInsensitive: widget.caseInsensitive,
+            );
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              TextField(
+                key: const Key('mobile_rename_input'),
+                controller: _controller,
+                autofocus: true,
+                decoration: InputDecoration(
+                  hintText: '输入新名称',
+                  suffixText: widget.isMdFile ? '.md' : null,
+                  isDense: true,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                onSubmitted: (submitted) =>
+                    Navigator.of(context).pop(submitted),
+              ),
+              if (breaksFolderNote) ...<Widget>[
+                const SizedBox(height: 10),
+                Container(
+                  key: const Key('mobile_rename_folder_note_warning'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: tokens.statusWarnSubtle,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: tokens.statusWarn.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        size: 16,
+                        color: tokens.statusWarn,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '改名后将不再作为文件夹笔记',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.statusWarn,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          );
+        },
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('mobile_rename_confirm'),
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: const Text('确定'),
+        ),
+      ],
     );
   }
 }

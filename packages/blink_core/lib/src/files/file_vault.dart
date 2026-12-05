@@ -26,6 +26,7 @@ import 'file_vault_models.dart';
 import 'file_vault_repository.dart';
 import 'file_vault_schema.dart';
 import 'file_vault_search.dart';
+import 'folder_notes.dart';
 import 'history_store.dart';
 import 'path_rules.dart' as rules;
 import 'trash_store.dart';
@@ -46,6 +47,7 @@ final class FileVaultConfig {
     this.autoDeriveOnWatch = true,
     this.scannerConfig = const VaultScannerConfig(),
     this.watcherConfig = const VaultWatcherConfig(),
+    this.caseInsensitive,
     this.watchFactory,
     this.clock,
   });
@@ -61,6 +63,10 @@ final class FileVaultConfig {
   final bool autoDeriveOnWatch;
   final VaultScannerConfig scannerConfig;
   final VaultWatcherConfig watcherConfig;
+
+  /// Optional override for case-insensitive path matching (such as folder-note
+  /// recognition); defaults to platform convention (`Windows`/`macOS` = `true`).
+  final bool? caseInsensitive;
 
   /// Test hook forwarded to [DefaultVaultWatcher].
   final VaultWatchStreamFactory? watchFactory;
@@ -170,6 +176,7 @@ final class FileVault {
       echo: echo,
       pathLock: pathLock,
       bfm: bfm,
+      caseInsensitive: config.caseInsensitive,
       clock: clock,
     );
     links = linksImpl;
@@ -183,6 +190,7 @@ final class FileVault {
       links: links,
       search: search,
       resetSearchIndex: resetSearchIndex,
+      caseInsensitive: config.caseInsensitive,
     );
     privacyImpl.onContentRewritten = (fileId, content, allowDowngrade) async {
       await derivations.deriveFile(
@@ -210,6 +218,7 @@ final class FileVault {
       links: links,
       derivations: derivations,
       folders: config.folders,
+      caseInsensitive: config.caseInsensitive,
       clock: clock,
     );
     _externalAiNormal = DefaultFileVaultExternalAiRepository(
@@ -270,6 +279,9 @@ final class FileVault {
       StreamController<DerivationReport>.broadcast();
   final StreamController<ExternalMoveLinkNotice> _externalMoveNotices =
       StreamController<ExternalMoveLinkNotice>.broadcast();
+  final StreamController<ExternalFolderNoteMismatch>
+  _externalFolderNoteMismatches =
+      StreamController<ExternalFolderNoteMismatch>.broadcast();
 
   bool get isOpen => _isOpen;
 
@@ -293,6 +305,11 @@ final class FileVault {
   /// Non-mutating advisories emitted when external renames/moves affect links.
   Stream<ExternalMoveLinkNotice> get externalMoveNotices =>
       _externalMoveNotices.stream;
+
+  /// Non-mutating advisories emitted when external folder renames break a
+  /// folder note's same-name relationship.
+  Stream<ExternalFolderNoteMismatch> get externalFolderNoteMismatches =>
+      _externalFolderNoteMismatches.stream;
 
   /// Creates a new format 2 vault in [FileVaultConfig.vaultDir] (the folder
   /// may already contain user files) and opens it.
@@ -426,6 +443,11 @@ final class FileVault {
                 _externalMoveNotices.add(notice);
               }
             }
+            for (final mismatch in derived.externalFolderNoteMismatches) {
+              if (!_externalFolderNoteMismatches.isClosed) {
+                _externalFolderNoteMismatches.add(mismatch);
+              }
+            }
           }
           if (!_reports.isClosed) {
             _reports.add(report);
@@ -553,6 +575,11 @@ final class FileVault {
         _externalMoveNotices.add(notice);
       }
     }
+    for (final mismatch in derivation.externalFolderNoteMismatches) {
+      if (!_externalFolderNoteMismatches.isClosed) {
+        _externalFolderNoteMismatches.add(mismatch);
+      }
+    }
     return (scan: scan, derivation: derivation);
   }
 
@@ -582,6 +609,7 @@ final class FileVault {
       await _reports.close();
       await _derivationReports.close();
       await _externalMoveNotices.close();
+      await _externalFolderNoteMismatches.close();
     }
   }
 

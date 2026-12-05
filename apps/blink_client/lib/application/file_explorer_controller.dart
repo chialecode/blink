@@ -22,6 +22,8 @@ class FileTreeNode {
     required this.isPrivate,
     required this.isHidden,
     this.hasDirectPrivateMarker = false,
+    this.folderNoteOsRelPath,
+    this.isFolderNote = false,
     this.fileRecord,
     this.fileKind,
     this.byteSize = 0,
@@ -50,6 +52,13 @@ class FileTreeNode {
   /// `true` only when this folder directly owns a `.blink-private` marker file
   /// (as opposed to inheriting privacy from an ancestor private folder).
   final bool hasDirectPrivateMarker;
+
+  /// Direct same-name folder note path (`X/X.md`) when this row is a folder
+  /// carrying a folder note, or `null` otherwise.
+  final String? folderNoteOsRelPath;
+
+  /// `true` when this file row is the same-name folder note of its parent folder.
+  final bool isFolderNote;
   final VaultFileRecord? fileRecord;
   final VaultFileKind? fileKind;
   final int byteSize;
@@ -59,6 +68,7 @@ class FileTreeNode {
   bool get isFolder => nodeKind == FileTreeNodeKind.folder;
   bool get isNestedVault => nodeKind == FileTreeNodeKind.nestedVault;
   bool get isFile => nodeKind == FileTreeNodeKind.file;
+  bool get hasFolderNote => isFolder && folderNoteOsRelPath != null;
 
   /// Formats display name per `docs/ui.md` §4.5 (Markdown hides `.md`).
   static String formatDisplayName(String fileName, {required bool isFile}) {
@@ -84,9 +94,11 @@ class FileExplorerController extends ChangeNotifier {
     FileVault? vault,
     FileSortBy initialSortBy = FileSortBy.name,
     bool showHiddenFiles = false,
+    bool showFolderNotesInTree = false,
   }) : _sortBy = initialSortBy {
     _vault = vault;
     _showHiddenFiles = showHiddenFiles;
+    _showFolderNotesInTree = showFolderNotesInTree;
     if (_vault != null && _vault!.isOpen) {
       reloadAllLoaded();
     }
@@ -95,6 +107,7 @@ class FileExplorerController extends ChangeNotifier {
   FileVault? _vault;
   FileSortBy _sortBy;
   bool _showHiddenFiles = false;
+  bool _showFolderNotesInTree = false;
 
   final Set<String> _expandedFolders = <String>{};
   final Map<String, List<_RawNodeEntry>> _loadedChildren =
@@ -111,6 +124,7 @@ class FileExplorerController extends ChangeNotifier {
   FileVault? get vault => _vault;
   FileSortBy get sortBy => _sortBy;
   bool get showHiddenFiles => _showHiddenFiles;
+  bool get showFolderNotesInTree => _showFolderNotesInTree;
   List<FileTreeNode> get visibleNodes => _visibleNodes;
   Set<String> get expandedFolders => Set<String>.unmodifiable(_expandedFolders);
   String? get selectedPath => _selectedPath;
@@ -172,11 +186,18 @@ class FileExplorerController extends ChangeNotifier {
   }
 
   /// Rebinds the controller to a new [FileVault] (or clears when `null`).
-  void bindVault(FileVault? vault, {bool? showHiddenFiles}) {
+  void bindVault(
+    FileVault? vault, {
+    bool? showHiddenFiles,
+    bool? showFolderNotesInTree,
+  }) {
     final sameVault = identical(_vault, vault);
     _vault = vault;
     if (showHiddenFiles != null) {
       _showHiddenFiles = showHiddenFiles;
+    }
+    if (showFolderNotesInTree != null) {
+      _showFolderNotesInTree = showFolderNotesInTree;
     }
     if (!sameVault) {
       _expandedFolders.clear();
@@ -219,6 +240,15 @@ class FileExplorerController extends ChangeNotifier {
     reloadAllLoaded();
   }
 
+  void setShowFolderNotesInTree(bool show) {
+    if (_showFolderNotesInTree == show) {
+      return;
+    }
+    _showFolderNotesInTree = show;
+    _rebuildVisibleNodes();
+    _safeNotify();
+  }
+
   void selectPath(String? osRelPath) {
     final norm = osRelPath == null ? null : _normalizeRel(osRelPath);
     if (_selectedPath == norm) {
@@ -256,7 +286,21 @@ class FileExplorerController extends ChangeNotifier {
     if (norm.isEmpty) {
       return false;
     }
-    final segments = norm.split('/');
+    // When folder notes are folded into their parent folder row, reveal and
+    // highlight the owning folder row instead of the hidden child file.
+    final targetPath =
+        (!_showFolderNotesInTree &&
+            isFolderNotePath(
+              norm,
+              caseInsensitive: active.config.caseInsensitive,
+            ))
+        ? (folderNoteOwnerFolder(
+                norm,
+                caseInsensitive: active.config.caseInsensitive,
+              ) ??
+              norm)
+        : norm;
+    final segments = targetPath.split('/');
     _loadFolderChildren('');
     var current = '';
     for (var i = 0; i < segments.length - 1; i++) {
@@ -265,8 +309,8 @@ class FileExplorerController extends ChangeNotifier {
       _loadFolderChildren(current);
     }
     _rebuildVisibleNodes();
-    final idx = _visibleNodes.indexWhere((n) => n.osRelPath == norm);
-    _selectedPath = norm;
+    final idx = _visibleNodes.indexWhere((n) => n.osRelPath == targetPath);
+    _selectedPath = targetPath;
     if (idx >= 0) {
       _pendingScrollIndex = idx;
       _scrollRequestVersion++;
@@ -369,9 +413,17 @@ class FileExplorerController extends ChangeNotifier {
   }
 
   /// Updates expanded/selected state after a folder rename or move.
-  void remapMovedPrefix(String fromOsRelPath, String toOsRelPath) {
+  void remapMovedPrefix(
+    String fromOsRelPath,
+    String toOsRelPath, {
+    List<PlannedFileMove> movedFiles = const <PlannedFileMove>[],
+  }) {
     final from = _normalizeRel(fromOsRelPath);
     final to = _normalizeRel(toOsRelPath);
+    final exactRemap = <String, String>{
+      for (final m in movedFiles)
+        _normalizeRel(m.oldOsRelPath): _normalizeRel(m.newOsRelPath),
+    };
     final nextExpanded = <String>{};
     for (final path in _expandedFolders) {
       if (path == from) {
@@ -385,16 +437,25 @@ class FileExplorerController extends ChangeNotifier {
     _expandedFolders
       ..clear()
       ..addAll(nextExpanded);
-    if (_selectedPath == from) {
-      _selectedPath = to;
-    } else if (_selectedPath != null && _selectedPath!.startsWith('$from/')) {
-      _selectedPath = '$to${_selectedPath!.substring(from.length)}';
+    if (_selectedPath != null) {
+      final exact = exactRemap[_selectedPath!];
+      if (exact != null) {
+        _selectedPath = exact;
+      } else if (_selectedPath == from) {
+        _selectedPath = to;
+      } else if (_selectedPath!.startsWith('$from/')) {
+        _selectedPath = '$to${_selectedPath!.substring(from.length)}';
+      }
     }
-    if (_activeFilePath == from) {
-      _activeFilePath = to;
-    } else if (_activeFilePath != null &&
-        _activeFilePath!.startsWith('$from/')) {
-      _activeFilePath = '$to${_activeFilePath!.substring(from.length)}';
+    if (_activeFilePath != null) {
+      final exact = exactRemap[_activeFilePath!];
+      if (exact != null) {
+        _activeFilePath = exact;
+      } else if (_activeFilePath == from) {
+        _activeFilePath = to;
+      } else if (_activeFilePath!.startsWith('$from/')) {
+        _activeFilePath = '$to${_activeFilePath!.substring(from.length)}';
+      }
     }
     reloadAllLoaded();
   }
@@ -685,6 +746,23 @@ class FileExplorerController extends ChangeNotifier {
                   item.osRelPath,
                   privatePrefixes: prefixes,
                 ));
+        String? folderNoteRel;
+        if (!isNested) {
+          folderNoteRel = active.repository
+              .findFolderNote(item.osRelPath)
+              ?.osRelPath;
+          if (folderNoteRel == null) {
+            final expectedRel = folderNotePathForFolder(item.osRelPath);
+            if (expectedRel != null &&
+                FileSystemEntity.typeSync(
+                      active.layout.absolutePathOf(expectedRel),
+                      followLinks: false,
+                    ) ==
+                    FileSystemEntityType.file) {
+              folderNoteRel = expectedRel;
+            }
+          }
+        }
         entries.add(
           _RawNodeEntry(
             osRelPath: item.osRelPath,
@@ -696,6 +774,7 @@ class FileExplorerController extends ChangeNotifier {
                 : FileTreeNodeKind.folder,
             isPrivate: isPriv,
             hasDirectPrivateMarker: hasDirectPriv,
+            folderNoteOsRelPath: folderNoteRel,
             isHidden: item.isHidden,
             mtimeMs: item.stat.modified.millisecondsSinceEpoch,
             createdAt: formatOffsetTimestamp(item.stat.changed),
@@ -711,6 +790,10 @@ class FileExplorerController extends ChangeNotifier {
                 item.osRelPath,
                 privateFolderPrefixes: prefixes,
               );
+        final isFolderNote = isFolderNotePath(
+          item.osRelPath,
+          caseInsensitive: active.config.caseInsensitive,
+        );
         entries.add(
           _RawNodeEntry(
             osRelPath: item.osRelPath,
@@ -723,6 +806,7 @@ class FileExplorerController extends ChangeNotifier {
             nodeKind: FileTreeNodeKind.file,
             isPrivate: isPriv,
             isHidden: item.isHidden,
+            isFolderNote: isFolderNote,
             fileRecord: record,
             fileKind: kind,
             byteSize: record?.byteSize ?? item.stat.size,
@@ -774,6 +858,11 @@ class FileExplorerController extends ChangeNotifier {
       }
       final sorted = List<_RawNodeEntry>.of(raw)..sort(_compareEntries);
       for (final item in sorted) {
+        if (item.nodeKind == FileTreeNodeKind.file &&
+            item.isFolderNote &&
+            !_showFolderNotesInTree) {
+          continue;
+        }
         final expanded =
             item.nodeKind == FileTreeNodeKind.folder &&
             _expandedFolders.contains(item.osRelPath);
@@ -789,6 +878,8 @@ class FileExplorerController extends ChangeNotifier {
             isPrivate: item.isPrivate,
             isHidden: item.isHidden,
             hasDirectPrivateMarker: item.hasDirectPrivateMarker,
+            folderNoteOsRelPath: item.folderNoteOsRelPath,
+            isFolderNote: item.isFolderNote,
             fileRecord: item.fileRecord,
             fileKind: item.fileKind,
             byteSize: item.byteSize,
@@ -884,6 +975,8 @@ class _RawNodeEntry {
     required this.isPrivate,
     required this.isHidden,
     this.hasDirectPrivateMarker = false,
+    this.folderNoteOsRelPath,
+    this.isFolderNote = false,
     this.fileRecord,
     this.fileKind,
     this.byteSize = 0,
@@ -899,6 +992,8 @@ class _RawNodeEntry {
   final bool isPrivate;
   final bool isHidden;
   final bool hasDirectPrivateMarker;
+  final String? folderNoteOsRelPath;
+  final bool isFolderNote;
   final VaultFileRecord? fileRecord;
   final VaultFileKind? fileKind;
   final int byteSize;
