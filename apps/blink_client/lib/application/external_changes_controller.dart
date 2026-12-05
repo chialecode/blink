@@ -378,7 +378,6 @@ abstract final class VaultHistoryMaintenanceService {
     final cutoffUtc = now.subtract(Duration(days: safeDays));
 
     var deletedRevisions = 0;
-    late Set<String> referencedShas;
 
     vault.writeTransaction<void>((tx) {
       final latestRows = tx.select(
@@ -421,15 +420,11 @@ abstract final class VaultHistoryMaintenanceService {
         );
       }
       deletedRevisions = idsToDelete.length;
-
-      final shaRows = tx.select(
-        'SELECT DISTINCT sha256 FROM file_revisions WHERE has_content = 1',
-      );
-      referencedShas = <String>{
-        for (final row in shaRows) row['sha256'] as String,
-      };
     });
 
+    // Sweep unreferenced history blobs synchronously (zero `await` yields
+    // between live DB reference check and `deleteSync`) so concurrent writes
+    // can never have a freshly recorded history blob deleted mid-sweep.
     var deletedBlobs = 0;
     var reclaimedBytes = 0;
     final historyDir = vault.layout.historyDir;
@@ -440,10 +435,10 @@ abstract final class VaultHistoryMaintenanceService {
         }
         if (bucket is File) {
           final name = pathBasename(bucket.path);
-          if (isLowerHexSha256(name) && !referencedShas.contains(name)) {
+          if (isLowerHexSha256(name) && !_isShaReferenced(vault, name)) {
             try {
               final len = bucket.lengthSync();
-              await bucket.delete();
+              bucket.deleteSync();
               deletedBlobs++;
               reclaimedBytes += len;
             } on FileSystemException {
@@ -460,13 +455,13 @@ abstract final class VaultHistoryMaintenanceService {
               continue;
             }
             final name = pathBasename(entry.path);
-            if (!isLowerHexSha256(name) || referencedShas.contains(name)) {
+            if (!isLowerHexSha256(name) || _isShaReferenced(vault, name)) {
               remainingInBucket++;
               continue;
             }
             try {
               final len = entry.lengthSync();
-              await entry.delete();
+              entry.deleteSync();
               deletedBlobs++;
               reclaimedBytes += len;
             } on FileSystemException {
@@ -475,7 +470,9 @@ abstract final class VaultHistoryMaintenanceService {
           }
           if (remainingInBucket == 0) {
             try {
-              await bucket.delete();
+              if (bucket.listSync(followLinks: false).isEmpty) {
+                bucket.deleteSync();
+              }
             } on FileSystemException {
               // Non-fatal if bucket was concurrently reused.
             }
@@ -490,6 +487,15 @@ abstract final class VaultHistoryMaintenanceService {
       reclaimedBytes: reclaimedBytes,
       remainingStats: inspect(vault),
     );
+  }
+
+  static bool _isShaReferenced(FileVault vault, String sha256) {
+    final rows = vault.mainDatabase.select(
+      'SELECT 1 FROM file_revisions '
+      'WHERE sha256 = ? AND has_content = 1 LIMIT 1',
+      <Object?>[sha256],
+    );
+    return rows.isNotEmpty;
   }
 
   /// Restores [revision] of [file] by atomically writing its historical bytes
@@ -713,6 +719,17 @@ class BlinkExternalChangesController extends ChangeNotifier {
   bool _isDisposed = false;
   final Map<String, _KnownFileSnapshot> _knownActiveFiles =
       <String, _KnownFileSnapshot>{};
+  final Map<String, String> _knownInAppMovedTargets = <String, String>{};
+
+  void _onHostFileWorkspaceChanged() {
+    final moved = _fileWorkspace?.lastMoveUndoHandle?.movedFiles;
+    if (moved == null || moved.isEmpty) {
+      return;
+    }
+    for (final m in moved) {
+      _knownInAppMovedTargets[m.fileId] = m.newOsRelPath;
+    }
+  }
 
   FileVault? get vault => _vault;
   bool get hasOpenVault => _vault != null && _vault!.isOpen;
@@ -749,13 +766,16 @@ class BlinkExternalChangesController extends ChangeNotifier {
     _reconcileSub = null;
     _derivationSub = null;
     _moveNoticeSub = null;
+    _fileWorkspace?.removeListener(_onHostFileWorkspaceChanged);
 
     _vault = vault;
     _fileWorkspace = fileWorkspace;
+    _fileWorkspace?.addListener(_onHostFileWorkspaceChanged);
     _fileChanges.clear();
     _bulkDeleteBatches = const <PendingBulkDeleteBatch>[];
     _privacyReviews = const <ExternalPrivacyReviewItem>[];
     _knownActiveFiles.clear();
+    _knownInAppMovedTargets.clear();
     _highWaterRevisionId = 0;
 
     if (vault == null || !vault.isOpen) {
@@ -1170,6 +1190,7 @@ class BlinkExternalChangesController extends ChangeNotifier {
     _safeNotify();
     var restored = 0;
     var unrecoverable = 0;
+    final restoredFileIds = <String>[];
     try {
       final pending = active.scanner.listPendingDeletes(batchId: batchId);
       for (final item in pending) {
@@ -1184,21 +1205,48 @@ class BlinkExternalChangesController extends ChangeNotifier {
           unrecoverable++;
           continue;
         }
-        await active.writer.writeBytes(
-          item.osRelPath,
+        final wasPrivate = active.privacy.getPrivacy(item.fileId).isPrivate;
+        final occupied = active.layout.fileOf(item.osRelPath).existsSync();
+        final targetRelPath = occupied
+            ? _dedupeVaultPath(active, item.osRelPath)
+            : item.osRelPath;
+        final written = await active.writer.writeBytes(
+          targetRelPath,
           bytes,
+          mustNotExist: occupied,
           origin: RevisionOrigin.app,
         );
-        await active.derivations.deriveFile(item.fileId);
+        final derivedId = written.fileId ?? item.fileId;
+        await active.derivations.deriveFile(
+          derivedId,
+          forcePrivateSticky: wasPrivate,
+        );
+        restoredFileIds.add(item.fileId);
         restored++;
       }
-      // Clear pending batch entries without tombstoning vault_files.
-      active.writeTransaction<void>((tx) {
-        tx.execute(
-          'DELETE FROM pending_external_deletes WHERE batch_id = ?',
-          <Object?>[batchId],
-        );
-      });
+      // Remove ONLY recovered files from pending_external_deletes; keep any
+      // unrecoverable (e.g. binary) entries pending so a subsequent scan will
+      // never silently mark them deleted before explicit user confirmation.
+      if (restoredFileIds.isNotEmpty) {
+        active.writeTransaction<void>((tx) {
+          const chunkSize = 200;
+          for (var i = 0; i < restoredFileIds.length; i += chunkSize) {
+            final end = i + chunkSize < restoredFileIds.length
+                ? i + chunkSize
+                : restoredFileIds.length;
+            final chunk = restoredFileIds.sublist(i, end);
+            final placeholders = List<String>.filled(
+              chunk.length,
+              '?',
+            ).join(', ');
+            tx.execute(
+              'DELETE FROM pending_external_deletes '
+              'WHERE batch_id = ? AND file_id IN ($placeholders)',
+              <Object?>[batchId, ...chunk],
+            );
+          }
+        });
+      }
       _snapshotVaultBaseline(active);
       _refreshPersistentQueues(active);
       await _refreshHostWorkspace();
@@ -1206,7 +1254,7 @@ class BlinkExternalChangesController extends ChangeNotifier {
         onBanner?.call('已从历史版本恢复全部 $restored 个被外部删除的文件。');
       } else {
         onBanner?.call(
-          '已从历史恢复 $restored 个文本文件；另有 $unrecoverable 个非文本或无历史文件未恢复（索引已保留）。',
+          '已从历史恢复 $restored 个文本文件；另有 $unrecoverable 个非文本或无历史文件仍保留在待确认列表中等待决定。',
         );
       }
       return BulkDeleteRestoreSummary(
@@ -1581,6 +1629,7 @@ class BlinkExternalChangesController extends ChangeNotifier {
         .map((p) => p.fileId)
         .toSet();
     final inAppMovedTargets = <String, String>{
+      ..._knownInAppMovedTargets,
       for (final m
           in _fileWorkspace?.lastMoveUndoHandle?.movedFiles ??
               const <PlannedFileMove>[])
@@ -1796,7 +1845,7 @@ class BlinkExternalChangesController extends ChangeNotifier {
   bool _isLiveTrashFile(FileVault active, String fileId) {
     final rows = active.mainDatabase.select(
       'SELECT 1 FROM trash_items '
-      'WHERE file_id = ? AND restored_at IS NULL AND purged_at IS NULL LIMIT 1',
+      'WHERE file_id = ? AND restored_at IS NULL LIMIT 1',
       <Object?>[fileId],
     );
     return rows.isNotEmpty;
@@ -1857,6 +1906,7 @@ class BlinkExternalChangesController extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _fileWorkspace?.removeListener(_onHostFileWorkspaceChanged);
     unawaited(_reconcileSub?.cancel());
     unawaited(_derivationSub?.cancel());
     unawaited(_moveNoticeSub?.cancel());

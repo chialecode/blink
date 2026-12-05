@@ -2106,6 +2106,133 @@ class BlinkWorkspaceController extends ChangeNotifier {
     return ok;
   }
 
+  /// Re-probes `vault.json` inside [effectiveVaultDir] and opens the active
+  /// storage format (format 1 [VaultManager] or format 2 [FileVault]) in place
+  /// without mutating `customVaultPath`, emitting a directory-switch banner, or
+  /// being blocked by `BLINK_VAULT_DIR` override.
+  ///
+  /// Used by `#71` / `#75` migration & rollback resume hooks after
+  /// [flushAndCloseForShutdown] paused vault I/O.
+  Future<bool> reopenEffectiveVault() async {
+    if (_isDisposed) {
+      return false;
+    }
+    final targetDir = effectiveVaultDir;
+    if (lifecycle.paths.isForbiddenTargetPath(targetDir.path)) {
+      _vaultErrorCode = BlinkErrorCode.channelMismatch;
+      _vaultErrorMessage =
+          '通道隔离保护（channel_mismatch）：所配置的数据文件夹与受保护通道目录重叠，已拒绝打开。';
+      showBanner(_vaultErrorMessage!, isError: true);
+      _safeNotify();
+      return false;
+    }
+
+    _isLoading = true;
+    _safeNotify();
+    try {
+      final previousLegacy = _vault;
+      final previousFileVault = _fileVault;
+      await _cancelSubscriptions();
+      await _fileWorkspace.attachVault(null);
+      await _syncController.attachVault(null);
+      _vault = null;
+      _fileVault = null;
+      if (previousLegacy != null && previousLegacy.isOpen) {
+        try {
+          await previousLegacy.mirror.flushNow();
+        } catch (_) {}
+        await previousLegacy.checkpointAndClose();
+      }
+      if (previousFileVault != null && previousFileVault.isOpen) {
+        await previousFileVault.close();
+      }
+
+      final probe = await FileVaultMetaStore.probe(
+        File(pathJoin(targetDir.path, FileVaultLayout.vaultJsonFileName)),
+      );
+      FileVault? nextFileVault;
+      VaultManager? nextLegacyVault;
+
+      switch (probe.kind) {
+        case VaultJsonKind.format2:
+          nextFileVault = await FileVault.open(
+            _buildFileVaultConfig(targetDir),
+          );
+        case VaultJsonKind.missing:
+          if (_preferLegacyFormat1ForNewVault) {
+            nextLegacyVault = await VaultManager.open(
+              VaultConfig(
+                vaultDir: targetDir,
+                expectedChannel: expectedChannel,
+                enableMirrorExporter: enableMirrorExporter,
+              ),
+            );
+          } else {
+            nextFileVault = await FileVault.create(
+              _buildFileVaultConfig(targetDir),
+            );
+          }
+        case VaultJsonKind.format1:
+          nextLegacyVault = await VaultManager.open(
+            VaultConfig(
+              vaultDir: targetDir,
+              expectedChannel: expectedChannel,
+              enableMirrorExporter: enableMirrorExporter,
+            ),
+          );
+        case VaultJsonKind.newer:
+          throw BlinkException(
+            code: BlinkErrorCode.protocolMismatch,
+            message: '目标数据文件夹由更新版本的 BLINK 创建，请先升级客户端。',
+          );
+        case VaultJsonKind.invalid:
+          throw BlinkException(
+            code: BlinkErrorCode.ioError,
+            message: '目标目录的 vault.json 无效或无法读取，已保持原文件不动。',
+          );
+      }
+
+      _metadataEpoch++;
+      _vaultErrorCode = null;
+      _vaultErrorMessage = null;
+      _selectedEntryId = null;
+      _selectedMemoId = null;
+      _selectedNoteId = null;
+      _openNoteTabIds.clear();
+      _lastActiveNoteTabId = null;
+      _userClosedAllNoteTabs = false;
+      _pendingMobileNoteOpenId = null;
+      _selectedMemoFilter = MemoFilterKind.all;
+      _selectedMemoTag = null;
+      _selectedNoteFilter = NoteFilterKind.all;
+      _selectedNoteTag = null;
+
+      if (nextFileVault != null) {
+        _ownsFileVault = true;
+        _ownsVault = false;
+        await _attachFileVault(nextFileVault);
+      } else if (nextLegacyVault != null) {
+        _ownsVault = true;
+        _ownsFileVault = false;
+        await _attachVault(nextLegacyVault);
+      }
+      return true;
+    } on BlinkException catch (error) {
+      _vaultErrorCode = error.code;
+      _vaultErrorMessage = _formatVaultError(error);
+      showBanner(_vaultErrorMessage!, isError: true);
+      return false;
+    } catch (error) {
+      _vaultErrorCode = BlinkErrorCode.ioError;
+      _vaultErrorMessage = '重新打开数据文件夹失败：$error';
+      showBanner(_vaultErrorMessage!, isError: true);
+      return false;
+    } finally {
+      _isLoading = false;
+      _safeNotify();
+    }
+  }
+
   Future<VaultBackupResult?> createHotBackup() async {
     if (_fileVault != null && _fileVault!.isOpen) {
       return _fileWorkspace.createHotBackup();

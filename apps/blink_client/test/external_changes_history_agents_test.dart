@@ -97,13 +97,22 @@ class _TestFixture {
     SettingsCategory initialSettingsCategory = SettingsCategory.general,
     bool createLegacyFormat1 = false,
     bool migrateToFormat2InRollbackWindow = false,
+    bool useVaultDirOverride = false,
     NoteEditorMode initialNoteEditorMode = NoteEditorMode.source,
   }) async {
     final tempRoot = Directory.systemTemp.createTempSync('blink_75_test_');
     final dataRoot = Directory('${tempRoot.path}${Platform.pathSeparator}data')
       ..createSync(recursive: true);
-    final paths = BlinkPaths(dataRoot: dataRoot);
-    final vaultDir = paths.defaultVaultDir..createSync(recursive: true);
+    final overrideVaultDir = useVaultDirOverride
+        ? (Directory('${tempRoot.path}${Platform.pathSeparator}override_vault')
+            ..createSync(recursive: true))
+        : null;
+    final paths = BlinkPaths(
+      dataRoot: dataRoot,
+      vaultDirOverride: overrideVaultDir,
+    );
+    final vaultDir = (overrideVaultDir ?? paths.defaultVaultDir)
+      ..createSync(recursive: true);
 
     if (createLegacyFormat1 || migrateToFormat2InRollbackWindow) {
       const deviceId = '019392a0-0000-7000-8000-000000000750';
@@ -1295,6 +1304,418 @@ void main() {
           findsOneWidget,
         );
         expect(find.byKey(const Key('migration_rollback_btn')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'P0 regression (#89): switching module (dispose) or switching file (didUpdateWidget) during active external conflict preserves unsaved edits in sticky-private conflict copy',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 820);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(
+          () => _TestFixture.create(
+            initialDestination: BlinkNavDestination.explorer,
+          ),
+        );
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        late VaultFileRecord privateA;
+        late VaultFileRecord privateB;
+        late VaultFileRecord otherNote;
+        await tester.runAsync(() async {
+          privateA = await fixture!.fileVault.repository.createNote(
+            title: '私密冲突切换模块',
+            bodyMd: '# 私密冲突切换模块\n初始私密内容\n',
+          );
+          privateB = await fixture.fileVault.repository.createNote(
+            title: '私密冲突切换文件',
+            bodyMd: '# 私密冲突切换文件\n初始私密正文\n',
+          );
+          otherNote = await fixture.fileVault.repository.createNote(
+            title: '普通目标笔记',
+            bodyMd: '# 普通目标笔记\n正常正文\n',
+          );
+          // Make privateA and privateB sticky-private WITHOUT `#private` in
+          // body text so only explicit `forcePrivateSticky: true` preserves
+          // privacy on their conflict copies.
+          await fixture.fileVault.writer.writeString(
+            privateA.osRelPath,
+            '# 私密冲突切换模块\n初始私密内容\n',
+            origin: RevisionOrigin.app,
+          );
+          await fixture.fileVault.derivations.deriveFile(
+            privateA.fileId,
+            content: '# 私密冲突切换模块\n初始私密内容\n',
+            forcePrivateSticky: true,
+          );
+          await fixture.fileVault.writer.writeString(
+            privateB.osRelPath,
+            '# 私密冲突切换文件\n初始私密正文\n',
+            origin: RevisionOrigin.app,
+          );
+          await fixture.fileVault.derivations.deriveFile(
+            privateB.fileId,
+            content: '# 私密冲突切换文件\n初始私密正文\n',
+            forcePrivateSticky: true,
+          );
+          await fixture.workspace.fileWorkspace.refreshAll();
+          fixture.workspace.fileWorkspace.openFile(
+            privateA.fileId,
+            activate: true,
+          );
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await _drainIo(tester);
+
+        // 1. Dirty local edit on privateA, then external write -> conflict banner.
+        await tester.enterText(
+          find.byKey(const Key('note_source_input')),
+          '# 私密冲突切换模块\n本地未保存模块切换编辑\n',
+        );
+        await tester.pump();
+
+        await tester.runAsync(() async {
+          fixture.fileVault.layout
+              .fileOf(privateA.osRelPath)
+              .writeAsStringSync('# 私密冲突切换模块\n外部磁盘改写A\n');
+          await fixture.fileVault.scanAndDerive();
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+        await _drainIo(
+          tester,
+          until: () => find
+              .byKey(const Key('external_modify_conflict_banner'))
+              .evaluate()
+              .isNotEmpty,
+        );
+
+        // Switch left-rail module to Settings WITHOUT resolving banner -> dispose().
+        await tester.tap(find.byKey(const Key('nav_settings')));
+        await _drainIo(tester);
+
+        // Original external file stays untouched; conflict copy holds local edit
+        // AND inherits sticky privacy (`INV-01` + `INV-03`).
+        expect(
+          fixture.fileVault.layout
+              .fileOf(privateA.osRelPath)
+              .readAsStringSync(),
+          '# 私密冲突切换模块\n外部磁盘改写A\n',
+        );
+        final copiesA = fixture.fileVault.index
+            .activeUnder('笔记')
+            .where(
+              (r) =>
+                  r.osRelPath.contains('私密冲突切换模块') &&
+                  r.osRelPath.contains('冲突副本'),
+            )
+            .toList();
+        expect(copiesA, hasLength(1));
+        expect(
+          fixture.fileVault.layout
+              .fileOf(copiesA.first.osRelPath)
+              .readAsStringSync(),
+          '# 私密冲突切换模块\n本地未保存模块切换编辑\n',
+        );
+        expect(
+          fixture.fileVault.privacy.getPrivacy(copiesA.first.fileId).isPrivate,
+          isTrue,
+        );
+
+        // 2. Return to explorer, open privateB, trigger conflict, then switch
+        //    to otherNote (`didUpdateWidget`) without resolving banner.
+        await tester.tap(find.byKey(const Key('nav_explorer')));
+        await _drainIo(tester);
+        fixture.workspace.fileWorkspace.openFile(
+          privateB.fileId,
+          activate: true,
+        );
+        await _drainIo(tester);
+
+        await tester.enterText(
+          find.byKey(const Key('note_source_input')),
+          '# 私密冲突切换文件\n本地未保存切文件编辑\n',
+        );
+        await tester.pump();
+
+        await tester.runAsync(() async {
+          fixture.fileVault.layout
+              .fileOf(privateB.osRelPath)
+              .writeAsStringSync('# 私密冲突切换文件\n外部磁盘改写B\n');
+          await fixture.fileVault.scanAndDerive();
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+        await _drainIo(
+          tester,
+          until: () => find
+              .byKey(const Key('external_modify_conflict_banner'))
+              .evaluate()
+              .isNotEmpty,
+        );
+
+        fixture.workspace.fileWorkspace.openFile(
+          otherNote.fileId,
+          activate: true,
+        );
+        await _drainIo(tester);
+
+        expect(
+          fixture.fileVault.layout
+              .fileOf(privateB.osRelPath)
+              .readAsStringSync(),
+          '# 私密冲突切换文件\n外部磁盘改写B\n',
+        );
+        final copiesB = fixture.fileVault.index
+            .activeUnder('笔记')
+            .where(
+              (r) =>
+                  r.osRelPath.contains('私密冲突切换文件') &&
+                  r.osRelPath.contains('冲突副本'),
+            )
+            .toList();
+        expect(copiesB, hasLength(1));
+        expect(
+          fixture.fileVault.layout
+              .fileOf(copiesB.first.osRelPath)
+              .readAsStringSync(),
+          '# 私密冲突切换文件\n本地未保存切文件编辑\n',
+        );
+        expect(
+          fixture.fileVault.privacy.getPrivacy(copiesB.first.fileId).isPrivate,
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'P1 regression (#89): mixed bulk external delete restore keeps unrecoverable binaries pending and deduplicates occupied paths without overwriting new files',
+      (WidgetTester tester) async {
+        final fixture = await tester.runAsync(_TestFixture.create);
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        final controller = BlinkExternalChangesController();
+        addTearDown(controller.dispose);
+
+        final binFileIds = <String>[];
+        await tester.runAsync(() async {
+          await controller.bindVault(
+            fixture!.fileVault,
+            fileWorkspace: fixture.workspace.fileWorkspace,
+          );
+          for (var i = 0; i < 18; i++) {
+            final res = await fixture.fileVault.writer.writeString(
+              '笔记/混合批量_$i.md',
+              '# 混合批量 $i\n原始文本内容 $i\n',
+              origin: RevisionOrigin.app,
+            );
+            if (res.fileId != null) {
+              await fixture.fileVault.derivations.deriveFile(res.fileId!);
+            }
+          }
+          for (var i = 0; i < 4; i++) {
+            final binFile = fixture.fileVault.layout.fileOf('附件/媒体_$i.bin');
+            binFile.parent.createSync(recursive: true);
+            binFile.writeAsBytesSync(<int>[0x89, 0x50, 0x4E, i]);
+          }
+          await fixture.fileVault.scanAndDerive();
+          for (final rec in fixture.fileVault.index.activeUnder('附件')) {
+            if (rec.osRelPath.endsWith('.bin')) {
+              binFileIds.add(rec.fileId);
+            }
+          }
+          controller.refreshFromVault();
+
+          // Externally delete all 22 files -> triggers bulk delete batch (>20).
+          for (var i = 0; i < 18; i++) {
+            fixture.fileVault.layout.fileOf('笔记/混合批量_$i.md').deleteSync();
+          }
+          for (var i = 0; i < 4; i++) {
+            fixture.fileVault.layout.fileOf('附件/媒体_$i.bin').deleteSync();
+          }
+          await fixture.fileVault.scanAndDerive();
+          controller.refreshFromVault();
+        });
+
+        expect(binFileIds, hasLength(4));
+        expect(controller.bulkDeleteBatches, hasLength(1));
+        final batchId = controller.bulkDeleteBatches.first.batchId;
+        expect(controller.bulkDeleteBatches.first.items.length, 22);
+
+        // User creates a brand-new file at `笔记/混合批量_0.md` before restoring.
+        await tester.runAsync(() async {
+          fixture!.fileVault.layout
+              .fileOf('笔记/混合批量_0.md')
+              .writeAsStringSync('# 全新文件\n绝不能被恢复覆盖\n');
+        });
+
+        final summary = (await tester.runAsync(
+          () => controller.restoreBulkDeleteBatchFromHistory(batchId),
+        ))!;
+        expect(summary.restoredCount, 18);
+        expect(summary.unrecoverableCount, 4);
+
+        // 1. Newly created file at occupied path MUST remain untouched, and
+        //    recovered history written to a deduplicated sibling path.
+        expect(
+          fixture!.fileVault.layout.fileOf('笔记/混合批量_0.md').readAsStringSync(),
+          '# 全新文件\n绝不能被恢复覆盖\n',
+        );
+        final dedupedMatches = fixture.fileVault.layout
+            .directoryOf('笔记')
+            .listSync()
+            .whereType<File>()
+            .where((f) {
+              final name = f.uri.pathSegments.last;
+              return name.startsWith('混合批量_0') && name != '混合批量_0.md';
+            })
+            .toList();
+        expect(dedupedMatches, hasLength(1));
+        expect(dedupedMatches.first.readAsStringSync(), '# 混合批量 0\n原始文本内容 0\n');
+
+        // 2. Unrecoverable 4 binary files MUST stay in pending_external_deletes
+        //    and NOT be silently tombstoned by a subsequent scan.
+        expect(controller.bulkDeleteBatches, hasLength(1));
+        expect(controller.bulkDeleteBatches.first.items.length, 4);
+
+        await tester.runAsync(() async {
+          await fixture.fileVault.scanAndDerive();
+        });
+        for (final binId in binFileIds) {
+          final rec = fixture.fileVault.index.byId(binId);
+          expect(rec, isNotNull);
+          expect(rec!.isDeleted, isFalse);
+        }
+      },
+    );
+
+    testWidgets(
+      'P1 regression (#89): showBlinkMigrationDialog hot-switches format 1 -> format 2 -> rollback format 1 cleanly even under BLINK_VAULT_DIR override',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 820);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(
+          () => _TestFixture.create(
+            createLegacyFormat1: true,
+            useVaultDirOverride: true,
+            initialDestination: BlinkNavDestination.notes,
+          ),
+        );
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        expect(fixture!.paths.hasVaultDirOverride, isTrue);
+        expect(fixture.workspace.hasOpenVault, isTrue);
+        expect(fixture.workspace.isLegacyFormat1, isTrue);
+        expect(fixture.workspace.requiresMigration, isTrue);
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await _drainIo(tester);
+
+        // Open migration dialog from desktop left rail.
+        await tester.tap(find.byKey(const Key('desktop_rail_migration_entry')));
+        await _drainIo(
+          tester,
+          until: () => find
+              .byKey(const Key('migration_run_dry_run_btn'))
+              .evaluate()
+              .isNotEmpty,
+        );
+
+        // Step 1: Dry-run rehearsal.
+        await tester.tap(find.byKey(const Key('migration_run_dry_run_btn')));
+        await _drainIo(
+          tester,
+          maxRounds: 400,
+          until: () => find
+              .byKey(const Key('migration_start_btn'))
+              .evaluate()
+              .isNotEmpty,
+        );
+
+        // Step 2: Confirm and execute format 1 -> format 2 migration.
+        await tester.ensureVisible(
+          find.byKey(const Key('migration_start_btn')),
+        );
+        await tester.tap(find.byKey(const Key('migration_start_btn')));
+        await _drainIo(tester);
+        await tester.tap(
+          find.byKey(const Key('migration_confirm_execute_dialog_btn')),
+        );
+        await _drainIo(
+          tester,
+          maxRounds: 600,
+          until: () =>
+              fixture.workspace.isFileNativeMode &&
+              find
+                  .byKey(const Key('migration_rollback_btn'))
+                  .evaluate()
+                  .isNotEmpty,
+        );
+
+        // Workspace MUST have hot-reopened in format 2 under BLINK_VAULT_DIR
+        // without touching customVaultPath!
+        expect(
+          fixture.workspace.hasOpenVault,
+          isTrue,
+          reason:
+              'vaultError=${fixture.workspace.vaultErrorMessage} banner=${fixture.workspace.bannerMessage}',
+        );
+        expect(fixture.workspace.isFileNativeMode, isTrue);
+        expect(fixture.workspace.requiresMigration, isFalse);
+        expect(fixture.lifecycle.settings.customVaultPath, isNull);
+        expect(
+          fixture.workspace.fileVault!.index
+              .activeUnder('')
+              .where((r) => r.kind == VaultFileKind.markdown)
+              .isNotEmpty,
+          isTrue,
+        );
+
+        // Step 3: Execute 30-day rollback inside the same dialog -> format 1.
+        await tester.ensureVisible(
+          find.byKey(const Key('migration_rollback_btn')),
+        );
+        await tester.tap(find.byKey(const Key('migration_rollback_btn')));
+        await _drainIo(tester);
+        await tester.tap(
+          find.byKey(const Key('migration_confirm_rollback_dialog_btn')),
+        );
+        await _drainIo(
+          tester,
+          maxRounds: 600,
+          until: () =>
+              fixture.workspace.isLegacyFormat1 &&
+              find
+                  .byKey(const Key('migration_run_dry_run_btn'))
+                  .evaluate()
+                  .isNotEmpty,
+        );
+
+        // Workspace MUST have hot-reopened back into format 1 cleanly!
+        expect(
+          fixture.workspace.hasOpenVault,
+          isTrue,
+          reason:
+              'vaultError=${fixture.workspace.vaultErrorMessage} banner=${fixture.workspace.bannerMessage}',
+        );
+        expect(fixture.workspace.isLegacyFormat1, isTrue);
+        expect(fixture.workspace.requiresMigration, isTrue);
+        expect(fixture.lifecycle.settings.customVaultPath, isNull);
+        expect(fixture.workspace.vault, isNotNull);
+        expect(fixture.workspace.vault!.isOpen, isTrue);
       },
     );
   });

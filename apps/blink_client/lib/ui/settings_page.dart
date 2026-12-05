@@ -28,7 +28,6 @@ Future<void> showBlinkMigrationDialog({
   required BlinkWorkspaceController workspace,
   VoidCallback? onCompleted,
 }) async {
-  final wasDefaultVault = workspace.lifecycle.settings.customVaultPath == null;
   final vaultDir = workspace.effectiveVaultDir;
   final deviceId =
       workspace.fileVault?.deviceId ??
@@ -51,15 +50,13 @@ Future<void> showBlinkMigrationDialog({
       formatFlipped = true;
     },
     onResumeVaultWork: () async {
-      if (workspace.lifecycle.paths.hasVaultDirOverride) {
-        if (formatFlipped) {
-          workspace.showBanner('格式切换已完成，因数据文件夹由环境变量锁定，请重启 BLINK 以重新加载。');
-        }
-        return;
-      }
-      await workspace.switchVaultDirectory(vaultDir.path);
-      if (wasDefaultVault) {
-        workspace.lifecycle.updateCustomVaultPath(null);
+      final reopened = await workspace.reopenEffectiveVault();
+      if (reopened && formatFlipped) {
+        workspace.showBanner(
+          workspace.isFileNativeMode
+              ? '已完成格式升级并重新加载为文件即正本数据文件夹。'
+              : '已完成格式回滚并重新加载原数据文件夹。',
+        );
       }
     },
   );
@@ -1394,6 +1391,8 @@ class _FilesAndFoldersSettingsSectionState
   late final TextEditingController _attachmentsController;
 
   HistoryStorageStats _historyStats = HistoryStorageStats.empty;
+  FileVault? _lastHistoryStatsVault;
+  String? _lastHistoryStatsPath;
   int _selectedCleanupDays = 30;
   bool _cleaningHistory = false;
   bool _generatingAgentsDoc = false;
@@ -1407,13 +1406,18 @@ class _FilesAndFoldersSettingsSectionState
     _attachmentsController = TextEditingController(
       text: settings.attachmentsFolder,
     );
-    _refreshHistoryStats();
+    _refreshHistoryStats(notify: false);
   }
 
   @override
   void didUpdateWidget(covariant _FilesAndFoldersSettingsSection oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _refreshHistoryStats();
+    final currentVault = widget.workspace.fileVault;
+    final currentPath = widget.workspace.effectiveVaultDir.path;
+    if (!identical(currentVault, _lastHistoryStatsVault) ||
+        currentPath != _lastHistoryStatsPath) {
+      _refreshHistoryStats(notify: false);
+    }
   }
 
   @override
@@ -1424,12 +1428,14 @@ class _FilesAndFoldersSettingsSectionState
     super.dispose();
   }
 
-  void _refreshHistoryStats() {
+  void _refreshHistoryStats({bool notify = true}) {
     final fv = widget.workspace.fileVault;
+    _lastHistoryStatsVault = fv;
+    _lastHistoryStatsPath = widget.workspace.effectiveVaultDir.path;
     final next = (fv != null && fv.isOpen)
         ? VaultHistoryMaintenanceService.inspect(fv)
         : HistoryStorageStats.empty;
-    if (mounted) {
+    if (notify && mounted) {
       setState(() => _historyStats = next);
     } else {
       _historyStats = next;

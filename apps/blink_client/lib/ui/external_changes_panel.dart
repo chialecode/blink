@@ -608,7 +608,7 @@ class _BlinkExternalChangesPanelState extends State<BlinkExternalChangesPanel> {
                     ? null
                     : () =>
                           unawaited(_ctrl.cancelBulkDeleteBatch(batch.batchId)),
-                child: const Text('取消删除'),
+                child: const Text('暂不确认'),
               ),
               OutlinedButton(
                 key: Key('bulk_delete_confirm_${batch.batchId}'),

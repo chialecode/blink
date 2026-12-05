@@ -256,6 +256,9 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       if (nextCtx.file.fileId != _loadedEntryId) {
         final prevId = _loadedEntryId;
         final prevWasFile = prevCtx != null;
+        final prevOsRelPath = _loadedFileOsRelPath ?? prevCtx?.file.osRelPath;
+        final prevBaseSha = _loadedFileBaseSha256;
+        final prevOriginalPrivate = prevCtx?.isPrivate ?? false;
         final prevBody = _currentSerializedMarkdown();
         final prevPrivate = _privacyLocked;
         final prevAllowDowngrade = _pendingPrivacyDowngrade;
@@ -271,15 +274,19 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         if (prevId != null && prevWasFile) {
           oldWidget.workspace.fileWorkspace.setTabDirty(prevId, false);
         }
-        if (prevId != null && prevDirty && !prevHadConflict) {
+        if (prevId != null && prevDirty) {
           if (prevWasFile) {
             unawaited(
-              _persistFileSnapshot(
+              _persistFileOnLeaveOrShutdown(
                 fileId: prevId,
+                osRelPath: prevOsRelPath ?? prevCtx.file.osRelPath,
                 bodyMd: prevBody,
+                baseSha256: prevBaseSha,
+                hadExternalConflict: prevHadConflict,
                 isPrivate: prevPrivate,
-                workspace: oldWidget.workspace,
+                originalWasPrivate: prevOriginalPrivate,
                 allowPrivacyDowngrade: prevAllowDowngrade,
+                workspace: oldWidget.workspace,
               ),
             );
           } else {
@@ -340,14 +347,22 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     if (nextEntry?.id != _loadedEntryId ||
         oldWidget.fileOpenerContext != null) {
       final prevId = _loadedEntryId;
-      final prevWasFile = oldWidget.fileOpenerContext != null;
+      final prevCtx = oldWidget.fileOpenerContext;
+      final prevWasFile = prevCtx != null;
+      final prevOsRelPath = _loadedFileOsRelPath ?? prevCtx?.file.osRelPath;
+      final prevBaseSha = _loadedFileBaseSha256;
+      final prevOriginalPrivate = prevCtx?.isPrivate ?? false;
       final prevBody = _currentSerializedMarkdown();
       final prevPrivate = _privacyLocked;
       final prevAllowDowngrade = _pendingPrivacyDowngrade;
       final prevBlobs = List<String>.of(_attachedBlobSha256s);
       final prevDirty = _isDirty;
+      final prevHadConflict = _externalConflictDiskBody != null;
       _isDirty = false;
       _pendingPrivacyDowngrade = false;
+      _localExternalReloadNotice = null;
+      _externalConflictDiskBody = null;
+      _externalConflictDiskSha = null;
       _cancelTimers();
       if (prevId != null && prevWasFile) {
         oldWidget.workspace.fileWorkspace.setTabDirty(prevId, false);
@@ -355,12 +370,16 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       if (prevId != null && prevDirty) {
         if (prevWasFile) {
           unawaited(
-            _persistFileSnapshot(
+            _persistFileOnLeaveOrShutdown(
               fileId: prevId,
+              osRelPath: prevOsRelPath ?? prevCtx.file.osRelPath,
               bodyMd: prevBody,
+              baseSha256: prevBaseSha,
+              hadExternalConflict: prevHadConflict,
               isPrivate: prevPrivate,
-              workspace: oldWidget.workspace,
+              originalWasPrivate: prevOriginalPrivate,
               allowPrivacyDowngrade: prevAllowDowngrade,
+              workspace: oldWidget.workspace,
             ),
           );
         } else {
@@ -390,7 +409,11 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
   @override
   void dispose() {
     final pendingId = _loadedEntryId;
+    final pendingCtx = widget.fileOpenerContext;
     final pendingWasFile = _isFileMode;
+    final pendingOsRelPath = _loadedFileOsRelPath ?? pendingCtx?.file.osRelPath;
+    final pendingBaseSha = _loadedFileBaseSha256;
+    final pendingOriginalPrivate = pendingCtx?.isPrivate ?? false;
     final pendingBody = _currentSerializedMarkdown();
     final pendingPrivate = _privacyLocked;
     final pendingAllowDowngrade = _pendingPrivacyDowngrade;
@@ -401,6 +424,8 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
 
     _isDirty = false;
     _pendingPrivacyDowngrade = false;
+    _externalConflictDiskBody = null;
+    _externalConflictDiskSha = null;
     _cancelTimers();
     unawaited(_vaultReconcileSub?.cancel());
     unawaited(_vaultDerivationSub?.cancel());
@@ -412,21 +437,22 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     }
     widget.workspace.removeListener(_onWorkspaceChanged);
     widget.workspace.removeDraftFlushHook(_flushForShutdown);
-    if (pendingId != null &&
-        pendingDirty &&
-        !pendingTrashed &&
-        !pendingHadExternalConflict) {
-      if (pendingWasFile) {
+    if (pendingId != null && pendingDirty && !pendingTrashed) {
+      if (pendingWasFile && pendingOsRelPath != null) {
         unawaited(
-          _persistFileSnapshot(
+          _persistFileOnLeaveOrShutdown(
             fileId: pendingId,
+            osRelPath: pendingOsRelPath,
             bodyMd: pendingBody,
+            baseSha256: pendingBaseSha,
+            hadExternalConflict: pendingHadExternalConflict,
             isPrivate: pendingPrivate,
-            workspace: widget.workspace,
+            originalWasPrivate: pendingOriginalPrivate,
             allowPrivacyDowngrade: pendingAllowDowngrade,
+            workspace: widget.workspace,
           ),
         );
-      } else {
+      } else if (!pendingWasFile) {
         unawaited(
           _persistNoteSnapshot(
             entryId: pendingId,
@@ -915,45 +941,36 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     }
     final body = _currentSerializedMarkdown();
     final allowDowngrade = _pendingPrivacyDowngrade;
+    final hadConflict = _externalConflictDiskBody != null;
     _isDirty = false;
     _pendingPrivacyDowngrade = false;
     if (_isFileMode) {
       final ctx = widget.fileOpenerContext;
-      if (ctx != null && ctx.vault.isOpen && ctx.diskFile.existsSync()) {
-        try {
-          final diskSha = sha256OfBytes(ctx.diskFile.readAsBytesSync());
-          if (_externalConflictDiskBody != null ||
-              (_loadedFileBaseSha256 != null &&
-                  diskSha != _loadedFileBaseSha256)) {
-            // Preserve local edits in a sibling conflict copy without
-            // overwriting the external modification on disk (`INV-01`, §6).
-            ctx.vault.writer.saveDraft(
-              FileDraft(
-                draftKey: 'file:$entryId',
-                fileId: entryId,
-                osRelPath: ctx.file.osRelPath,
-                body: body,
-                baseSha256: _loadedFileBaseSha256,
-                updatedAtUtc: DateTime.now().toUtc(),
-              ),
-            );
-            await ctx.vault.writer.flushDraft('file:$entryId');
-            return;
+      final osRelPath = _loadedFileOsRelPath ?? ctx?.file.osRelPath;
+      if (osRelPath != null) {
+        final result = await _persistFileOnLeaveOrShutdown(
+          fileId: entryId,
+          osRelPath: osRelPath,
+          bodyMd: body,
+          baseSha256: _loadedFileBaseSha256,
+          hadExternalConflict: hadConflict,
+          isPrivate: _privacyLocked,
+          originalWasPrivate: ctx?.isPrivate ?? false,
+          allowPrivacyDowngrade: allowDowngrade,
+          workspace: widget.workspace,
+        );
+        if (mounted && _loadedEntryId == entryId) {
+          if (result.wroteConflictCopy) {
+            _externalConflictDiskBody = null;
+            _externalConflictDiskSha = null;
+            widget.workspace.fileWorkspace.setTabDirty(entryId, false);
+          } else if (result.record != null) {
+            _lastPersistedBodyMd = body;
+            _loadedFileBaseSha256 = result.record!.contentSha256;
+            _loadedFileMtimeMs = result.record!.mtimeMs;
+            widget.workspace.fileWorkspace.setTabDirty(entryId, false);
           }
-        } catch (_) {}
-      }
-      final updated = await _persistFileSnapshot(
-        fileId: entryId,
-        bodyMd: body,
-        isPrivate: _privacyLocked,
-        workspace: widget.workspace,
-        allowPrivacyDowngrade: allowDowngrade,
-      );
-      if (updated != null && mounted && _loadedEntryId == entryId) {
-        _lastPersistedBodyMd = body;
-        _loadedFileBaseSha256 = updated.contentSha256;
-        _loadedFileMtimeMs = updated.mtimeMs;
-        widget.workspace.fileWorkspace.setTabDirty(entryId, false);
+        }
       }
       return;
     }
@@ -1120,6 +1137,89 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         setState(() => _isSaving = false);
       }
     }
+  }
+
+  /// Safely persists unsaved local edits on file switch, module switch
+  /// (`dispose`), or shutdown flush (`INV-01`, `INV-03`).
+  ///
+  /// When an external modification conflict is active (or disk SHA drifted
+  /// from [baseSha256]), writes local unsaved content into a deduplicated
+  /// sibling conflict copy and explicitly derives it with sticky privacy
+  /// preserved (`forcePrivateSticky: keepPrivate`) without touching the
+  /// external file on disk.
+  static Future<({VaultFileRecord? record, bool wroteConflictCopy})>
+  _persistFileOnLeaveOrShutdown({
+    required String fileId,
+    required String osRelPath,
+    required String bodyMd,
+    required String? baseSha256,
+    required bool hadExternalConflict,
+    required bool isPrivate,
+    required bool originalWasPrivate,
+    required bool allowPrivacyDowngrade,
+    required BlinkWorkspaceController workspace,
+  }) async {
+    final vault = workspace.fileVault;
+    if (vault == null || !vault.isOpen) {
+      return (record: null, wroteConflictCopy: false);
+    }
+    final latestRec = vault.index.byId(fileId);
+    final activeRelPath = latestRec?.osRelPath ?? osRelPath;
+    final diskFile = vault.layout.fileOf(activeRelPath);
+    var conflictDetected = hadExternalConflict;
+    if (!conflictDetected && baseSha256 != null && diskFile.existsSync()) {
+      try {
+        final diskSha = sha256OfBytes(diskFile.readAsBytesSync());
+        if (diskSha != baseSha256) {
+          conflictDetected = true;
+        }
+      } catch (_) {}
+    }
+
+    if (conflictDetected) {
+      final keepPrivate =
+          isPrivate ||
+          originalWasPrivate ||
+          vault.privacy.getPrivacy(fileId).isPrivate;
+      final conflictRel = _buildExternalConflictCopyPath(
+        vault,
+        activeRelPath,
+        label: '本地未保存',
+      );
+      final written = await vault.writer.writeString(
+        conflictRel,
+        bodyMd,
+        mustNotExist: true,
+        origin: RevisionOrigin.app,
+      );
+      if (written.fileId != null) {
+        await vault.derivations.deriveFile(
+          written.fileId!,
+          content: bodyMd,
+          forcePrivateSticky: keepPrivate,
+        );
+      }
+      try {
+        vault.writer.discardDraft('file:$fileId');
+      } catch (_) {}
+      await workspace.fileWorkspace.refreshAll();
+      workspace.fileWorkspace.showToast(
+        '原文件已被外部修改，未保存内容已保留为冲突副本 ${pathBasename(conflictRel)}',
+      );
+      final conflictRecord = written.fileId != null
+          ? vault.index.byId(written.fileId!)
+          : null;
+      return (record: conflictRecord, wroteConflictCopy: true);
+    }
+
+    final updated = await _persistFileSnapshot(
+      fileId: fileId,
+      bodyMd: bodyMd,
+      isPrivate: isPrivate,
+      workspace: workspace,
+      allowPrivacyDowngrade: allowPrivacyDowngrade,
+    );
+    return (record: updated, wroteConflictCopy: false);
   }
 
   static Future<VaultFileRecord?> _persistFileSnapshot({
@@ -2412,7 +2512,12 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       _loadedFileBaseSha256 = diskSha;
       _loadedFileMtimeMs = diskFile.statSync().modified.millisecondsSinceEpoch;
       _lastPersistedBodyMd = diskText;
-      if (_externalConflictDiskBody != null) {
+      final latestPrivacy = ctx.vault.privacy.getPrivacy(latestRec.fileId);
+      final privacyChanged = latestPrivacy.isPrivate != _privacyLocked;
+      if (privacyChanged) {
+        _privacyLocked = latestPrivacy.isPrivate;
+      }
+      if (_externalConflictDiskBody != null || privacyChanged) {
         setState(() {
           _externalConflictDiskBody = null;
           _externalConflictDiskSha = null;
@@ -2430,6 +2535,8 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       _loadedFileBaseSha256 = diskSha;
       _loadedFileMtimeMs = diskFile.statSync().modified.millisecondsSinceEpoch;
       _lastPersistedBodyMd = diskText;
+      _privacyLocked = ctx.vault.privacy.getPrivacy(latestRec.fileId).isPrivate;
+      _pendingPrivacyDowngrade = false;
       _externalConflictDiskBody = null;
       _externalConflictDiskSha = null;
       if (isExternalRev) {
@@ -2495,10 +2602,17 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
           : (_externalConflictDiskBody ?? '');
       final localBody = _currentSerializedMarkdown();
 
-      // 1. Save external version to a deduplicated sibling conflict copy.
+      // 1. Save external version to a deduplicated sibling conflict copy,
+      //    preserving sticky privacy if either the original file or current
+      //    editor state is private (`INV-03`).
+      final keepCopyPrivate =
+          _privacyLocked ||
+          ctx.isPrivate ||
+          ctx.vault.privacy.getPrivacy(latestRec.fileId).isPrivate;
       final conflictCopyRel = _buildExternalConflictCopyPath(
         ctx.vault,
         latestRec.osRelPath,
+        label: '外部版本',
       );
       final copyWritten = await ctx.vault.writer.writeString(
         conflictCopyRel,
@@ -2510,7 +2624,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         await ctx.vault.derivations.deriveFile(
           copyWritten.fileId!,
           content: externalText,
-          forcePrivateSticky: _privacyLocked,
+          forcePrivateSticky: keepCopyPrivate,
         );
       }
 
@@ -2526,11 +2640,21 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       if (!mounted) {
         return;
       }
+      if (updated == null) {
+        await widget.workspace.fileWorkspace.refreshAll();
+        widget.workspace.showBanner(
+          '写回原文件失败，外部版本已另存为 ${pathBasename(conflictCopyRel)}，本地编辑仍保留在编辑器中。',
+          isError: true,
+        );
+        setState(() {});
+        return;
+      }
       _lastPersistedBodyMd = localBody;
       _loadedFileBaseSha256 =
-          updated?.contentSha256 ??
+          updated.contentSha256 ??
           sha256OfBytes(Uint8List.fromList(utf8.encode(localBody)));
-      _loadedFileMtimeMs = updated?.mtimeMs ?? _loadedFileMtimeMs;
+      _loadedFileMtimeMs = updated.mtimeMs;
+      _privacyLocked = ctx.vault.privacy.getPrivacy(latestRec.fileId).isPrivate;
       _isDirty = false;
       _pendingPrivacyDowngrade = false;
       _externalConflictDiskBody = null;
@@ -2611,6 +2735,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       _lastPersistedBodyMd = externalText;
       _loadedFileBaseSha256 = externalSha;
       _loadedFileMtimeMs = mtimeMs;
+      _privacyLocked = ctx.vault.privacy.getPrivacy(latestRec.fileId).isPrivate;
       _isDirty = false;
       _pendingPrivacyDowngrade = false;
       _externalConflictDiskBody = null;
@@ -2631,8 +2756,9 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
 
   static String _buildExternalConflictCopyPath(
     FileVault vault,
-    String osRelPath,
-  ) {
+    String osRelPath, {
+    String label = '外部版本',
+  }) {
     final slash = osRelPath.lastIndexOf('/');
     final parentRel = slash < 0 ? '' : osRelPath.substring(0, slash);
     final baseName = slash < 0 ? osRelPath : osRelPath.substring(slash + 1);
@@ -2642,7 +2768,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     final stamp =
         '${now.year.toString().padLeft(4, '0')}-${two(now.month)}-'
         '${two(now.day)} ${two(now.hour)}${two(now.minute)}';
-    final desired = '$stem (冲突副本 外部版本 $stamp)$ext';
+    final desired = '$stem (冲突副本 $label $stamp)$ext';
 
     final siblingKeys = <String>{};
     final dir = vault.layout.directoryOf(parentRel);
