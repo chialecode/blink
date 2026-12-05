@@ -395,6 +395,47 @@ typedef RelayStoreFactory = RelayObjectStore Function(
   RelaySecrets secrets,
 );
 
+/// Per-file on-demand download status for format 2 mobile placeholder media
+/// and ebooks (`FR-SYNC-003`, `INV-11`).
+@immutable
+class FileContentTransferState {
+  const FileContentTransferState({
+    required this.fileId,
+    required this.downloadState,
+    this.progress,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  final String fileId;
+  final FileDownloadState downloadState;
+
+  /// Optional `[0.0, 1.0]` download fraction (`null` = indeterminate).
+  final double? progress;
+  final BlinkErrorCode? errorCode;
+  final String? errorMessage;
+
+  bool get isPlaceholder => downloadState == FileDownloadState.placeholder;
+  bool get isDownloading => downloadState == FileDownloadState.downloading;
+  bool get isDownloaded => downloadState == FileDownloadState.downloaded;
+  bool get hasError => errorMessage != null && errorMessage!.isNotEmpty;
+}
+
+/// Outcome of releasing a synced non-textual file's local disk copy
+/// (`FileSyncEngine.evictLocalCopy`, `FR-SYNC-003`).
+@immutable
+class FileEvictResult {
+  const FileEvictResult({
+    required this.evicted,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  final bool evicted;
+  final BlinkErrorCode? errorCode;
+  final String? errorMessage;
+}
+
 /// Client-side M4 sync orchestrator (`INV-01`..`INV-11`, `DEC-032`).
 ///
 /// Manages:
@@ -453,6 +494,20 @@ class BlinkSyncController extends ChangeNotifier {
   final SyncCrypto _crypto = SyncCrypto();
 
   VaultManager? _vault;
+  FileVault? _fileVault;
+  FileSyncEngine? _fileSyncEngine;
+  bool _ownsFileSyncEngine = false;
+  SyncTransport? _overrideFileSyncTransport;
+  int _attachGeneration = 0;
+  Future<void>? _pendingFileVaultAttach;
+  FileVault? _pendingTargetFileVault;
+  StreamSubscription<int>? _fileSeqSub;
+  final Map<String, FileContentTransferState> _fileTransferStates =
+      <String, FileContentTransferState>{};
+  final Map<String, Future<VaultFileRecord?>> _inFlightFileDownloads =
+      <String, Future<VaultFileRecord?>>{};
+  final Set<String> _activeDownloadFileIds = <String>{};
+  final Set<String> _onDemandDownloadedFileIds = <String>{};
   DirectShelfServer? _server;
   bool _initialized = false;
   bool _isStopping = false;
@@ -499,6 +554,16 @@ class BlinkSyncController extends ChangeNotifier {
   StreamSubscription<List<SyncConflict>>? _conflictsSub;
 
   SyncClientConfig get config => _config;
+  FileVault? get fileVault => _fileVault;
+  FileSyncEngine? get fileSyncEngine => _fileSyncEngine;
+  bool get hasOpenFileVault => _fileVault != null && _fileVault!.isOpen;
+  bool get hasFormat2SyncOccurred =>
+      _fileSyncEngine?.hasFormat2SyncOccurred ?? false;
+  Set<String> get downloadingFileIds =>
+      Set<String>.unmodifiable(_activeDownloadFileIds);
+  int get mobileOnDemandThresholdBytes =>
+      _fileSyncEngine?.config.mobileOnDemandThresholdBytes ??
+      const FileSyncConfig().mobileOnDemandThresholdBytes;
   bool get recoveredCorruptSyncSettings => _recoveredCorruptSyncSettings;
   BlinkSyncUiStatus get uiStatus => _uiStatus;
   int get pendingOutboxCount => _pendingOutboxCount;
@@ -563,9 +628,794 @@ class BlinkSyncController extends ChangeNotifier {
     _safeNotify();
   }
 
+  /// Binds an open format 2 [FileVault] and its [FileSyncEngine] so mobile
+  /// clients can inspect placeholder states, download large media/ebooks on
+  /// demand, and evict local copies without deleting remote files
+  /// (`FR-SYNC-003`, `INV-03`, `INV-11`).
+  ///
+  /// Protected by monotonic [_attachGeneration] so concurrent or superseded
+  /// calls never leak an owned [FileSyncEngine] or `seqStream` subscription.
+  Future<void> attachFileVault(
+    FileVault? vault, {
+    FileSyncEngine? engine,
+    SyncTransport? transport,
+    FileSyncConfig? config,
+  }) {
+    final gen = ++_attachGeneration;
+    _pendingTargetFileVault = vault;
+    final future = _attachFileVaultInternal(
+      vault,
+      generation: gen,
+      engine: engine,
+      transport: transport,
+      config: config,
+    );
+    _pendingFileVaultAttach = future;
+    future.whenComplete(() {
+      if (identical(_pendingFileVaultAttach, future)) {
+        _pendingFileVaultAttach = null;
+        _pendingTargetFileVault = null;
+      }
+    });
+    return future;
+  }
+
+  Future<void> _attachFileVaultInternal(
+    FileVault? vault, {
+    required int generation,
+    FileSyncEngine? engine,
+    SyncTransport? transport,
+    FileSyncConfig? config,
+  }) async {
+    if (!_initialized) {
+      await initialize();
+    }
+    if (_isDisposed || generation != _attachGeneration) {
+      return;
+    }
+    await _detachCurrentVault();
+    if (_isDisposed || generation != _attachGeneration) {
+      return;
+    }
+    _isStopping = false;
+    _vault = null;
+
+    if (vault == null || !vault.isOpen) {
+      _fileVault = null;
+      _overrideFileSyncTransport = null;
+      _pendingOutboxCount = 0;
+      _openConflictCount = 0;
+      _openConflicts = const <SyncConflict>[];
+      _pairedDevices = const <SyncDeviceRecord>[];
+      _recomputeBaselineStatus();
+      _safeNotify();
+      return;
+    }
+
+    final FileSyncEngine nextEngine;
+    final bool ownsEngine;
+    if (engine != null) {
+      nextEngine = engine;
+      ownsEngine = false;
+      if (transport != null) {
+        engine.attachDefaultTransport(transport);
+      }
+    } else {
+      nextEngine = FileSyncEngine(
+        vault: vault,
+        config:
+            config ??
+            FileSyncConfig(
+              deviceProfile: isMobile
+                  ? FileSyncDeviceProfile.mobile
+                  : FileSyncDeviceProfile.desktop,
+              blockPrivateRelay: _config.excludePrivateFromRelay,
+            ),
+        defaultTransport: transport,
+      );
+      ownsEngine = true;
+    }
+
+    final snapshot = nextEngine.getSyncStatus();
+    final conflicts = await nextEngine.listOpenConflicts();
+    if (_isDisposed || generation != _attachGeneration || !vault.isOpen) {
+      if (ownsEngine) {
+        await nextEngine.dispose();
+      }
+      return;
+    }
+    final devices = await nextEngine.listDevices();
+    if (_isDisposed || generation != _attachGeneration || !vault.isOpen) {
+      if (ownsEngine) {
+        await nextEngine.dispose();
+      }
+      return;
+    }
+
+    // Defensive cleanup in case an older engine/sub somehow remained bound.
+    await _detachFileSyncEngine();
+    if (_isDisposed || generation != _attachGeneration || !vault.isOpen) {
+      if (ownsEngine) {
+        await nextEngine.dispose();
+      }
+      return;
+    }
+
+    _fileVault = vault;
+    _fileSyncEngine = nextEngine;
+    _ownsFileSyncEngine = ownsEngine;
+    _overrideFileSyncTransport = transport;
+    _pendingOutboxCount = snapshot.pendingOutboxCount;
+    _openConflictCount = snapshot.openConflictCount;
+    _lastObservedSeqId = snapshot.latestSeqId;
+    _lastSyncedAtUtc = snapshot.lastSyncedAtUtc;
+    _openConflicts = conflicts;
+    _pairedDevices = devices;
+
+    _fileSeqSub = nextEngine.seqStream.listen((_) {
+      if (_isDisposed ||
+          generation != _attachGeneration ||
+          !identical(_fileSyncEngine, nextEngine) ||
+          _fileVault == null ||
+          !_fileVault!.isOpen) {
+        return;
+      }
+      final next = nextEngine.getSyncStatus();
+      _pendingOutboxCount = next.pendingOutboxCount;
+      _openConflictCount = next.openConflictCount;
+      _lastObservedSeqId = next.latestSeqId;
+      _lastSyncedAtUtc = next.lastSyncedAtUtc;
+      _recomputeBaselineStatus();
+      _safeNotify();
+    }, onError: (_) {});
+
+    _recomputeBaselineStatus();
+    _safeNotify();
+  }
+
+  /// Ensures [vault] is attached to format 2 [FileSyncEngine] without replacing
+  /// an already-attached custom engine, injected transport, or in-flight attach
+  /// targeting the same [vault].
+  Future<void> ensureFileVaultAttached(FileVault? vault) async {
+    if (vault == null || !vault.isOpen) {
+      if (_fileVault != null || _pendingTargetFileVault != null) {
+        await attachFileVault(null);
+      }
+      return;
+    }
+    if (identical(_fileVault, vault) && _fileSyncEngine != null) {
+      return;
+    }
+    final inFlight = _pendingFileVaultAttach;
+    if (inFlight != null && identical(_pendingTargetFileVault, vault)) {
+      await inFlight;
+      return;
+    }
+    await attachFileVault(vault);
+  }
+
+  /// Attaches or clears an explicit [SyncTransport] override for format 2
+  /// on-demand downloads (used by tests and direct transport injection).
+  void attachFileSyncTransportOverride(SyncTransport? transport) {
+    _overrideFileSyncTransport = transport;
+    _fileSyncEngine?.attachDefaultTransport(transport);
+  }
+
+  /// Returns the current local materialization state for format 2 [fileId].
+  FileDownloadState fileDownloadState(String fileId) {
+    if (_activeDownloadFileIds.contains(fileId)) {
+      return FileDownloadState.downloading;
+    }
+    final engine = _fileSyncEngine;
+    final vault = _fileVault;
+    if (engine == null || vault == null || !vault.isOpen) {
+      return FileDownloadState.downloaded;
+    }
+    return engine.getFileDownloadState(fileId);
+  }
+
+  /// Returns full transfer status (including honest failure diagnostics) for
+  /// format 2 [fileId] (`INV-11`).
+  FileContentTransferState fileTransferState(String fileId) {
+    final liveState = fileDownloadState(fileId);
+    final cached = _fileTransferStates[fileId];
+    if (liveState == FileDownloadState.downloading) {
+      return FileContentTransferState(
+        fileId: fileId,
+        downloadState: FileDownloadState.downloading,
+        progress: cached?.downloadState == FileDownloadState.downloading
+            ? cached?.progress
+            : null,
+      );
+    }
+    if (liveState == FileDownloadState.downloaded) {
+      return FileContentTransferState(
+        fileId: fileId,
+        downloadState: FileDownloadState.downloaded,
+        progress: 1.0,
+      );
+    }
+    return FileContentTransferState(
+      fileId: fileId,
+      downloadState: FileDownloadState.placeholder,
+      errorCode: cached?.errorCode,
+      errorMessage: cached?.errorMessage,
+    );
+  }
+
+  bool isFilePlaceholder(String fileId) =>
+      fileDownloadState(fileId) == FileDownloadState.placeholder;
+
+  bool isFileDownloading(String fileId) =>
+      fileDownloadState(fileId) == FileDownloadState.downloading;
+
+  /// Lists active format 2 files currently deferred as mobile placeholders.
+  List<VaultFileRecord> listPlaceholderFiles() {
+    final engine = _fileSyncEngine;
+    final vault = _fileVault;
+    if (engine == null || vault == null || !vault.isOpen) {
+      return const <VaultFileRecord>[];
+    }
+    return engine.listPlaceholderFiles();
+  }
+
+  /// Whether [file] is eligible for `释放本机副本` (`FR-SYNC-003`, `INV-01`).
+  ///
+  /// Strictly requires:
+  /// 1. At least one format 2 sync cycle has occurred (`hasFormat2SyncOccurred`).
+  /// 2. [file] is non-textual, active, downloaded, and present on disk.
+  /// 3. The latest recorded history revision for [file] is confirmed from
+  ///    remote sync (`RevisionOrigin.sync`) with matching SHA-256 and disk byte
+  ///    size, ensuring local-only or locally modified files are NEVER evicted.
+  bool canEvictLocalCopy(VaultFileRecord file) {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (vault == null || !vault.isOpen || engine == null) {
+      return false;
+    }
+    if (!engine.hasFormat2SyncOccurred) {
+      return false;
+    }
+    if (file.isDeleted || file.kind.isTextual) {
+      return false;
+    }
+    if (fileDownloadState(file.fileId) != FileDownloadState.downloaded) {
+      return false;
+    }
+    final diskFile = vault.layout.fileOf(file.osRelPath);
+    if (!diskFile.existsSync()) {
+      return false;
+    }
+    if (!_hasConfirmedRemoteSyncedCopy(vault, file, diskFile: diskFile)) {
+      return false;
+    }
+    return file.byteSize >= mobileOnDemandThresholdBytes ||
+        _onDemandDownloadedFileIds.contains(file.fileId);
+  }
+
+  static bool _hasConfirmedRemoteSyncedCopy(
+    FileVault vault,
+    VaultFileRecord file, {
+    required File diskFile,
+    String? verifiedDiskSha256,
+  }) {
+    final expectedSha = file.contentSha256;
+    if (expectedSha == null || !isLowerHexSha256(expectedSha)) {
+      return false;
+    }
+    int diskSize;
+    try {
+      diskSize = diskFile.lengthSync();
+    } on FileSystemException {
+      return false;
+    }
+    if (diskSize != file.byteSize) {
+      return false;
+    }
+    if (verifiedDiskSha256 != null && verifiedDiskSha256 != expectedSha) {
+      return false;
+    }
+
+    // 1. Must have a sync metadata record matching this exact content SHA-256
+    //    and zero pending local `file.put` ops in `outbox_ops`.
+    final metaRows = vault.mainDatabase.select(
+      'SELECT last_known_sha256, last_known_deleted, last_content_device_id, '
+      'last_content_client_op_id '
+      'FROM file_sync_meta WHERE file_id = ? LIMIT 1',
+      <Object?>[file.fileId],
+    );
+    if (metaRows.isEmpty) {
+      return false;
+    }
+    final meta = metaRows.first;
+    final lastKnownSha = meta['last_known_sha256'] as String?;
+    final lastKnownDeleted = (meta['last_known_deleted'] as int? ?? 0) != 0;
+    final lastContentDeviceId = meta['last_content_device_id'] as String? ?? '';
+    final lastContentClientOpId =
+        meta['last_content_client_op_id'] as String? ?? '';
+    if (lastKnownDeleted || lastKnownSha != expectedSha) {
+      return false;
+    }
+    final hasPendingPut = vault.mainDatabase.select(
+      "SELECT 1 FROM outbox_ops WHERE entity_type = ? AND entity_id = ? "
+      "AND op_type = ? AND status = 'pending' LIMIT 1",
+      <Object?>[
+        FileSyncEntityTypes.vaultFile,
+        file.fileId,
+        FileSyncOpTypes.filePut,
+      ],
+    ).isNotEmpty;
+    if (hasPendingPut) {
+      return false;
+    }
+
+    // 2a. Received from another synced device (pulled directly or on demand).
+    if (lastContentDeviceId.isNotEmpty &&
+        lastContentDeviceId != vault.deviceId) {
+      final latestRev = vault.history.latestRevision(file.fileId);
+      if (latestRev == null ||
+          latestRev.origin != RevisionOrigin.sync ||
+          latestRev.sha256 != expectedSha ||
+          latestRev.byteSize != diskSize) {
+        return false;
+      }
+      return true;
+    }
+
+    // 2b. Created/edited on this device and confirmed pushed (`status = 'sent'`).
+    if (lastContentClientOpId.isNotEmpty) {
+      final sentRows = vault.mainDatabase.select(
+        "SELECT 1 FROM outbox_ops WHERE entity_type = ? AND entity_id = ? "
+        "AND op_type = ? AND client_op_id = ? AND status = 'sent' LIMIT 1",
+        <Object?>[
+          FileSyncEntityTypes.vaultFile,
+          file.fileId,
+          FileSyncOpTypes.filePut,
+          lastContentClientOpId,
+        ],
+      );
+      if (sentRows.isNotEmpty) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  bool _isFilePrivateForSync(
+    FileVault vault,
+    FileSyncEngine engine,
+    String fileId,
+  ) {
+    if (engine.getFilePrivacy(fileId).level == PrivacyLevel.private) {
+      return true;
+    }
+    final record = vault.index.byId(fileId);
+    if (record != null &&
+        (vault.privacy.getPrivacy(fileId).isPrivate ||
+            vault.privacy.isPathInPrivateFolder(record.osRelPath))) {
+      return true;
+    }
+    return false;
+  }
+
+  bool _shouldBlockPrivateRelayDownload(
+    FileVault vault,
+    FileSyncEngine engine,
+    String fileId, {
+    SyncTransport? transport,
+  }) {
+    if (!_isFilePrivateForSync(vault, engine, fileId)) {
+      return false;
+    }
+    return _config.excludePrivateFromRelay ||
+        engine.config.blockPrivateRelay ||
+        (transport?.excludesPrivateOps ?? false);
+  }
+
+  void clearFileTransferError(String fileId) {
+    final existing = _fileTransferStates[fileId];
+    if (existing == null || !existing.hasError) {
+      return;
+    }
+    _fileTransferStates.remove(fileId);
+    _safeNotify();
+  }
+
+  /// Downloads verified file content on demand for placeholder [fileId] via
+  /// [FileSyncEngine.downloadFileContent] (`FR-SYNC-003`, `INV-03`, `INV-11`).
+  ///
+  /// Coalesces concurrent requests for the same [fileId] and records honest
+  /// per-file errors for `重试` UI without masking failures.
+  Future<VaultFileRecord?> downloadFileContent(
+    String fileId, {
+    SyncTransport? transport,
+  }) {
+    final existing = _inFlightFileDownloads[fileId];
+    if (existing != null) {
+      return existing;
+    }
+    final future = _runDownloadFileContent(fileId, transport: transport);
+    _inFlightFileDownloads[fileId] = future;
+    future.whenComplete(() {
+      if (identical(_inFlightFileDownloads[fileId], future)) {
+        _inFlightFileDownloads.remove(fileId);
+      }
+    });
+    return future;
+  }
+
+  Future<VaultFileRecord?> _runDownloadFileContent(
+    String fileId, {
+    SyncTransport? transport,
+  }) async {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed ||
+        _isStopping ||
+        vault == null ||
+        !vault.isOpen ||
+        engine == null) {
+      _fileTransferStates[fileId] = FileContentTransferState(
+        fileId: fileId,
+        downloadState: FileDownloadState.placeholder,
+        errorCode: BlinkErrorCode.ioError,
+        errorMessage: '数据文件夹或同步引擎尚未就绪，请稍后重试。',
+      );
+      _safeNotify();
+      return null;
+    }
+
+    _activeDownloadFileIds.add(fileId);
+    _fileTransferStates[fileId] = FileContentTransferState(
+      fileId: fileId,
+      downloadState: FileDownloadState.downloading,
+    );
+    _safeNotify();
+
+    try {
+      final injected =
+          transport ?? _overrideFileSyncTransport ?? engine.defaultTransport;
+      VaultFileRecord? downloaded;
+      BlinkException? directError;
+      BlinkException? relayError;
+
+      if (injected != null) {
+        if (injected.isRelayTransport &&
+            _shouldBlockPrivateRelayDownload(
+              vault,
+              engine,
+              fileId,
+              transport: injected,
+            )) {
+          throw BlinkException(
+            code: BlinkErrorCode.privacyBlocked,
+            message: '该文件为私密内容，已按隐私策略拦截经云端中继下载，请连接局域网直连节点后重试。',
+          );
+        }
+        downloaded = await engine.downloadFileContent(
+          fileId,
+          transport: injected,
+        );
+      } else {
+        if (isDirectConfigured) {
+          final token = await secretStore.read(
+            BlinkSecretKeys.directDeviceToken,
+          );
+          final uri = _parseSyncUri(_config.directPeerUrl ?? '');
+          if (token == null || token.isEmpty || uri == null) {
+            directError = BlinkException(
+              code: BlinkErrorCode.authRequired,
+              message: '设备同步令牌缺失，请重新与桌面端配对。',
+            );
+          } else {
+            final directTransport = DirectShelfTransport.forFileSync(
+              baseUri: uri,
+              expectedChannel: expectedChannel,
+              deviceToken: token,
+              requestTimeout: directRequestTimeout,
+            );
+            try {
+              downloaded = await engine.downloadFileContent(
+                fileId,
+                transport: directTransport,
+              );
+            } on BlinkException catch (error) {
+              directError = error;
+            } finally {
+              directTransport.close();
+            }
+          }
+        }
+
+        final shouldTryRelay =
+            downloaded == null &&
+            isRelayConfigured &&
+            (directError == null ||
+                directError.code == BlinkErrorCode.peerAsleep);
+        if (shouldTryRelay) {
+          if (_shouldBlockPrivateRelayDownload(vault, engine, fileId)) {
+            relayError = BlinkException(
+              code: BlinkErrorCode.privacyBlocked,
+              message: '该文件为私密内容，已按隐私策略拦截经云端中继下载，请连接局域网直连节点后重试。',
+            );
+          } else {
+            final secrets = await _loadRelaySecrets();
+            if (secrets.masterKey == null) {
+              relayError = BlinkException(
+                code: BlinkErrorCode.authRequired,
+                message: '缺少云端加密同步主密钥，请前往“设置 → 多端同步”恢复密钥。',
+              );
+            } else {
+              RelayObjectStore? store;
+              try {
+                store = _relayStoreFactory(_config, secrets);
+                final relayTransport = EncryptedRelayTransport.forFileSync(
+                  store: store,
+                  masterKey: secrets.masterKey!,
+                  localVaultId: vault.meta.vaultId,
+                  expectedChannel: expectedChannel,
+                  localDeviceId: vault.deviceId,
+                  excludePrivateFromRelay: _config.excludePrivateFromRelay,
+                  stateStore: engine,
+                );
+                downloaded = await engine.downloadFileContent(
+                  fileId,
+                  transport: relayTransport,
+                );
+              } on BlinkException catch (error) {
+                relayError = error;
+              } finally {
+                store?.close();
+              }
+            }
+          }
+        }
+
+        if (downloaded == null) {
+          final failure =
+              relayError ??
+              directError ??
+              BlinkException(
+                code: BlinkErrorCode.invalidArgument,
+                message: '尚未配置多端同步通道，无法按需下载该文件。请前往“设置 → 多端同步”配对设备或配置云端加密同步。',
+              );
+          throw failure;
+        }
+      }
+
+      _activeDownloadFileIds.remove(fileId);
+      _onDemandDownloadedFileIds.add(fileId);
+      _fileTransferStates[fileId] = FileContentTransferState(
+        fileId: fileId,
+        downloadState: FileDownloadState.downloaded,
+        progress: 1.0,
+      );
+      onVaultDataChanged?.call();
+      _safeNotify();
+      return downloaded;
+    } on BlinkException catch (error) {
+      _activeDownloadFileIds.remove(fileId);
+      _fileTransferStates[fileId] = FileContentTransferState(
+        fileId: fileId,
+        downloadState: FileDownloadState.placeholder,
+        errorCode: error.code,
+        errorMessage: _formatOnDemandDownloadError(error),
+      );
+      _safeNotify();
+      return null;
+    } on BlinkSecretStoreException catch (error) {
+      _activeDownloadFileIds.remove(fileId);
+      _fileTransferStates[fileId] = FileContentTransferState(
+        fileId: fileId,
+        downloadState: FileDownloadState.placeholder,
+        errorCode: BlinkErrorCode.authRequired,
+        errorMessage: '无法从系统安全密钥库读取同步凭据（${error.code}）。',
+      );
+      _safeNotify();
+      return null;
+    } catch (error) {
+      _activeDownloadFileIds.remove(fileId);
+      _fileTransferStates[fileId] = FileContentTransferState(
+        fileId: fileId,
+        downloadState: FileDownloadState.placeholder,
+        errorCode: BlinkErrorCode.ioError,
+        errorMessage: '下载失败：$error',
+      );
+      _safeNotify();
+      return null;
+    }
+  }
+
+  /// Releases the local disk copy of a synced non-textual file [fileId] back to
+  /// `placeholder` state via [FileSyncEngine.evictLocalCopy] (`FR-SYNC-003`,
+  /// `INV-01`).
+  ///
+  /// Dual safety guard against data loss:
+  /// - Refuses when `!engine.hasFormat2SyncOccurred`.
+  /// - Captures any unrecorded local file edits via `captureLocalChanges` and
+  ///   verifies the live disk SHA-256 matches a confirmed remote-synced
+  ///   revision (`RevisionOrigin.sync`) before allowing disk eviction.
+  /// - NEVER emits `file.delete`, NEVER touches `.blink/trash/`, and NEVER sets
+  ///   `vault_files.deleted_at`.
+  Future<FileEvictResult> evictLocalCopy(String fileId) async {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
+      return const FileEvictResult(
+        evicted: false,
+        errorCode: BlinkErrorCode.ioError,
+        errorMessage: '数据文件夹或同步引擎尚未就绪，无法释放本机副本。',
+      );
+    }
+    if (!engine.hasFormat2SyncOccurred) {
+      return const FileEvictResult(
+        evicted: false,
+        errorCode: BlinkErrorCode.conflictPreserved,
+        errorMessage: '当前尚未完成多端同步，为保护本机原文，不支持释放本机副本。',
+      );
+    }
+    if (_activeDownloadFileIds.contains(fileId) ||
+        _inFlightFileDownloads.containsKey(fileId)) {
+      return const FileEvictResult(
+        evicted: false,
+        errorCode: BlinkErrorCode.conflictPreserved,
+        errorMessage: '文件正在下载中，请等待下载完成后再操作。',
+      );
+    }
+    final initialRecord = vault.index.byId(fileId);
+    if (initialRecord == null || initialRecord.isDeleted) {
+      return const FileEvictResult(
+        evicted: false,
+        errorCode: BlinkErrorCode.notFound,
+        errorMessage: '找不到对应文件，无法释放本机副本。',
+      );
+    }
+    if (initialRecord.kind.isTextual) {
+      return const FileEvictResult(
+        evicted: false,
+        errorCode: BlinkErrorCode.invalidArgument,
+        errorMessage: '文本与笔记文件始终保存在本机，不支持释放本机副本。',
+      );
+    }
+    final diskFile = vault.layout.fileOf(initialRecord.osRelPath);
+    if (!diskFile.existsSync()) {
+      return const FileEvictResult(evicted: false);
+    }
+    try {
+      // Capture any unrecorded local additions/overwrites into `outbox_ops`
+      // so unsynced local originals are always blocked before eviction (`INV-01`).
+      await engine.captureLocalChanges(opOrigin: 'app');
+      final refreshed = vault.index.byId(fileId);
+      if (refreshed == null || refreshed.isDeleted) {
+        return const FileEvictResult(
+          evicted: false,
+          errorCode: BlinkErrorCode.notFound,
+          errorMessage: '找不到对应文件，无法释放本机副本。',
+        );
+      }
+      final verifiedSha = sha256OfFileSync(diskFile);
+      if (!_hasConfirmedRemoteSyncedCopy(
+        vault,
+        refreshed,
+        diskFile: diskFile,
+        verifiedDiskSha256: verifiedSha,
+      )) {
+        return const FileEvictResult(
+          evicted: false,
+          errorCode: BlinkErrorCode.conflictPreserved,
+          errorMessage: '该文件尚未确认同步到其他设备或云端，为避免原文丢失，暂不支持释放本机副本。',
+        );
+      }
+
+      final evicted = await engine.evictLocalCopy(fileId);
+      if (evicted) {
+        _fileTransferStates[fileId] = FileContentTransferState(
+          fileId: fileId,
+          downloadState: FileDownloadState.placeholder,
+        );
+        onVaultDataChanged?.call();
+        _safeNotify();
+      }
+      return FileEvictResult(evicted: evicted);
+    } on BlinkException catch (error) {
+      final blockedUnsynced = error.diagnostics.any(
+        (d) => d.code == FileSyncDiagnosticCodes.unsyncedLocalCopyEvictBlocked,
+      );
+      final message = blockedUnsynced
+          ? '该文件尚有未同步的本地改动，请先完成同步后再释放本机副本。'
+          : (error.code == BlinkErrorCode.invalidArgument &&
+                error.message.contains('Text files'))
+          ? '文本与笔记文件始终保存在本机，不支持释放本机副本。'
+          : '释放本机副本失败：${error.message}';
+      return FileEvictResult(
+        evicted: false,
+        errorCode: error.code,
+        errorMessage: message,
+      );
+    } catch (error) {
+      return FileEvictResult(
+        evicted: false,
+        errorCode: BlinkErrorCode.ioError,
+        errorMessage: '释放本机副本失败：$error',
+      );
+    }
+  }
+
+  /// Renames/moves a deferred placeholder file in index + sync metadata without
+  /// requiring local disk bytes (`FileSyncEngine.moveAndRecordFile`).
+  Future<VaultFileRecord?> movePlaceholderFile({
+    required String fileId,
+    required String newLogicalRelPath,
+  }) async {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
+      return null;
+    }
+    if (_activeDownloadFileIds.contains(fileId) ||
+        _inFlightFileDownloads.containsKey(fileId)) {
+      throw BlinkException(
+        code: BlinkErrorCode.conflictPreserved,
+        message: '文件正在下载中，请等待下载完成后再重命名或移动。',
+      );
+    }
+    final result = await engine.moveAndRecordFile(
+      fileId: fileId,
+      newLogicalRelPath: newLogicalRelPath,
+    );
+    onVaultDataChanged?.call();
+    _safeNotify();
+    return result.file;
+  }
+
+  /// Marks a deferred placeholder file deleted and records `file.delete`
+  /// (`FileSyncEngine.deleteAndRecordFile`).
+  Future<bool> deletePlaceholderFile(String fileId) async {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
+      return false;
+    }
+    if (_activeDownloadFileIds.contains(fileId) ||
+        _inFlightFileDownloads.containsKey(fileId)) {
+      throw BlinkException(
+        code: BlinkErrorCode.conflictPreserved,
+        message: '文件正在下载中，请等待下载完成后再删除。',
+      );
+    }
+    await engine.deleteAndRecordFile(fileId);
+    _fileTransferStates.remove(fileId);
+    onVaultDataChanged?.call();
+    _safeNotify();
+    return true;
+  }
+
+  static String _formatOnDemandDownloadError(BlinkException error) {
+    switch (error.code) {
+      case BlinkErrorCode.peerAsleep:
+        return '同步节点当前离线或休眠，请唤醒桌面端或检查网络连接后重试。';
+      case BlinkErrorCode.privacyBlocked:
+        return error.message;
+      case BlinkErrorCode.authRequired:
+      case BlinkErrorCode.deviceRevoked:
+        return '同步凭据已失效，请前往“设置 → 多端同步”重新配对或检查密钥后重试。';
+      case BlinkErrorCode.channelMismatch:
+      case BlinkErrorCode.protocolMismatch:
+        return '同步节点通道或版本不匹配，请确认两端版本一致后重试。';
+      case BlinkErrorCode.notFound:
+        return '远端同步节点暂未找到该文件内容，请先同步后再重试。';
+      default:
+        return error.message.isNotEmpty
+            ? '下载失败：${error.message}'
+            : '下载失败（${error.code.wireCode}），请检查网络后重试。';
+    }
+  }
+
   /// Binds an open [VaultManager], starts desktop host if enabled, connects
   /// SSE wakeup if paired, and runs non-blocking startup auto-sync (`INV-04`).
   Future<void> attachVault(VaultManager? vault) async {
+    _attachGeneration++;
     if (!_initialized) {
       await initialize();
     }
@@ -645,10 +1495,13 @@ class BlinkSyncController extends ChangeNotifier {
   /// embedded desktop HTTP server cleanly BEFORE mirror flush and SQLite WAL
   /// checkpoint (`INV-07`).
   Future<void> stopForShutdown() async {
+    _attachGeneration++;
     _isStopping = true;
     _writeDebounceTimer?.cancel();
     _writeDebounceTimer = null;
     await _cancelVaultSubscriptions();
+    await _fileSeqSub?.cancel();
+    _fileSeqSub = null;
     await _stopSseWakeupLoop();
     final inFlight = _syncInFlight;
     if (inFlight != null) {
@@ -662,6 +1515,14 @@ class BlinkSyncController extends ChangeNotifier {
         await followUp.timeout(const Duration(seconds: 2));
       } catch (_) {}
     }
+    if (_inFlightFileDownloads.isNotEmpty) {
+      try {
+        await Future.wait<void>(
+          _inFlightFileDownloads.values.map((f) => f.then((_) {})),
+        ).timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
+    await _detachFileSyncEngine();
     await _stopDesktopHostInternal();
     if (Platform.isAndroid && !isQuiet) {
       await _androidBridge.releaseMulticastLock();
@@ -1927,6 +2788,25 @@ class BlinkSyncController extends ChangeNotifier {
     await _stopSseWakeupLoop();
     await _stopDesktopHostInternal();
     await _cancelVaultSubscriptions();
+    await _detachFileSyncEngine();
+  }
+
+  Future<void> _detachFileSyncEngine() async {
+    await _fileSeqSub?.cancel();
+    _fileSeqSub = null;
+    final engine = _fileSyncEngine;
+    final owned = _ownsFileSyncEngine;
+    _fileSyncEngine = null;
+    _ownsFileSyncEngine = false;
+    _fileVault = null;
+    _overrideFileSyncTransport = null;
+    _fileTransferStates.clear();
+    _inFlightFileDownloads.clear();
+    _activeDownloadFileIds.clear();
+    _onDemandDownloadedFileIds.clear();
+    if (engine != null && owned) {
+      await engine.dispose();
+    }
   }
 
   Future<void> _cancelVaultSubscriptions() async {
@@ -2032,6 +2912,7 @@ class BlinkSyncController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _attachGeneration++;
     _isStopping = true;
     _isDisposed = true;
     _sseGeneration++;
