@@ -11,6 +11,32 @@ const int kWin32Synchronize = 0x00100000;
 /// `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
 const int kWin32SddlRevision1 = 1;
 
+/// `CTL_CODE(FILE_DEVICE_NAMED_PIPE, 2, METHOD_BUFFERED, FILE_ANY_ACCESS)`.
+const int kFsctlPipeListen = 0x00110008;
+
+/// Unsigned 32-bit `NTSTATUS` values returned directly by `ntdll.dll` I/O
+/// syscalls without relying on thread-local `GetLastError()`.
+const int kStatusSuccess = 0x00000000;
+const int kStatusPending = 0x00000103;
+const int kStatusEndOfFile = 0xC0000011;
+const int kStatusPipeClosing = 0xC00000B1;
+const int kStatusPipeConnected = 0xC00000B2;
+const int kStatusCancelled = 0xC0000120;
+const int kStatusPipeBroken = 0xC000014B;
+
+/// Win32 `IO_STATUS_BLOCK` structure populated directly by `ntdll.dll`
+/// asynchronous I/O calls (`NtFsControlFile`, `NtReadFile`, `NtWriteFile`).
+final class IoStatusBlock extends Struct {
+  @IntPtr()
+  external int statusRaw;
+
+  @IntPtr()
+  external int information;
+
+  /// Unsigned 32-bit `NTSTATUS` completion code.
+  int get ntStatus => statusRaw & 0xFFFFFFFF;
+}
+
 typedef _CreateMutexWNative = Pointer<Void> Function(
   Pointer<SECURITY_ATTRIBUTES> lpMutexAttributes,
   Int32 bInitialOwner,
@@ -79,6 +105,65 @@ typedef GetNamedPipeServerProcessIdDart = int Function(
 typedef _GetLastErrorNative = Uint32 Function();
 typedef GetLastErrorDart = int Function();
 
+typedef _NtFsControlFileNative = Uint32 Function(
+  Pointer<Void> fileHandle,
+  Pointer<Void> event,
+  Pointer<Void> apcRoutine,
+  Pointer<Void> apcContext,
+  Pointer<IoStatusBlock> ioStatusBlock,
+  Uint32 fsControlCode,
+  Pointer<Void> inputBuffer,
+  Uint32 inputBufferLength,
+  Pointer<Void> outputBuffer,
+  Uint32 outputBufferLength,
+);
+typedef NtFsControlFileDart = int Function(
+  Pointer<Void> fileHandle,
+  Pointer<Void> event,
+  Pointer<Void> apcRoutine,
+  Pointer<Void> apcContext,
+  Pointer<IoStatusBlock> ioStatusBlock,
+  int fsControlCode,
+  Pointer<Void> inputBuffer,
+  int inputBufferLength,
+  Pointer<Void> outputBuffer,
+  int outputBufferLength,
+);
+
+typedef _NtReadWriteFileNative = Uint32 Function(
+  Pointer<Void> fileHandle,
+  Pointer<Void> event,
+  Pointer<Void> apcRoutine,
+  Pointer<Void> apcContext,
+  Pointer<IoStatusBlock> ioStatusBlock,
+  Pointer<Void> buffer,
+  Uint32 length,
+  Pointer<Int64> byteOffset,
+  Pointer<Uint32> key,
+);
+typedef NtReadWriteFileDart = int Function(
+  Pointer<Void> fileHandle,
+  Pointer<Void> event,
+  Pointer<Void> apcRoutine,
+  Pointer<Void> apcContext,
+  Pointer<IoStatusBlock> ioStatusBlock,
+  Pointer<Void> buffer,
+  int length,
+  Pointer<Int64> byteOffset,
+  Pointer<Uint32> key,
+);
+
+typedef _NtCancelIoFileExNative = Uint32 Function(
+  Pointer<Void> fileHandle,
+  Pointer<IoStatusBlock> ioRequestToCancel,
+  Pointer<IoStatusBlock> ioStatusBlock,
+);
+typedef NtCancelIoFileExDart = int Function(
+  Pointer<Void> fileHandle,
+  Pointer<IoStatusBlock> ioRequestToCancel,
+  Pointer<IoStatusBlock> ioStatusBlock,
+);
+
 /// Minimal Win32 FFI bindings supplementing `package:win32` 6.4.0 for named
 /// mutexes, pipe waiting, and current-user SDDL security descriptors.
 class BlinkWin32 {
@@ -86,6 +171,27 @@ class BlinkWin32 {
 
   static final DynamicLibrary _kernel32 = DynamicLibrary.open('kernel32.dll');
   static final DynamicLibrary _advapi32 = DynamicLibrary.open('advapi32.dll');
+  static final DynamicLibrary _ntdll = DynamicLibrary.open('ntdll.dll');
+
+  static final NtFsControlFileDart ntFsControlFile = _ntdll
+      .lookupFunction<_NtFsControlFileNative, NtFsControlFileDart>(
+        'NtFsControlFile',
+      );
+
+  static final NtReadWriteFileDart ntReadFile = _ntdll
+      .lookupFunction<_NtReadWriteFileNative, NtReadWriteFileDart>(
+        'NtReadFile',
+      );
+
+  static final NtReadWriteFileDart ntWriteFile = _ntdll
+      .lookupFunction<_NtReadWriteFileNative, NtReadWriteFileDart>(
+        'NtWriteFile',
+      );
+
+  static final NtCancelIoFileExDart ntCancelIoFileEx = _ntdll
+      .lookupFunction<_NtCancelIoFileExNative, NtCancelIoFileExDart>(
+        'NtCancelIoFileEx',
+      );
 
   static final GetLastErrorDart getLastErrorRaw = _kernel32
       .lookupFunction<_GetLastErrorNative, GetLastErrorDart>(

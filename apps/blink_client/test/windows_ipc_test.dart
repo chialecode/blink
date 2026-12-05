@@ -197,6 +197,39 @@ void main() {
           expect(result.exitCodeForQuitForUpdate, 2);
         },
       );
+
+      test('ControlPipeServer rejects oversized payload larger than pipe buffer without deadlocking', () async {
+        final pipeName = '\\\\.\\pipe\\$uniqueTag-oversized-control';
+        final server = await ControlPipeServer.start(
+          pipeName: pipeName,
+          onCommand: (_) async => const ControlResponse.ok(),
+        );
+        addTearDown(server.stop);
+
+        // Larger than the 4096-byte pipe buffer and 4097-byte read cap so
+        // unread bytes remain when the server stops parsing.
+        final largeOversized = await _sendRawInHelperIsolate(pipeName, <int>[
+          ...List<int>.filled(kMaxControlLineBytes + 2048, 0x78),
+          0x0A,
+        ]);
+        expect(largeOversized.status, ControlClientStatus.error);
+        expect(largeOversized.response?.reason, 'invalid_request');
+
+        final ping = await _sendCommandInHelperIsolate(
+          pipeName,
+          ControlCommand.ping,
+        );
+        expect(ping.status, ControlClientStatus.ok);
+        expect(ping.response, const ControlResponse.ok());
+
+        await server.stop();
+
+        final afterStop = await _sendCommandInHelperIsolate(
+          pipeName,
+          ControlCommand.ping,
+        );
+        expect(afterStop.status, ControlClientStatus.noServer);
+      });
     },
   );
 }
