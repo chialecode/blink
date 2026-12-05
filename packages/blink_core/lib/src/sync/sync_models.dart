@@ -5,8 +5,11 @@ import 'package:meta/meta.dart';
 
 import '../models/blink_models.dart';
 
-/// Wire protocol version for BLINK direct & relay sync (`X-Blink-Protocol: 2`).
+/// Wire protocol version for BLINK format 1 direct & relay sync (`X-Blink-Protocol: 2`).
 const int currentSyncProtocolVersion = 2;
+
+/// Wire protocol version for BLINK format 2 file-level sync (`X-Blink-Protocol: 3`, `SPK-FV-05` R3).
+const int currentFileSyncProtocolVersion = 3;
 
 /// Layer classification carried by every [SyncOpEnvelope].
 enum SyncEntityLayer {
@@ -91,6 +94,7 @@ enum SyncConnectionState {
   peerAsleep,
   authRequired,
   deviceRevoked,
+  protocolMismatch,
   privacyBlocked,
   error,
 }
