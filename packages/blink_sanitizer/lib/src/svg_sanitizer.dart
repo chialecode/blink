@@ -211,14 +211,11 @@ StandaloneSvgSanitizeResult sanitizeStandaloneSvg(
     );
   }
 
-  // 6. Pass 1: Element count, DOM depth, ID map, and <use> / paint-server graph checks.
+  // 6. Pass 1: Fast raw DOM node count & nesting depth bounds check (anti-DoS).
   var elementCount = 0;
-  final elementsById = <String, dom.Element>{};
-  final allUseElements = <dom.Element>[];
-  final allRefPaintServers = <dom.Element>[];
   var treeOverflowReason = '';
 
-  void walkForLimits(dom.Element el, int depth) {
+  void walkForRawLimits(dom.Element el, int depth) {
     if (treeOverflowReason.isNotEmpty) {
       return;
     }
@@ -232,29 +229,15 @@ StandaloneSvgSanitizeResult sanitizeStandaloneSvg(
       treeOverflowReason = 'SVG 嵌套层级超过上限（最多 ${limits.maxDomDepth} 层），已拦截防 DoS。';
       return;
     }
-
-    final tag = _svgLocalName(el);
-    final rawId = _findRawAttr(el, 'id')?.trim();
-    if (rawId != null && _safeSvgIdPattern.hasMatch(rawId)) {
-      elementsById.putIfAbsent(rawId, () => el);
-    }
-    if (tag == 'use') {
-      allUseElements.add(el);
-    } else if (tag == 'lineargradient' ||
-        tag == 'radialgradient' ||
-        tag == 'pattern') {
-      allRefPaintServers.add(el);
-    }
-
     for (final child in el.children) {
-      walkForLimits(child, depth + 1);
+      walkForRawLimits(child, depth + 1);
       if (treeOverflowReason.isNotEmpty) {
         return;
       }
     }
   }
 
-  walkForLimits(svgRoot, 1);
+  walkForRawLimits(svgRoot, 1);
   if (treeOverflowReason.isNotEmpty) {
     diagnostics.add(
       SanitizeDiagnostic(
@@ -272,16 +255,65 @@ StandaloneSvgSanitizeResult sanitizeStandaloneSvg(
     );
   }
 
-  // Validate paint server href cycles (linearGradient / radialGradient / pattern).
-  for (final server in allRefPaintServers) {
-    final visited = <dom.Element>{server};
-    dom.Element? cur = server;
+  // 7. Validate root dimensions before building the sanitized SVG AST.
+  final rootDimResult = _validateRootSvgDimensions(
+    svgRoot,
+    limits: limits,
+    diagnostics: diagnostics,
+  );
+  if (rootDimResult.blockedReason != null) {
+    return StandaloneSvgSanitizeResult(
+      svg: '',
+      diagnostics: diagnostics,
+      isBlocked: true,
+      blockReason: rootDimResult.blockedReason,
+      elementCount: elementCount,
+    );
+  }
+
+  // 8. Pass 2: Build the single-source-of-truth sanitized SVG AST (normalized tags,
+  //    control-char-stripped & validated hrefs, deduplicated surviving IDs).
+  final state = _SvgEmitState(limits: limits, diagnostics: diagnostics);
+  final sanitizedRoot = _buildSanitizedSvgElement(
+    svgRoot,
+    state: state,
+    isRoot: true,
+    insideNonRenderingContainer: false,
+  );
+
+  if (state.hardBlockReason != null) {
+    return StandaloneSvgSanitizeResult(
+      svg: '',
+      diagnostics: diagnostics,
+      isBlocked: true,
+      blockReason: state.hardBlockReason,
+      elementCount: elementCount,
+      embeddedBase64Bytes: state.embeddedBase64Bytes,
+    );
+  }
+
+  if (sanitizedRoot == null) {
+    return StandaloneSvgSanitizeResult(
+      svg: '',
+      diagnostics: diagnostics,
+      isBlocked: true,
+      blockReason: '未找到有效的 <svg> 根元素，无法预览。',
+      elementCount: elementCount,
+      embeddedBase64Bytes: state.embeddedBase64Bytes,
+    );
+  }
+
+  // 9. Pass 3: Run paint-server cycle checks and <use> graph anti-DoS checks
+  //    strictly on the sanitized AST that will be serialized.
+  for (final server in state.allRefPaintServers) {
+    final visited = <_SanitizedSvgElement>{server};
+    _SanitizedSvgElement? cur = server;
     while (cur != null) {
-      final targetId = _extractLocalFragmentTarget(cur);
+      final targetId = _extractSanitizedFragmentTarget(cur);
       if (targetId == null) {
         break;
       }
-      final next = elementsById[targetId];
+      final next = state.elementsById[targetId];
       if (next == null) {
         break;
       }
@@ -289,9 +321,8 @@ StandaloneSvgSanitizeResult sanitizeStandaloneSvg(
         diagnostics.add(
           SanitizeDiagnostic(
             code: DiagnosticCode.svgComplexityExceeded,
-            message:
-                'Circular href reference detected in <${_svgLocalName(server)}>',
-            tagName: _svgLocalName(server),
+            message: 'Circular href reference detected in <${server.lowerTag}>',
+            tagName: server.lowerTag,
             detail: '#$targetId',
           ),
         );
@@ -301,17 +332,17 @@ StandaloneSvgSanitizeResult sanitizeStandaloneSvg(
           isBlocked: true,
           blockReason: 'SVG 渐变或图案存在循环引用，已拦截防 DoS。',
           elementCount: elementCount,
+          embeddedBase64Bytes: state.embeddedBase64Bytes,
         );
       }
       cur = next;
     }
   }
 
-  // Validate <use> cycles, nesting depth <= maxUseDepth, and expansion budget <= maxUseExpansions.
-  final useCheck = _checkUseGraph(
-    svgRoot: svgRoot,
-    elementsById: elementsById,
-    allUseElements: allUseElements,
+  final useCheck = _checkSanitizedUseGraph(
+    svgRoot: sanitizedRoot,
+    elementsById: state.elementsById,
+    allUseElements: state.allUseElements,
     limits: limits,
   );
   if (useCheck.error != null) {
@@ -329,47 +360,13 @@ StandaloneSvgSanitizeResult sanitizeStandaloneSvg(
       blockReason: useCheck.error,
       elementCount: elementCount,
       useExpansionCount: useCheck.totalExpansions,
-    );
-  }
-
-  // 7. Pass 2: Validate root dimensions and deterministically serialize sanitized XML.
-  final rootDimResult = _validateRootSvgDimensions(
-    svgRoot,
-    limits: limits,
-    diagnostics: diagnostics,
-  );
-  if (rootDimResult.blockedReason != null) {
-    return StandaloneSvgSanitizeResult(
-      svg: '',
-      diagnostics: diagnostics,
-      isBlocked: true,
-      blockReason: rootDimResult.blockedReason,
-      elementCount: elementCount,
-      useExpansionCount: useCheck.totalExpansions,
-    );
-  }
-
-  final state = _SvgEmitState(limits: limits, diagnostics: diagnostics);
-  final out = StringBuffer();
-  _emitStandaloneSvgElement(
-    svgRoot,
-    out: out,
-    state: state,
-    isRoot: true,
-    insideNonRenderingContainer: false,
-  );
-
-  if (state.hardBlockReason != null) {
-    return StandaloneSvgSanitizeResult(
-      svg: '',
-      diagnostics: diagnostics,
-      isBlocked: true,
-      blockReason: state.hardBlockReason,
-      elementCount: elementCount,
-      useExpansionCount: useCheck.totalExpansions,
       embeddedBase64Bytes: state.embeddedBase64Bytes,
     );
   }
+
+  // 10. Pass 4: Deterministically serialize the validated sanitized AST.
+  final out = StringBuffer();
+  _serializeSanitizedSvgNode(sanitizedRoot, out);
 
   return StandaloneSvgSanitizeResult(
     svg: out.toString(),
@@ -384,6 +381,30 @@ StandaloneSvgSanitizeResult sanitizeStandaloneSvg(
   );
 }
 
+sealed class _SanitizedSvgNode {
+  const _SanitizedSvgNode();
+}
+
+final class _SanitizedSvgText extends _SanitizedSvgNode {
+  const _SanitizedSvgText(this.text);
+
+  final String text;
+}
+
+final class _SanitizedSvgElement extends _SanitizedSvgNode {
+  _SanitizedSvgElement({
+    required this.lowerTag,
+    required this.canonicalTag,
+    required this.attributes,
+    required this.children,
+  });
+
+  final String lowerTag;
+  final String canonicalTag;
+  final Map<String, String> attributes;
+  final List<_SanitizedSvgNode> children;
+}
+
 class _UseGraphCheckResult {
   const _UseGraphCheckResult({required this.totalExpansions, this.error});
 
@@ -391,28 +412,35 @@ class _UseGraphCheckResult {
   final String? error;
 }
 
-_UseGraphCheckResult _checkUseGraph({
-  required dom.Element svgRoot,
-  required Map<String, dom.Element> elementsById,
-  required List<dom.Element> allUseElements,
+_UseGraphCheckResult _checkSanitizedUseGraph({
+  required _SanitizedSvgElement svgRoot,
+  required Map<String, _SanitizedSvgElement> elementsById,
+  required List<_SanitizedSvgElement> allUseElements,
   required StandaloneSvgLimits limits,
 }) {
   final maxVirtualNodes = limits.maxElementCount * 2;
+  final maxTotalTraversalSteps = limits.maxElementCount * 4;
   var totalUseExpansions = 0;
   var totalVirtualNodes = 0;
+  var globalTraversalSteps = 0;
   String? error;
 
   void inspectSubtree(
-    dom.Element el, {
+    _SanitizedSvgElement el, {
     required int useDepth,
-    required Set<dom.Element> activeUseTargets,
+    required Set<_SanitizedSvgElement> activeUseTargets,
     required bool countGlobal,
     required bool skipDefContainers,
   }) {
     if (error != null) {
       return;
     }
-    final tag = _svgLocalName(el);
+    globalTraversalSteps++;
+    if (globalTraversalSteps > maxTotalTraversalSteps) {
+      error = 'SVG <use> 展开后节点数超过安全上限，已拦截防 DoS。';
+      return;
+    }
+    final tag = el.lowerTag;
     if (skipDefContainers && _nonRenderingDefTags.contains(tag)) {
       return;
     }
@@ -425,7 +453,7 @@ _UseGraphCheckResult _checkUseGraph({
     }
 
     if (tag == 'use') {
-      final targetId = _extractLocalFragmentTarget(el);
+      final targetId = _extractSanitizedFragmentTarget(el);
       if (targetId != null) {
         final target = elementsById[targetId];
         if (target != null) {
@@ -460,15 +488,17 @@ _UseGraphCheckResult _checkUseGraph({
     }
 
     for (final child in el.children) {
-      inspectSubtree(
-        child,
-        useDepth: useDepth,
-        activeUseTargets: activeUseTargets,
-        countGlobal: countGlobal,
-        skipDefContainers: skipDefContainers,
-      );
-      if (error != null) {
-        return;
+      if (child is _SanitizedSvgElement) {
+        inspectSubtree(
+          child,
+          useDepth: useDepth,
+          activeUseTargets: activeUseTargets,
+          countGlobal: countGlobal,
+          skipDefContainers: skipDefContainers,
+        );
+        if (error != null) {
+          return;
+        }
       }
     }
   }
@@ -477,7 +507,7 @@ _UseGraphCheckResult _checkUseGraph({
   inspectSubtree(
     svgRoot,
     useDepth: 0,
-    activeUseTargets: <dom.Element>{},
+    activeUseTargets: <_SanitizedSvgElement>{},
     countGlobal: true,
     skipDefContainers: true,
   );
@@ -488,20 +518,29 @@ _UseGraphCheckResult _checkUseGraph({
     );
   }
 
-  // Also check every <use> node (including inside <defs>/<symbol>) for cycles
-  // or nested bombs even if unreferenced at the root.
+  // Also check every surviving <use> node (including inside <defs>/<symbol>)
+  // for cycles or nested bombs even if unreferenced at the root, bounded by
+  // both per-root virtual node limits and the global traversal step budget.
   for (final useEl in allUseElements) {
     var localExpansions = 0;
+    var localVirtualNodes = 0;
     void inspectDefUse(
-      dom.Element el,
+      _SanitizedSvgElement el,
       int useDepth,
-      Set<dom.Element> activeTargets,
+      Set<_SanitizedSvgElement> activeTargets,
     ) {
       if (error != null) {
         return;
       }
-      if (_svgLocalName(el) == 'use') {
-        final targetId = _extractLocalFragmentTarget(el);
+      globalTraversalSteps++;
+      localVirtualNodes++;
+      if (localVirtualNodes > maxVirtualNodes ||
+          globalTraversalSteps > maxTotalTraversalSteps) {
+        error = 'SVG <use> 展开后节点数超过安全上限，已拦截防 DoS。';
+        return;
+      }
+      if (el.lowerTag == 'use') {
+        final targetId = _extractSanitizedFragmentTarget(el);
         if (targetId != null) {
           final target = elementsById[targetId];
           if (target != null) {
@@ -527,14 +566,16 @@ _UseGraphCheckResult _checkUseGraph({
         }
       }
       for (final child in el.children) {
-        inspectDefUse(child, useDepth, activeTargets);
-        if (error != null) {
-          return;
+        if (child is _SanitizedSvgElement) {
+          inspectDefUse(child, useDepth, activeTargets);
+          if (error != null) {
+            return;
+          }
         }
       }
     }
 
-    inspectDefUse(useEl, 0, <dom.Element>{});
+    inspectDefUse(useEl, 0, <_SanitizedSvgElement>{});
     if (error != null) {
       return _UseGraphCheckResult(
         totalExpansions: totalUseExpansions,
@@ -644,30 +685,34 @@ class _SvgEmitState {
 
   final StandaloneSvgLimits limits;
   final List<SanitizeDiagnostic> diagnostics;
+  final Map<String, _SanitizedSvgElement> elementsById =
+      <String, _SanitizedSvgElement>{};
+  final List<_SanitizedSvgElement> allUseElements = <_SanitizedSvgElement>[];
+  final List<_SanitizedSvgElement> allRefPaintServers =
+      <_SanitizedSvgElement>[];
   int embeddedBase64Bytes = 0;
   bool hasDrawableContent = false;
   String? hardBlockReason;
 }
 
-void _emitStandaloneSvgElement(
+_SanitizedSvgElement? _buildSanitizedSvgElement(
   dom.Element element, {
-  required StringBuffer out,
   required _SvgEmitState state,
   required bool isRoot,
   required bool insideNonRenderingContainer,
 }) {
   if (state.hardBlockReason != null) {
-    return;
+    return null;
   }
 
   final tag = _svgLocalName(element);
   if (tag.isEmpty) {
-    return;
+    return null;
   }
 
   // Silently drop benign XML metadata containers (e.g. Inkscape/Illustrator metadata).
   if (tag == 'metadata') {
-    return;
+    return null;
   }
 
   if (!_allowedStandaloneSvgTags.contains(tag)) {
@@ -678,7 +723,7 @@ void _emitStandaloneSvgElement(
         tagName: tag,
       ),
     );
-    return;
+    return null;
   }
 
   // Handle `<style>` inside standalone SVG via CSS L3 compiler.
@@ -690,21 +735,26 @@ void _emitStandaloneSvgElement(
     }
     final cssRes = sanitizeStandaloneSvgStylesheet(rawCss);
     state.diagnostics.addAll(cssRes.diagnostics);
-    if (cssRes.css.isNotEmpty && !cssRes.css.contains('<')) {
-      out.write('<style>');
-      out.write(cssRes.css);
-      out.write('</style>');
+    if (cssRes.css.isEmpty || cssRes.css.contains('<')) {
+      return null;
     }
-    return;
+    final safeCss = cssRes.css.replaceAll(']]>', '] ]>');
+    return _SanitizedSvgElement(
+      lowerTag: 'style',
+      canonicalTag: 'style',
+      attributes: const <String, String>{},
+      children: <_SanitizedSvgNode>[_SanitizedSvgText(safeCss)],
+    );
   }
 
   // Handle `<title>` and `<desc>` as escaped plain text only.
   if (tag == 'title' || tag == 'desc') {
-    final text = element.text;
-    out.write('<$tag>');
-    out.write(_escapeXmlText(text));
-    out.write('</$tag>');
-    return;
+    return _SanitizedSvgElement(
+      lowerTag: tag,
+      canonicalTag: tag,
+      attributes: const <String, String>{},
+      children: <_SanitizedSvgNode>[_SanitizedSvgText(element.text)],
+    );
   }
 
   final cleanAttrs = <String, String>{};
@@ -767,10 +817,13 @@ void _emitStandaloneSvgElement(
         state: state,
       );
       if (state.hardBlockReason != null) {
-        return;
+        return null;
       }
+      // Explicit `href` takes precedence over legacy `xlink:href` if both are valid;
+      // if `href` was invalid/empty and `xlink:href` is valid, `xlink:href` promotes
+      // to `href` AND is seen identically by Pass 3 graph validation.
       if (sanitizedHref != null) {
-        cleanAttrs['href'] = sanitizedHref;
+        cleanAttrs.putIfAbsent('href', () => sanitizedHref);
       }
       continue;
     }
@@ -900,9 +953,9 @@ void _emitStandaloneSvgElement(
     cleanAttrs['xmlns'] = 'http://www.w3.org/2000/svg';
   }
 
-  // Drop <image> or <use> if its href was missing or stripped.
+  // Drop <image> or <use> if its href was missing or stripped BEFORE registering any id.
   if ((tag == 'image' || tag == 'use') && !cleanAttrs.containsKey('href')) {
-    return;
+    return null;
   }
 
   final childNonRendering =
@@ -912,28 +965,81 @@ void _emitStandaloneSvgElement(
   }
 
   final canonicalTag = _canonicalStandaloneSvgTagNames[tag] ?? tag;
-  _writeXmlOpeningTag(out, canonicalTag, cleanAttrs);
+  final children = <_SanitizedSvgNode>[];
+  final sanitizedNode = _SanitizedSvgElement(
+    lowerTag: tag,
+    canonicalTag: canonicalTag,
+    attributes: cleanAttrs,
+    children: children,
+  );
+
+  // Register surviving ID uniquely; strip duplicate IDs so graph checks and XML
+  // rendering strictly agree on which single element owns `#id`.
+  final survivingId = cleanAttrs['id'];
+  if (survivingId != null) {
+    if (state.elementsById.containsKey(survivingId)) {
+      cleanAttrs.remove('id');
+      state.diagnostics.add(
+        SanitizeDiagnostic(
+          code: DiagnosticCode.disallowedAttr,
+          message: 'Duplicate id attribute "$survivingId" stripped on <$tag>',
+          tagName: tag,
+          attributeName: 'id',
+          detail: survivingId,
+        ),
+      );
+    } else {
+      state.elementsById[survivingId] = sanitizedNode;
+    }
+  }
+
+  if (tag == 'use') {
+    state.allUseElements.add(sanitizedNode);
+  } else if (tag == 'lineargradient' ||
+      tag == 'radialgradient' ||
+      tag == 'pattern') {
+    state.allRefPaintServers.add(sanitizedNode);
+  }
 
   for (final child in element.nodes) {
     if (state.hardBlockReason != null) {
-      return;
+      return null;
     }
     if (child is dom.Text) {
       if (tag == 'text' || tag == 'tspan' || tag == 'textpath') {
-        out.write(_escapeXmlText(child.data));
+        children.add(_SanitizedSvgText(child.data));
       }
     } else if (child is dom.Element) {
-      _emitStandaloneSvgElement(
+      final cleanChild = _buildSanitizedSvgElement(
         child,
-        out: out,
         state: state,
         isRoot: false,
         insideNonRenderingContainer: childNonRendering,
       );
+      if (cleanChild != null) {
+        children.add(cleanChild);
+      }
     }
   }
 
-  out.write('</$canonicalTag>');
+  return sanitizedNode;
+}
+
+void _serializeSanitizedSvgNode(_SanitizedSvgNode node, StringBuffer out) {
+  switch (node) {
+    case _SanitizedSvgText(:final text):
+      out.write(_escapeXmlText(text));
+    case _SanitizedSvgElement(
+      :final canonicalTag,
+      :final attributes,
+      :final children,
+    ):
+      _writeXmlOpeningTag(out, canonicalTag, attributes);
+      for (final child in children) {
+        _serializeSanitizedSvgNode(child, out);
+      }
+      out.write('</$canonicalTag>');
+  }
 }
 
 String? _validateStandaloneHref({
@@ -1180,16 +1286,12 @@ _ParsedSvgLength? _parseSvgCanvasLength(String raw, double maxDimension) {
   return _ParsedSvgLength(px: px, isPercentage: false);
 }
 
-String? _extractLocalFragmentTarget(dom.Element el) {
-  final raw = (_findRawAttr(el, 'href') ?? _findRawAttr(el, 'xlink:href'))
-      ?.trim();
-  if (raw == null || raw.isEmpty) {
+String? _extractSanitizedFragmentTarget(_SanitizedSvgElement el) {
+  final href = el.attributes['href'];
+  if (href == null || !href.startsWith('#') || href.length <= 1) {
     return null;
   }
-  if (_safeSvgFragmentRefPattern.hasMatch(raw)) {
-    return raw.substring(1);
-  }
-  return null;
+  return href.substring(1);
 }
 
 String? _findRawAttr(dom.Element el, String lowerName) {

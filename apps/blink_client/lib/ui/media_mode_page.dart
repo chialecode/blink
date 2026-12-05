@@ -592,7 +592,7 @@ class _BlinkMediaModePageState extends State<BlinkMediaModePage> {
                             constraints.maxWidth - horizontalPadding * 2,
                           );
                           final columns = math.max(
-                            2,
+                            1,
                             ((usableWidth + spacing) / (tileSize + spacing))
                                 .floor(),
                           );
@@ -770,7 +770,10 @@ class _BlinkMediaModePageState extends State<BlinkMediaModePage> {
     BlinkColorTokens tokens,
     List<VaultFileRecord> visibleItems,
   ) {
-    final count = _mediaController.selectedCount;
+    final visibleIds = visibleItems.map((e) => e.fileId).toSet();
+    final count = _mediaController.selectedFileIds
+        .where(visibleIds.contains)
+        .length;
     final allSelected = visibleItems.isNotEmpty && count >= visibleItems.length;
     return Container(
       key: const Key('media_batch_action_bar'),

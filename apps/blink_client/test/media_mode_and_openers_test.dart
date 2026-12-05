@@ -10,8 +10,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_app.dart';
+import 'package:blink_client/application/file_workspace_controller.dart';
 import 'package:blink_client/application/media_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
+import 'package:blink_client/ui/media_mode_page.dart';
 import 'package:blink_client/platform/build_info.dart';
 import 'package:blink_client/platform/cli_args.dart';
 import 'package:blink_client/platform/desktop_settings.dart';
@@ -431,7 +433,8 @@ void main() {
       expect(cache.memoryEntryCount, lessThanOrEqualTo(3));
       expect(cache.memoryUsedBytes, lessThanOrEqualTo(24 * 1024));
 
-      // Disk LRU under `.blink/cache/thumbs/` bounded at <= 250 bytes (each thumb 100 bytes -> <= 2 files).
+      // Flush throttled background Isolate disk LRU eviction and enforce <= 250 bytes.
+      await cache.enforceDiskLruBudget();
       final diskFiles = cache.thumbsDir
           .listSync(recursive: true)
           .whereType<File>()
@@ -442,6 +445,106 @@ void main() {
       );
       expect(totalDiskBytes, lessThanOrEqualTo(250));
       expect(diskFiles.length, lessThanOrEqualTo(2));
+    });
+
+    test('MediaThumbnailCache blocks path traversal keys, throttles disk scans, and refuses symlinks (INV-12)', () async {
+      final dir = Directory.systemTemp.createTempSync('blink_thumb_sec_74_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      final cacheRoot = Directory('${dir.path}${Platform.pathSeparator}cache');
+      final cache = MediaThumbnailCache(
+        cacheRootDir: cacheRoot,
+        diskMaxBytes: 1024 * 1024,
+        memoryMaxBytes: 64 * 1024,
+        memoryMaxItems: 8,
+        maxConcurrent: 2,
+        rasterBuilder: (File file, int maxDim) async => (
+          pngBytes: Uint8List.fromList(List<int>.filled(64, 7)),
+          width: 16,
+          height: 16,
+        ),
+      );
+      addTearDown(() async {
+        await cache.flushDiskEviction();
+        cache.dispose();
+      });
+
+      // 1. Malicious contentSha256 falls back to safe hex key; direct diskCacheFileFor rejects traversal.
+      final maliciousRecord = VaultFileRecord(
+        fileId: 'bad_sha_file',
+        relPath: '媒体/test.png',
+        canonicalKey: '媒体/test.png',
+        localRelPath: '媒体/test.png',
+        localCanonicalKey: '媒体/test.png',
+        osRelPath: '媒体/test.png',
+        kind: VaultFileKind.image,
+        ext: 'png',
+        byteSize: 64,
+        mtimeMs: 1000,
+        contentSha256: '../../../../outside_target',
+        createdAt: '2026-12-05T10:00:00Z',
+        firstSeenAtUtc: DateTime.utc(2026, 12, 5),
+      );
+      final safeKey = MediaThumbnailCache.cacheKeyFor(maliciousRecord);
+      expect(RegExp(r'^[0-9a-f]{16,64}$').hasMatch(safeKey), isTrue);
+      expect(safeKey, isNot(contains('..')));
+      expect(
+        () => cache.diskCacheFileFor('../../../../outside_target'),
+        throwsArgumentError,
+      );
+      expect(
+        () => cache.diskCacheFileFor('not-hex-key-123456'),
+        throwsArgumentError,
+      );
+      expect(() => cache.diskCacheFileFor('deadbeef'), throwsArgumentError);
+
+      // 2. Single small write does NOT trigger full-tree disk LRU scan on every write.
+      final regularImg = File('${dir.path}${Platform.pathSeparator}normal.png')
+        ..writeAsBytesSync(_validPngBytes);
+      final loaded = await cache.loadThumbnail(
+        record: maliciousRecord,
+        diskFile: regularImg,
+      );
+      expect(loaded.isSuccess, isTrue);
+      expect(cache.scheduledEvictionCount, 0);
+
+      // 3. Symlink rejection (`INV-12`) for both probeMediaDurationSync and MediaThumbnailCache.
+      final targetWav = File('${dir.path}${Platform.pathSeparator}real.wav')
+        ..writeAsBytesSync(_buildSyntheticWavBytes(durationSeconds: 15));
+      final wavLink = Link('${dir.path}${Platform.pathSeparator}link.wav');
+      final imgLink = Link('${dir.path}${Platform.pathSeparator}link.png');
+      var symlinksSupported = true;
+      try {
+        wavLink.createSync(targetWav.path);
+        imgLink.createSync(regularImg.path);
+      } on FileSystemException {
+        // Windows without Developer Mode / SeCreateSymbolicLinkPrivilege.
+        symlinksSupported = false;
+      }
+      if (symlinksSupported) {
+        expect(probeMediaDurationSync(File(wavLink.path)), isNull);
+        final linkRec = VaultFileRecord(
+          fileId: 'sym_img',
+          relPath: 'link.png',
+          canonicalKey: 'link.png',
+          localRelPath: 'link.png',
+          localCanonicalKey: 'link.png',
+          osRelPath: 'link.png',
+          kind: VaultFileKind.image,
+          ext: 'png',
+          byteSize: 64,
+          mtimeMs: 1001,
+          contentSha256: '11223344556677889900aabbccddeeff',
+          createdAt: '2026-12-05T10:00:00Z',
+          firstSeenAtUtc: DateTime.utc(2026, 12, 5),
+        );
+        final symRes = await cache.loadThumbnail(
+          record: linkRec,
+          diskFile: File(imgLink.path),
+        );
+        expect(symRes.isSuccess, isFalse);
+        expect(symRes.errorMessage, contains('符号链接'));
+      }
     });
   });
 
@@ -874,6 +977,198 @@ void main() {
           fixture.fileVault.layout.fileOf('课程/02_深入.mp4').readAsBytesSync(),
           equals(mp4Bytes2),
         );
+      },
+    );
+
+    testWidgets(
+      'fullscreen overlay closes cleanly on sibling next and auto-advance without disposed-controller errors',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final createdControllers = <QuietStubBlinkMediaController>[];
+        final fixture = await tester.runAsync(
+          () => _MediaFixture.create(
+            initialDestination: BlinkNavDestination.explorer,
+            mediaControllerFactory: ({required bool isVideo}) {
+              final ctrl = QuietStubBlinkMediaController(
+                isVideo: isVideo,
+                fallbackDuration: const Duration(seconds: 40),
+              );
+              createdControllers.add(ctrl);
+              return ctrl;
+            },
+          ),
+        );
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        late String vid1Id;
+        late String vid2Id;
+        await tester.runAsync(() async {
+          final fv = fixture!.fileVault;
+          vid1Id = (await fv.writer.writeBytes(
+            '剧集/ep01.mp4',
+            _buildSyntheticMp4Bytes(durationSeconds: 40),
+          )).fileId!;
+          vid2Id = (await fv.writer.writeBytes(
+            '剧集/ep02.mp4',
+            _buildSyntheticMp4Bytes(durationSeconds: 50),
+          )).fileId!;
+          await fv.scanAndDerive();
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Open ep01, enter fullscreen, click Next inside fullscreen.
+        fixture.workspace.fileWorkspace.openFile(vid1Id, activate: true);
+        await _drainIo(tester);
+
+        await tester.tap(
+          find.byKey(const Key('video_player_fullscreen_button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('video_player_fullscreen_overlay')),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const Key('video_player_fullscreen_overlay')),
+            matching: find.byKey(const Key('video_player_next_button')),
+          ),
+        );
+        await _drainIo(tester);
+
+        expect(tester.takeException(), isNull);
+        expect(
+          find.byKey(const Key('video_player_fullscreen_overlay')),
+          findsNothing,
+        );
+        expect(fixture.workspace.fileWorkspace.activeTabFileId, vid2Id);
+
+        // 2. Switch back to ep01, enter fullscreen, trigger EOF auto-advance.
+        fixture.workspace.fileWorkspace.openFile(vid1Id, activate: true);
+        await _drainIo(tester);
+        final ep1Ctrl = createdControllers.last;
+
+        await tester.tap(
+          find.byKey(const Key('video_player_fullscreen_button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('video_player_fullscreen_overlay')),
+          findsOneWidget,
+        );
+
+        ep1Ctrl.simulateComplete();
+        await _drainIo(tester);
+
+        expect(tester.takeException(), isNull);
+        expect(
+          find.byKey(const Key('video_player_fullscreen_overlay')),
+          findsNothing,
+        );
+        expect(fixture.workspace.fileWorkspace.activeTabFileId, vid2Id);
+      },
+    );
+
+    testWidgets(
+      'Media Mode prunes invisible selection on filter switch and renders narrow viewport without overflow',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(_MediaFixture.create);
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        late String imgId;
+        late String vidId;
+        await tester.runAsync(() async {
+          final fv = fixture!.fileVault;
+          imgId = (await fv.writer.writeBytes(
+            '素材/keep_or_trash.png',
+            _validPngBytes,
+          )).fileId!;
+          vidId = (await fv.writer.writeBytes(
+            '素材/must_survive.mp4',
+            _buildSyntheticMp4Bytes(durationSeconds: 30),
+          )).fileId!;
+          await fv.scanAndDerive();
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await _drainIo(tester);
+
+        // Enter multi-select in 全部媒体 and select both the image and the video.
+        await tester.tap(find.byKey(const Key('media_select_mode_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(Key('file_media_item_$imgId')));
+        await tester.tap(find.byKey(Key('file_media_item_$vidId')));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 2 项'), findsOneWidget);
+
+        // Switch filter to 图片 only; video selection MUST be pruned immediately.
+        await tester.tap(find.byKey(const Key('files_filter_image')));
+        await tester.pumpAndSettle();
+        expect(find.text('已选 1 项'), findsOneWidget);
+
+        // Batch trash MUST trash ONLY the visible image and leave the invisible video intact.
+        await tester.tap(find.byKey(const Key('media_batch_trash_button')));
+        await _drainIo(tester);
+
+        final imgRec = fixture.fileVault.repository.getFile(imgId);
+        final vidRec = fixture.fileVault.repository.getFile(vidId);
+        expect(imgRec == null || imgRec.isDeleted, isTrue);
+        expect(
+          fixture.fileVault.layout.fileOf('素材/keep_or_trash.png').existsSync(),
+          isFalse,
+        );
+        expect(vidRec, isNotNull);
+        expect(vidRec!.isDeleted, isFalse);
+        expect(
+          fixture.fileVault.layout.fileOf('素材/must_survive.mp4').existsSync(),
+          isTrue,
+        );
+
+        // Narrow viewport (< 332px) collapses BlinkMediaModePage to 1 column with zero overflow.
+        fixture.workspace.fileWorkspace.setMediaFilter(FileMediaFilter.all);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 300,
+                height: 720,
+                child: BlinkMediaModePage(workspace: fixture.workspace),
+              ),
+            ),
+          ),
+        );
+        await _drainIo(tester);
+        expect(
+          find.byKey(const Key('media_varied_extent_list')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
       },
     );
 

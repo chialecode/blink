@@ -376,5 +376,171 @@ void main() {
         contains(DiagnosticCode.cssUrlBlocked),
       );
     });
+
+    test('escapes XML special characters inside <style> (e.g. & in font-family) for well-formed XML', () {
+      const svgWithAmpCss = '''
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <style>
+    .label { font-family: "A & B", sans-serif; fill: #2457B2; }
+  </style>
+  <text x="10" y="20" class="label">Hi &amp; Bye</text>
+</svg>
+''';
+      final res = sanitizeStandaloneSvg(svgWithAmpCss);
+      expect(res.isBlocked, isFalse);
+      expect(res.svg, contains('fill: #2457B2'));
+      expect(res.svg, contains('&amp;'));
+      // No unescaped raw `&` outside XML entities inside `<style>...</style>`.
+      final styleMatch = RegExp(r'<style>([\s\S]*?)</style>')
+          .firstMatch(res.svg);
+      expect(styleMatch, isNotNull);
+      expect(
+        RegExp(r'&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)')
+            .hasMatch(styleMatch!.group(1)!),
+        isFalse,
+      );
+    });
+  });
+
+  group('standaloneSvg single-source anti-DoS bypass regressions', () {
+    test('blocks empty/invalid href shadowing valid xlink:href on <use> and gradients', () {
+      const useCycleBypass = '''
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
+  <defs>
+    <g id="a"><use href="" xlink:href="#b"/></g>
+    <g id="b"><use href="https://evil.example/x" xlink:href="#a"/></g>
+  </defs>
+  <use href="" xlink:href="#a"/>
+</svg>
+''';
+      final useRes = sanitizeStandaloneSvg(useCycleBypass);
+      expect(useRes.isBlocked, isTrue);
+      expect(useRes.svg, isEmpty);
+
+      const gradCycleBypass = '''
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="g1" href="https://evil.example/x" xlink:href="#g2"/>
+    <linearGradient id="g2" href="" xlink:href="#g1"/>
+  </defs>
+  <rect width="50" height="50" fill="url(#g1)"/>
+</svg>
+''';
+      final gradRes = sanitizeStandaloneSvg(gradCycleBypass);
+      expect(gradRes.isBlocked, isTrue);
+      expect(gradRes.svg, isEmpty);
+    });
+
+    test('blocks control-character smuggled href (e.g. &#x01;#b) cycle and expansion bypass', () {
+      const ctrlCycleSvg = '''
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <g id="a"><use href="&#x01;#b"/></g>
+    <g id="b"><use href="&#x02;#a"/></g>
+  </defs>
+  <use href="&#x01;#a"/>
+</svg>
+''';
+      final ctrlCycleRes = sanitizeStandaloneSvg(ctrlCycleSvg);
+      expect(ctrlCycleRes.isBlocked, isTrue);
+      expect(ctrlCycleRes.svg, isEmpty);
+
+      final bombBuf = StringBuffer(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs>',
+      );
+      bombBuf.write('<rect id="g0" width="1" height="1"/>');
+      for (var level = 1; level <= 3; level++) {
+        bombBuf.write('<g id="g$level">');
+        for (var i = 0; i < 10; i++) {
+          bombBuf.write('<use href="&#x01;#g${level - 1}"/>');
+        }
+        bombBuf.write('</g>');
+      }
+      bombBuf.write('</defs><use href="&#x01;#g3"/></svg>');
+      final bombRes = sanitizeStandaloneSvg(bombBuf.toString());
+      expect(bombRes.isBlocked, isTrue);
+      expect(bombRes.svg, isEmpty);
+    });
+
+    test('blocks dropped-element ID shadowing (<metadata>/<script>/href-less <use>) and strips duplicate surviving IDs', () {
+      const metadataShadowCycle = '''
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <metadata id="a"/>
+    <script id="b">alert(1)</script>
+    <g id="a"><use href="#b"/></g>
+    <g id="b"><use href="#a"/></g>
+  </defs>
+  <use href="#a"/>
+</svg>
+''';
+      final metaRes = sanitizeStandaloneSvg(metadataShadowCycle);
+      expect(metaRes.isBlocked, isTrue);
+      expect(metaRes.svg, isEmpty);
+
+      const brokenUseShadowCycle = '''
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <use id="a"/>
+    <g id="a"><use href="#b"/></g>
+    <g id="b"><use href="#a"/></g>
+  </defs>
+  <use href="#a"/>
+</svg>
+''';
+      final brokenUseRes = sanitizeStandaloneSvg(brokenUseShadowCycle);
+      expect(brokenUseRes.isBlocked, isTrue);
+      expect(brokenUseRes.svg, isEmpty);
+
+      const dupSurvivingId = '''
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <rect id="dup" width="10" height="10" fill="#111111"/>
+    <g id="dup"><circle r="5" fill="#222222"/></g>
+  </defs>
+  <use href="#dup"/>
+</svg>
+''';
+      final dupRes = sanitizeStandaloneSvg(dupSurvivingId);
+      expect(dupRes.isBlocked, isFalse);
+      expect(RegExp(r'id="dup"').allMatches(dupRes.svg).length, 1);
+    });
+
+    test('bounds unreferenced <defs> <use> virtual-node explosion under Pass 3 traversal budget', () {
+      final buf = StringBuffer(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs>',
+      );
+      buf.write('<g id="big">');
+      for (var i = 0; i < 200; i++) {
+        buf.write('<rect width="1" height="1"/>');
+      }
+      buf.write('</g>');
+      // 5 * 5 = 25 expansions (< 500 expansion limit) but 25 * 200 = 5,000 virtual nodes (> 600 cap).
+      buf.write('<g id="u1">');
+      for (var i = 0; i < 5; i++) {
+        buf.write('<use href="#big"/>');
+      }
+      buf.write('</g><g id="u2">');
+      for (var i = 0; i < 5; i++) {
+        buf.write('<use href="#u1"/>');
+      }
+      buf.write(
+        '</g></defs><rect width="10" height="10" fill="#1E60D5"/></svg>',
+      );
+
+      final res = sanitizeStandaloneSvg(
+        buf.toString(),
+        limits: const StandaloneSvgLimits(
+          maxElementCount: 300,
+          maxUseExpansions: 500,
+        ),
+      );
+      expect(res.isBlocked, isTrue);
+      expect(res.svg, isEmpty);
+      expect(
+        res.diagnostics.map((d) => d.code),
+        contains(DiagnosticCode.svgComplexityExceeded),
+      );
+    });
   });
 }

@@ -46,6 +46,9 @@ class _BlinkVideoPlayerViewerState extends State<BlinkVideoPlayerViewer> {
   bool _controlsPinnedVisible = true;
   bool _autoAdvanceNext = true;
   bool _isFullscreen = false;
+  DialogRoute<void>? _fullscreenRoute;
+  NavigatorState? _fullscreenNavigator;
+  _FullscreenDetachToken? _fullscreenDetachToken;
   String? _handledCompletionFileId;
 
   @override
@@ -111,6 +114,7 @@ class _BlinkVideoPlayerViewerState extends State<BlinkVideoPlayerViewer> {
       final idx = _currentSiblingIndex(siblings);
       if (idx >= 0 && idx + 1 < siblings.length) {
         _handledCompletionFileId = widget.openerContext.file.fileId;
+        _closeFullscreenSynchronously();
         widget.openerContext.onOpenFile(siblings[idx + 1].fileId);
         return;
       }
@@ -118,8 +122,41 @@ class _BlinkVideoPlayerViewerState extends State<BlinkVideoPlayerViewer> {
     setState(() {});
   }
 
+  void _closeFullscreenSynchronously() {
+    final token = _fullscreenDetachToken;
+    final route = _fullscreenRoute;
+    final nav = _fullscreenNavigator;
+    _fullscreenDetachToken = null;
+    _fullscreenRoute = null;
+    _fullscreenNavigator = null;
+    token?.detach();
+    if (route != null && nav != null && route.isActive) {
+      nav.removeRoute(route);
+    }
+    if (mounted && _isFullscreen) {
+      setState(() => _isFullscreen = false);
+    } else {
+      _isFullscreen = false;
+    }
+  }
+
   @override
   void dispose() {
+    final token = _fullscreenDetachToken;
+    final route = _fullscreenRoute;
+    final nav = _fullscreenNavigator;
+    _fullscreenDetachToken = null;
+    _fullscreenRoute = null;
+    _fullscreenNavigator = null;
+    _isFullscreen = false;
+    token?.detach();
+    if (route != null && nav != null && route.isActive) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (route.isActive) {
+          nav.removeRoute(route);
+        }
+      });
+    }
     _controller?.removeListener(_onMediaStateChanged);
     _controller?.dispose();
     _focusNode.dispose();
@@ -143,6 +180,7 @@ class _BlinkVideoPlayerViewerState extends State<BlinkVideoPlayerViewer> {
       return;
     }
     final nextIdx = (idx + delta + siblings.length) % siblings.length;
+    _closeFullscreenSynchronously();
     widget.openerContext.onOpenFile(siblings[nextIdx].fileId);
   }
 
@@ -159,8 +197,10 @@ class _BlinkVideoPlayerViewerState extends State<BlinkVideoPlayerViewer> {
     if (_isFullscreen || ctrl == null || !ctrl.state.isPlayable) {
       return;
     }
-    setState(() => _isFullscreen = true);
-    await showDialog<void>(
+    final nav = Navigator.of(context);
+    final token = _FullscreenDetachToken();
+    late final DialogRoute<void> route;
+    route = DialogRoute<void>(
       context: context,
       barrierDismissible: false,
       barrierColor: BlinkBrandColors.ground,
@@ -168,17 +208,34 @@ class _BlinkVideoPlayerViewerState extends State<BlinkVideoPlayerViewer> {
       builder: (dialogContext) {
         return _FullscreenVideoOverlay(
           controller: ctrl,
+          detachToken: token,
           title: pathBasename(widget.openerContext.file.relPath),
           siblings: _siblingVideos,
           siblingIndex: _currentSiblingIndex(_siblingVideos),
           onPrev: () => _navigateSibling(-1),
           onNext: () => _navigateSibling(1),
-          onExit: () => Navigator.of(dialogContext).pop(),
+          onExit: _closeFullscreenSynchronously,
         );
       },
     );
-    if (mounted) {
-      setState(() => _isFullscreen = false);
+    _fullscreenNavigator = nav;
+    _fullscreenRoute = route;
+    _fullscreenDetachToken = token;
+    setState(() => _isFullscreen = true);
+    try {
+      await nav.push<void>(route);
+    } finally {
+      if (identical(_fullscreenRoute, route)) {
+        _fullscreenRoute = null;
+        _fullscreenNavigator = null;
+        _fullscreenDetachToken = null;
+      }
+      token.detach();
+      if (mounted && _isFullscreen) {
+        setState(() => _isFullscreen = false);
+      } else {
+        _isFullscreen = false;
+      }
     }
   }
 
@@ -839,9 +896,37 @@ class _VideoControlBar extends StatelessWidget {
   }
 }
 
+class _FullscreenDetachToken {
+  bool isDetached = false;
+  VoidCallback? _onDetach;
+
+  void attach(VoidCallback onDetach) {
+    if (isDetached) {
+      onDetach();
+      return;
+    }
+    _onDetach = onDetach;
+  }
+
+  void clearAttachment() {
+    _onDetach = null;
+  }
+
+  void detach() {
+    if (isDetached) {
+      return;
+    }
+    isDetached = true;
+    final cb = _onDetach;
+    _onDetach = null;
+    cb?.call();
+  }
+}
+
 class _FullscreenVideoOverlay extends StatefulWidget {
   const _FullscreenVideoOverlay({
     required this.controller,
+    required this.detachToken,
     required this.title,
     required this.siblings,
     required this.siblingIndex,
@@ -851,6 +936,7 @@ class _FullscreenVideoOverlay extends StatefulWidget {
   });
 
   final BlinkMediaController controller;
+  final _FullscreenDetachToken detachToken;
   final String title;
   final List<VaultFileRecord> siblings;
   final int siblingIndex;
@@ -865,28 +951,44 @@ class _FullscreenVideoOverlay extends StatefulWidget {
 
 class _FullscreenVideoOverlayState extends State<_FullscreenVideoOverlay> {
   final FocusNode _focusNode = FocusNode();
+  bool _detached = false;
 
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_onChanged);
+    _detached = widget.detachToken.isDetached;
+    if (!_detached) {
+      widget.controller.addListener(_onChanged);
+      widget.detachToken.attach(_onDetached);
+    }
+  }
+
+  void _onDetached() {
+    if (_detached) {
+      return;
+    }
+    _detached = true;
+    widget.controller.removeListener(_onChanged);
   }
 
   void _onChanged() {
-    if (mounted) {
+    if (mounted && !_detached) {
       setState(() {});
     }
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_onChanged);
+    widget.detachToken.clearAttachment();
+    if (!_detached) {
+      widget.controller.removeListener(_onChanged);
+    }
     _focusNode.dispose();
     super.dispose();
   }
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) {
+    if (_detached || event is! KeyDownEvent) {
       return KeyEventResult.ignored;
     }
     if (event.logicalKey == LogicalKeyboardKey.escape ||
@@ -903,6 +1005,9 @@ class _FullscreenVideoOverlayState extends State<_FullscreenVideoOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    if (_detached || widget.detachToken.isDetached) {
+      return const SizedBox.shrink();
+    }
     final dark = BlinkColorTokens.dark;
     final canCycle = widget.siblings.length > 1 && widget.siblingIndex >= 0;
 

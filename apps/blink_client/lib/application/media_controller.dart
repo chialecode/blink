@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -210,11 +211,98 @@ String formatMediaDuration(Duration duration) {
 String formatBlinkTimestampTag(Duration position) =>
     '@t[${formatMediaDuration(position)}]';
 
+bool _isRegularFileNoFollow(String path) {
+  try {
+    return FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.file;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+bool _isSymlinkNoFollow(String path) {
+  try {
+    return FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.link;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+String _normalizePathForContainment(String rawPath) {
+  final slash = rawPath.replaceAll('\\', '/');
+  final collapsed = slash.replaceAll(RegExp(r'/+'), '/');
+  final trimmed = collapsed.length > 1 && collapsed.endsWith('/')
+      ? collapsed.substring(0, collapsed.length - 1)
+      : collapsed;
+  return Platform.isWindows ? trimmed.toLowerCase() : trimmed;
+}
+
+/// Top-level helper executed on a background Isolate to enforce the
+/// `.blink/cache/thumbs/` disk LRU budget without blocking the UI Isolate.
+int _evictDiskCacheDirSync(String thumbsDirPath, int diskMaxBytes) {
+  final thumbsDir = Directory(thumbsDirPath);
+  if (_isSymlinkNoFollow(thumbsDirPath) || !thumbsDir.existsSync()) {
+    return 0;
+  }
+  final entries = <({File file, int size, DateTime modified})>[];
+  var totalBytes = 0;
+  final staleCutoff = DateTime.now().subtract(const Duration(seconds: 60));
+  try {
+    for (final entity in thumbsDir.listSync(
+      recursive: true,
+      followLinks: false,
+    )) {
+      if (entity is! File) {
+        continue;
+      }
+      if (!_isRegularFileNoFollow(entity.path)) {
+        continue;
+      }
+      final stat = entity.statSync();
+      if (entity.path.endsWith('.blink-tmp')) {
+        if (stat.modified.isBefore(staleCutoff)) {
+          try {
+            entity.deleteSync();
+          } catch (_) {}
+        }
+        continue;
+      }
+      totalBytes += stat.size;
+      entries.add((file: entity, size: stat.size, modified: stat.modified));
+    }
+  } on FileSystemException {
+    return 0;
+  }
+
+  if (totalBytes <= diskMaxBytes) {
+    return 0;
+  }
+
+  // Oldest modified first.
+  entries.sort((a, b) => a.modified.compareTo(b.modified));
+  var evicted = 0;
+  for (final entry in entries) {
+    if (totalBytes <= diskMaxBytes) {
+      break;
+    }
+    try {
+      if (_isRegularFileNoFollow(entry.file.path)) {
+        entry.file.deleteSync();
+        totalBytes -= entry.size;
+        evicted++;
+      }
+    } catch (_) {}
+  }
+  return evicted;
+}
+
 /// Strictly read-only (`INV-01`), bounded-read container header probe returning
 /// media duration for common MP4/M4A/MOV, WAV, and FLAC files without reading
-/// large payloads into memory or touching OS audio devices.
+/// large payloads into memory, touching OS audio devices, or following symlinks
+/// (`INV-12`).
 Duration? probeMediaDurationSync(File file) {
-  if (!file.existsSync()) {
+  if (!_isRegularFileNoFollow(file.path)) {
     return null;
   }
   RandomAccessFile? raf;
@@ -537,30 +625,61 @@ class MediaThumbnailCache {
   int _peakConcurrentWorkers = 0;
   bool _disposed = false;
 
+  // Throttled background Isolate disk LRU eviction state.
+  static final RegExp _safeHexKeyPattern = RegExp(r'^[0-9a-fA-F]{16,64}$');
+  static const int _diskEvictionWriteStride = 32;
+  static const int _svgIsolateThresholdBytes = 128 * 1024;
+  static const Duration _svgSanitizeTimeout = Duration(seconds: 3);
+  static int _tmpWriteSeq = 0;
+
+  int _writesSinceEviction = 0;
+  int _bytesWrittenSinceEviction = 0;
+  int _scheduledEvictionCount = 0;
+  Future<int>? _backgroundEviction;
+
   int get memoryEntryCount => _memoryLru.length;
   int get memoryUsedBytes => _memoryUsedBytes;
   int get activeWorkerCount => _activeWorkers;
   int get peakConcurrentWorkers => _peakConcurrentWorkers;
   int get queuedCount => _lifoQueue.length;
+  int get scheduledEvictionCount => _scheduledEvictionCount;
 
-  /// Computes a stable filesystem-safe cache key for [record].
+  /// Computes a stable filesystem-safe hex cache key for [record].
   static String cacheKeyFor(VaultFileRecord record) {
     final sha = record.contentSha256;
-    if (sha != null && sha.length >= 16) {
+    if (sha != null && _safeHexKeyPattern.hasMatch(sha)) {
       return sha.toLowerCase();
     }
     return _fnv1a64Hex('${record.fileId}|${record.byteSize}|${record.mtimeMs}');
   }
 
-  /// Resolves `.blink/cache/thumbs/<key[0:2]>/<key>_320.png`.
+  /// Resolves `.blink/cache/thumbs/<key[0:2]>/<key>_320.png` after enforcing a
+  /// strict hexadecimal key whitelist and containment strictly inside [thumbsDir].
   File diskCacheFileFor(String cacheKey) {
-    final shard = cacheKey.length >= 2 ? cacheKey.substring(0, 2) : '00';
-    return File(
-      pathJoin(
-        pathJoin(thumbsDir.path, shard),
-        '${cacheKey}_$thumbnailMaxDim.png',
-      ),
+    if (!_safeHexKeyPattern.hasMatch(cacheKey)) {
+      throw ArgumentError.value(
+        cacheKey,
+        'cacheKey',
+        'Thumbnail cache key must be 16-64 hexadecimal characters',
+      );
+    }
+    final normalizedKey = cacheKey.toLowerCase();
+    final shard = normalizedKey.substring(0, 2);
+    final candidatePath = pathJoin(
+      pathJoin(thumbsDir.path, shard),
+      '${normalizedKey}_$thumbnailMaxDim.png',
     );
+    final rootPrefix = '${_normalizePathForContainment(thumbsDir.path)}/';
+    final candidateNorm = _normalizePathForContainment(candidatePath);
+    if (!candidateNorm.startsWith(rootPrefix) ||
+        candidateNorm.split('/').contains('..')) {
+      throw ArgumentError.value(
+        cacheKey,
+        'cacheKey',
+        'Resolved thumbnail cache path escapes thumbsDir',
+      );
+    }
+    return File(candidatePath);
   }
 
   /// Returns an already-cached memory thumbnail if present (promoting LRU).
@@ -654,7 +773,10 @@ class MediaThumbnailCache {
       return memHit;
     }
 
-    if (!diskFile.existsSync()) {
+    if (_isSymlinkNoFollow(diskFile.path)) {
+      return const MediaThumbnailResult.failed('出于安全限制，跳过符号链接文件');
+    }
+    if (!_isRegularFileNoFollow(diskFile.path)) {
       return const MediaThumbnailResult.failed('文件不存在');
     }
 
@@ -666,7 +788,13 @@ class MediaThumbnailCache {
           return const MediaThumbnailResult.failed('SVG 超限或为空');
         }
         final rawSvg = await diskFile.readAsString();
-        final sanitized = sanitizeStandaloneSvg(rawSvg);
+        final StandaloneSvgSanitizeResult sanitized;
+        if (rawLen >= _svgIsolateThresholdBytes) {
+          sanitized = await Isolate.run(() => sanitizeStandaloneSvg(rawSvg))
+              .timeout(_svgSanitizeTimeout);
+        } else {
+          sanitized = sanitizeStandaloneSvg(rawSvg);
+        }
         if (sanitized.isBlocked || !sanitized.hasDrawableContent) {
           return MediaThumbnailResult.failed(
             sanitized.blockReason ?? 'SVG 不可预览',
@@ -678,14 +806,20 @@ class MediaThumbnailCache {
         );
         _putMemory(key, entry);
         return entry;
+      } on TimeoutException {
+        return const MediaThumbnailResult.failed('SVG 净化超时');
       } catch (error) {
         return MediaThumbnailResult.failed('读取 SVG 失败：$error');
       }
     }
 
-    // Check disk LRU cache first (`.blink/cache/thumbs/<shard>/<key>_320.png`).
+    // Check disk LRU cache first (`.blink/cache/thumbs/<shard>/<key>_320.png`),
+    // strictly refusing to follow symlinks (`INV-12`).
     final thumbFile = diskCacheFileFor(key);
-    if (thumbFile.existsSync()) {
+    final cachePathSafe =
+        !_isSymlinkNoFollow(thumbsDir.path) &&
+        !_isSymlinkNoFollow(thumbFile.parent.path);
+    if (cachePathSafe && _isRegularFileNoFollow(thumbFile.path)) {
       try {
         final cachedBytes = await thumbFile.readAsBytes();
         if (cachedBytes.isNotEmpty) {
@@ -713,8 +847,10 @@ class MediaThumbnailCache {
       return const MediaThumbnailResult.failed('无法解码缩略图');
     }
 
-    await _writeDiskCacheAtomic(thumbFile, built.pngBytes);
-    await enforceDiskLruBudget();
+    final wrote = await _writeDiskCacheAtomic(thumbFile, built.pngBytes);
+    if (wrote) {
+      _maybeScheduleDiskLruEviction(built.pngBytes.length);
+    }
 
     final estRgba = math.max(4 * 1024, built.width * built.height * 4);
     final entry = MediaThumbnailResult.raster(
@@ -745,68 +881,100 @@ class MediaThumbnailCache {
     }
   }
 
-  Future<void> _writeDiskCacheAtomic(File target, Uint8List bytes) async {
+  Future<bool> _writeDiskCacheAtomic(File target, Uint8List bytes) async {
+    File? tmp;
     try {
+      if (_isSymlinkNoFollow(thumbsDir.path) ||
+          _isSymlinkNoFollow(target.parent.path) ||
+          _isSymlinkNoFollow(target.path)) {
+        return false;
+      }
       await target.parent.create(recursive: true);
-      final tmp = File(
-        '${target.path}.${DateTime.now().microsecondsSinceEpoch}.blink-tmp',
+      if (_isSymlinkNoFollow(target.parent.path)) {
+        return false;
+      }
+      final seq = _tmpWriteSeq++;
+      tmp = File(
+        '${target.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.$seq.blink-tmp',
       );
       await tmp.writeAsBytes(bytes, flush: true);
-      if (target.existsSync()) {
+      if (_isSymlinkNoFollow(target.path)) {
+        try {
+          tmp.deleteSync();
+        } catch (_) {}
+        return false;
+      }
+      if (_isRegularFileNoFollow(target.path)) {
         try {
           target.deleteSync();
         } catch (_) {}
       }
       await tmp.rename(target.path);
+      return true;
     } catch (_) {
+      if (tmp != null) {
+        try {
+          if (_isRegularFileNoFollow(tmp.path)) {
+            tmp.deleteSync();
+          }
+        } catch (_) {}
+      }
       // Cache persistence failure is strictly non-fatal (`INV-09`).
+      return false;
     }
   }
 
-  /// Enforces [diskMaxBytes] LRU budget across `.blink/cache/thumbs/`.
+  void _maybeScheduleDiskLruEviction(int writtenBytes) {
+    if (_disposed) {
+      return;
+    }
+    _writesSinceEviction++;
+    _bytesWrittenSinceEviction += writtenBytes;
+    final byteThreshold = math.min(
+      4 * 1024 * 1024,
+      math.max(1, diskMaxBytes ~/ 4),
+    );
+    if (_writesSinceEviction < _diskEvictionWriteStride &&
+        _bytesWrittenSinceEviction < byteThreshold) {
+      return;
+    }
+    if (_backgroundEviction != null) {
+      return;
+    }
+    _writesSinceEviction = 0;
+    _bytesWrittenSinceEviction = 0;
+    _scheduledEvictionCount++;
+    final thumbsPath = thumbsDir.path;
+    final maxBytes = diskMaxBytes;
+    late final Future<int> task;
+    task = Isolate.run(() => _evictDiskCacheDirSync(thumbsPath, maxBytes))
+        .catchError((_) => 0)
+        .whenComplete(() {
+          if (identical(_backgroundEviction, task)) {
+            _backgroundEviction = null;
+          }
+        });
+    _backgroundEviction = task;
+    unawaited(task);
+  }
+
+  /// Waits for any in-flight throttled background disk eviction to complete.
+  Future<void> flushDiskEviction() async {
+    final pending = _backgroundEviction;
+    if (pending != null) {
+      await pending;
+    }
+  }
+
+  /// Enforces [diskMaxBytes] LRU budget across `.blink/cache/thumbs/` on a
+  /// background Isolate without blocking the UI thread.
   Future<int> enforceDiskLruBudget() async {
-    if (!thumbsDir.existsSync()) {
-      return 0;
-    }
-    final entries = <({File file, int size, DateTime modified})>[];
-    var totalBytes = 0;
-    try {
-      for (final entity in thumbsDir.listSync(
-        recursive: true,
-        followLinks: false,
-      )) {
-        if (entity is! File) {
-          continue;
-        }
-        if (entity.path.endsWith('.blink-tmp')) {
-          continue;
-        }
-        final stat = entity.statSync();
-        totalBytes += stat.size;
-        entries.add((file: entity, size: stat.size, modified: stat.modified));
-      }
-    } on FileSystemException {
-      return 0;
-    }
-
-    if (totalBytes <= diskMaxBytes) {
-      return 0;
-    }
-
-    // Oldest modified first.
-    entries.sort((a, b) => a.modified.compareTo(b.modified));
-    var evicted = 0;
-    for (final entry in entries) {
-      if (totalBytes <= diskMaxBytes) {
-        break;
-      }
-      try {
-        entry.file.deleteSync();
-        totalBytes -= entry.size;
-        evicted++;
-      } catch (_) {}
-    }
-    return evicted;
+    await flushDiskEviction();
+    _writesSinceEviction = 0;
+    _bytesWrittenSinceEviction = 0;
+    final thumbsPath = thumbsDir.path;
+    final maxBytes = diskMaxBytes;
+    return Isolate.run(() => _evictDiskCacheDirSync(thumbsPath, maxBytes));
   }
 
   /// Clears in-memory LRU cache (safe to call on vault switch or dispose).
@@ -951,14 +1119,24 @@ class MediaBatchActionResult {
 ///
 /// Unreferenced media is strictly filter/hint only and is NEVER auto-deleted.
 class MediaModeController extends ChangeNotifier {
-  MediaModeController({required this.fileWorkspace});
+  MediaModeController({required this.fileWorkspace}) {
+    fileWorkspace.addListener(_onFileWorkspaceChanged);
+  }
 
   final FileWorkspaceController fileWorkspace;
 
   final Set<String> _selectedFileIds = <String>{};
   bool _selectionMode = false;
+  bool _batchInProgress = false;
   final Map<String, Duration?> _durationCache = <String, Duration?>{};
   bool _disposed = false;
+
+  void _onFileWorkspaceChanged() {
+    if (_disposed || _batchInProgress || _selectedFileIds.isEmpty) {
+      return;
+    }
+    pruneSelection(fileWorkspace.filteredMedia);
+  }
 
   Set<String> get selectedFileIds => Set<String>.unmodifiable(_selectedFileIds);
   bool get isSelectionMode => _selectionMode || _selectedFileIds.isNotEmpty;
@@ -1025,7 +1203,7 @@ class MediaModeController extends ChangeNotifier {
     if (_durationCache.containsKey(cacheKey)) {
       return _durationCache[cacheKey];
     }
-    if (diskFile == null || !diskFile.existsSync()) {
+    if (diskFile == null || !_isRegularFileNoFollow(diskFile.path)) {
       return null;
     }
     final probed = probeMediaDurationSync(diskFile);
@@ -1051,6 +1229,7 @@ class MediaModeController extends ChangeNotifier {
     String targetFolderOsRelPath, {
     bool updateLinks = true,
   }) async {
+    pruneSelection(fileWorkspace.filteredMedia);
     final ids = _selectedFileIds.toList(growable: false);
     if (ids.isEmpty) {
       return const MediaBatchActionResult(succeeded: 0, failed: 0);
@@ -1070,36 +1249,43 @@ class MediaModeController extends ChangeNotifier {
     var failed = 0;
     var rewritten = 0;
 
-    for (final fileId in ids) {
-      final rec = activeVault.repository.getFile(fileId);
-      if (rec == null || rec.isDeleted) {
-        failed++;
-        continue;
+    _batchInProgress = true;
+    try {
+      for (final fileId in ids) {
+        final rec = activeVault.repository.getFile(fileId);
+        if (rec == null || rec.isDeleted) {
+          failed++;
+          continue;
+        }
+        final baseName = pathBasename(rec.osRelPath);
+        final destRel = cleanFolder.isEmpty
+            ? baseName
+            : '$cleanFolder/$baseName';
+        if (destRel == rec.osRelPath) {
+          succeeded++;
+          continue;
+        }
+        final plan = await fileWorkspace.planMove(
+          fromOsRelPath: rec.osRelPath,
+          toOsRelPath: destRel,
+        );
+        if (plan == null) {
+          failed++;
+          continue;
+        }
+        final handle = await fileWorkspace.executeMove(
+          plan,
+          updateLinks: updateLinks,
+        );
+        if (handle != null) {
+          succeeded++;
+          rewritten += handle.rewrittenFiles.length;
+        } else {
+          failed++;
+        }
       }
-      final baseName = pathBasename(rec.osRelPath);
-      final destRel = cleanFolder.isEmpty ? baseName : '$cleanFolder/$baseName';
-      if (destRel == rec.osRelPath) {
-        succeeded++;
-        continue;
-      }
-      final plan = await fileWorkspace.planMove(
-        fromOsRelPath: rec.osRelPath,
-        toOsRelPath: destRel,
-      );
-      if (plan == null) {
-        failed++;
-        continue;
-      }
-      final handle = await fileWorkspace.executeMove(
-        plan,
-        updateLinks: updateLinks,
-      );
-      if (handle != null) {
-        succeeded++;
-        rewritten += handle.rewrittenFiles.length;
-      } else {
-        failed++;
-      }
+    } finally {
+      _batchInProgress = false;
     }
 
     clearSelection();
@@ -1119,6 +1305,7 @@ class MediaModeController extends ChangeNotifier {
 
   /// Moves all selected media items into `.blink/trash/` (never hard deletes).
   Future<MediaBatchActionResult> trashSelected() async {
+    pruneSelection(fileWorkspace.filteredMedia);
     final ids = _selectedFileIds.toList(growable: false);
     if (ids.isEmpty) {
       return const MediaBatchActionResult(succeeded: 0, failed: 0);
@@ -1130,18 +1317,23 @@ class MediaModeController extends ChangeNotifier {
 
     var succeeded = 0;
     var failed = 0;
-    for (final fileId in ids) {
-      final rec = activeVault.repository.getFile(fileId);
-      if (rec == null || rec.isDeleted) {
-        failed++;
-        continue;
+    _batchInProgress = true;
+    try {
+      for (final fileId in ids) {
+        final rec = activeVault.repository.getFile(fileId);
+        if (rec == null || rec.isDeleted) {
+          failed++;
+          continue;
+        }
+        final trashed = await fileWorkspace.moveToTrash(rec.osRelPath);
+        if (trashed != null) {
+          succeeded++;
+        } else {
+          failed++;
+        }
       }
-      final trashed = await fileWorkspace.moveToTrash(rec.osRelPath);
-      if (trashed != null) {
-        succeeded++;
-      } else {
-        failed++;
-      }
+    } finally {
+      _batchInProgress = false;
     }
 
     clearSelection();
@@ -1162,6 +1354,7 @@ class MediaModeController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    fileWorkspace.removeListener(_onFileWorkspaceChanged);
     super.dispose();
   }
 }
@@ -1356,7 +1549,17 @@ class VideoPlayerBlinkMediaController extends BlinkMediaController {
       BlinkMediaState(status: BlinkMediaStatus.loading, sourcePath: file.path),
     );
 
-    if (!file.existsSync()) {
+    if (_isSymlinkNoFollow(file.path)) {
+      _emit(
+        BlinkMediaState(
+          status: BlinkMediaStatus.error,
+          sourcePath: file.path,
+          errorMessage: '出于安全限制，内置播放器不跟随符号链接文件。',
+        ),
+      );
+      return;
+    }
+    if (!_isRegularFileNoFollow(file.path)) {
       _emit(
         BlinkMediaState(
           status: BlinkMediaStatus.error,
@@ -1393,7 +1596,9 @@ class VideoPlayerBlinkMediaController extends BlinkMediaController {
     try {
       await vp.initialize();
       if (_disposed || !identical(_controller, vp)) {
-        await vp.dispose();
+        try {
+          await vp.dispose();
+        } catch (_) {}
         return;
       }
       vp.addListener(_onValueChanged);
@@ -1403,9 +1608,18 @@ class VideoPlayerBlinkMediaController extends BlinkMediaController {
             ? dur
             : initialPosition;
         await vp.seekTo(target);
+        if (_disposed || !identical(_controller, vp)) {
+          return;
+        }
       }
       _syncFromController(vp);
     } catch (error) {
+      if (_disposed || !identical(_controller, vp)) {
+        try {
+          await vp.dispose();
+        } catch (_) {}
+        return;
+      }
       await _disposeInner();
       _emit(
         BlinkMediaState(
