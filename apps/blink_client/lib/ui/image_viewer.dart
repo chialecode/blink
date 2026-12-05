@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:blink_core/blink_core.dart';
+import 'package:blink_sanitizer/blink_sanitizer.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_theme.dart';
@@ -37,6 +40,9 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
   static const double _maxScale = 8.0;
   static const double _canvasPadding = 20.0;
   static const int _maxInMemoryBytes = 64 * 1024 * 1024;
+  static const int _maxSvgBytes = 5 * 1024 * 1024;
+  static const int _svgIsolateThresholdBytes = 128 * 1024;
+  static const Duration _svgSanitizeTimeout = Duration(seconds: 3);
 
   final TransformationController _transformController =
       TransformationController();
@@ -45,6 +51,10 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
   ImageProvider? _imageProvider;
   ImageStream? _imageStream;
   ImageStreamListener? _imageStreamListener;
+  String? _sanitizedSvg;
+  bool _svgSanitizedWithWarnings = false;
+  bool _isLoadingSvg = false;
+  int _loadGeneration = 0;
 
   int _quarterTurns = 0;
   double _currentScale = 1.0;
@@ -104,8 +114,13 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
   }
 
   void _loadCurrentImage() {
+    _loadGeneration++;
+    final generation = _loadGeneration;
     _detachImageStream();
     _imageProvider = null;
+    _sanitizedSvg = null;
+    _svgSanitizedWithWarnings = false;
+    _isLoadingSvg = false;
     _naturalSize = null;
     _loadError = null;
 
@@ -119,7 +134,7 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
     }
 
     if (ext == '.svg') {
-      _loadError = '暂不支持内嵌预览 SVG 矢量图，可使用系统默认程序打开查看。';
+      _loadSvgImage(diskFile, generation: generation);
       return;
     }
 
@@ -148,7 +163,7 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
       (ImageInfo info, bool _) {
         final w = info.image.width.toDouble();
         final h = info.image.height.toDouble();
-        if (mounted) {
+        if (mounted && generation == _loadGeneration) {
           setState(() {
             _naturalSize = Size(w, h);
             _loadError = null;
@@ -156,9 +171,13 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
         }
       },
       onError: (Object error, StackTrace? _) {
-        if (mounted) {
+        if (mounted && generation == _loadGeneration) {
+          final isHeifOrAvif =
+              ext == '.heic' || ext == '.heif' || ext == '.avif';
           setState(() {
-            _loadError = '无法解码该图片，文件可能已损坏或格式不受支持。';
+            _loadError = isHeifOrAvif
+                ? '无法解码该 ${ext.substring(1).toUpperCase()} 图片（当前系统可能缺少对应图像扩展或文件已损坏），可使用系统默认程序打开查看。'
+                : '无法解码该图片，文件可能已损坏或格式不受支持。';
           });
         }
       },
@@ -166,6 +185,76 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
     stream.addListener(listener);
     _imageStream = stream;
     _imageStreamListener = listener;
+  }
+
+  void _loadSvgImage(File diskFile, {required int generation}) {
+    try {
+      final length = diskFile.lengthSync();
+      if (length <= 0) {
+        _loadError = 'SVG 矢量图文件为空（0 字节），无法内嵌预览，可使用系统默认程序打开查看。';
+        return;
+      }
+      if (length > _maxSvgBytes) {
+        _loadError = 'SVG 矢量图体积超过 5 MiB 安全上限，已拦截内嵌预览，可使用系统默认程序打开查看。';
+        return;
+      }
+      final rawSvg = diskFile.readAsStringSync();
+      if (length < _svgIsolateThresholdBytes) {
+        _applySvgSanitizeResult(sanitizeStandaloneSvg(rawSvg));
+        return;
+      }
+      _isLoadingSvg = true;
+      unawaited(
+        Isolate.run<StandaloneSvgSanitizeResult>(
+              () => sanitizeStandaloneSvg(rawSvg),
+            )
+            .timeout(_svgSanitizeTimeout)
+            .then((result) {
+              if (!mounted || generation != _loadGeneration) {
+                return;
+              }
+              setState(() {
+                _isLoadingSvg = false;
+                _applySvgSanitizeResult(result);
+              });
+            })
+            .catchError((Object error) {
+              if (!mounted || generation != _loadGeneration) {
+                return;
+              }
+              setState(() {
+                _isLoadingSvg = false;
+                _loadError = error is TimeoutException
+                    ? 'SVG 矢量图过于复杂（净化超时 3 秒），已拦截内嵌预览，可使用系统默认程序打开查看。'
+                    : 'SVG 矢量图净化失败，无法内嵌预览，可使用系统默认程序打开查看。';
+              });
+            }),
+      );
+    } on FileSystemException catch (error) {
+      _loadError = '读取 SVG 文件失败：${error.message}';
+    } catch (_) {
+      _loadError = 'SVG 文件编码无效或已损坏，无法内嵌预览，可使用系统默认程序打开查看。';
+    }
+  }
+
+  void _applySvgSanitizeResult(StandaloneSvgSanitizeResult result) {
+    if (result.isBlocked) {
+      _loadError =
+          '${result.blockReason ?? "SVG 未通过安全检查，已拦截内嵌预览。"} 可使用系统默认程序打开查看。';
+      return;
+    }
+    if (!result.hasDrawableContent || result.svg.isEmpty) {
+      _loadError = '该 SVG 矢量图为空或无可绘制内容，无法内嵌预览，可使用系统默认程序打开查看。';
+      return;
+    }
+    _sanitizedSvg = result.svg;
+    _svgSanitizedWithWarnings = result.hasErrors;
+    if (result.intrinsicWidth != null && result.intrinsicHeight != null) {
+      _naturalSize = Size(result.intrinsicWidth!, result.intrinsicHeight!);
+    } else {
+      _naturalSize = const Size(480, 480);
+    }
+    _loadError = null;
   }
 
   List<VaultFileRecord> get _siblingImages => widget.openerContext.siblingFiles
@@ -321,14 +410,72 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
   }
 
   Widget _buildImageCanvas(BlinkColorTokens tokens, VaultFileRecord file) {
+    if (_isLoadingSvg) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            SizedBox(
+              width: 24,
+              height: 24,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: tokens.accentPrimary,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              '正在安全净化 SVG 矢量图…',
+              style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+            ),
+          ],
+        ),
+      );
+    }
+
     final provider = _imageProvider;
-    if (provider == null) {
+    final sanitizedSvg = _sanitizedSvg;
+    if (provider == null && sanitizedSvg == null) {
       return _buildErrorFallback(context, tokens, file, '无法载入该图片。');
     }
 
     return LayoutBuilder(
       builder: (context, constraints) {
         _viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
+        final Widget mediaWidget;
+        if (sanitizedSvg != null) {
+          mediaWidget = SvgPicture.string(
+            sanitizedSvg,
+            key: const Key('image_viewer_svg_picture'),
+            width: _naturalSize?.width,
+            height: _naturalSize?.height,
+            fit: BoxFit.contain,
+            errorBuilder: (context, error, _) {
+              return _buildInlineDecodeError(
+                tokens,
+                file,
+                '无法渲染该 SVG 矢量图，可能包含不受支持的高级特性或已损坏，可使用系统默认程序打开查看。',
+              );
+            },
+          );
+        } else {
+          mediaWidget = Image(
+            key: ValueKey<String>(
+              '${file.fileId}_${file.mtimeMs}_${file.byteSize}',
+            ),
+            image: provider!,
+            fit: BoxFit.contain,
+            gaplessPlayback: false,
+            errorBuilder: (context, error, _) {
+              return _buildInlineDecodeError(
+                tokens,
+                file,
+                '无法解码该图片，文件可能已损坏或格式不受支持。',
+              );
+            },
+          );
+        }
+
         return Stack(
           fit: StackFit.expand,
           children: <Widget>[
@@ -344,56 +491,84 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
                   child: RotatedBox(
                     key: ValueKey<int>(_quarterTurns),
                     quarterTurns: _quarterTurns,
-                    child: Image(
-                      key: ValueKey<String>(
-                        '${file.fileId}_${file.mtimeMs}_${file.byteSize}',
-                      ),
-                      image: provider,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: false,
-                      errorBuilder: (context, error, _) {
-                        return _buildInlineDecodeError(
-                          tokens,
-                          file,
-                          '无法解码该图片，文件可能已损坏或格式不受支持。',
-                        );
-                      },
-                    ),
+                    child: mediaWidget,
                   ),
                 ),
               ),
             ),
-            if (widget.openerContext.isPrivate)
+            if (widget.openerContext.isPrivate || _svgSanitizedWithWarnings)
               Positioned(
                 top: 12,
                 right: 14,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: tokens.privacySubtle,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: tokens.privacyPrivate, width: 1),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Icon(
-                        Icons.lock_rounded,
-                        size: 12,
-                        color: tokens.privacyPrivate,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '私密图片',
-                        style: BlinkTypography.badge(
-                          color: tokens.privacyPrivate,
+                child: Wrap(
+                  spacing: 8,
+                  children: <Widget>[
+                    if (_svgSanitizedWithWarnings)
+                      Container(
+                        key: const Key('image_viewer_svg_sanitized_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: tokens.statusWarnSubtle,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: tokens.statusWarn,
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.shield_outlined,
+                              size: 12,
+                              color: tokens.statusWarn,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '已净化不安全内容',
+                              style: BlinkTypography.badge(
+                                color: tokens.statusWarn,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    ],
-                  ),
+                    if (widget.openerContext.isPrivate)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: tokens.privacySubtle,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: tokens.privacyPrivate,
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.lock_rounded,
+                              size: 12,
+                              color: tokens.privacyPrivate,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '私密图片',
+                              style: BlinkTypography.badge(
+                                color: tokens.privacyPrivate,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
                 ),
               ),
           ],

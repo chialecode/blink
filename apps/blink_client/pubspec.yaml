@@ -16,8 +16,15 @@ dependencies:
   ffi: 2.2.0
   flutter:
     sdk: flutter
+  flutter_svg: 2.5.1
   material_ui: 1.11.1
   tray_manager: 0.9.0
+  # 7-day cooldown locks (DEC-007 / DEC-038): keep transitive packages on releases <= 2026-11-28.
+  vector_graphics: 1.3.1
+  vector_graphics_compiler: 1.3.7
+  video_player: 2.14.1
+  video_player_avfoundation: 2.12.5
+  video_player_win: 3.3.2
   win32: 6.4.0
   window_manager: 0.7.0
 
@@ -25,6 +32,11 @@ dev_dependencies:
   flutter_lints: 6.0.0
   flutter_test:
     sdk: flutter
+
+dependency_overrides:
+  # vector_graphics_compiler 1.3.7 caps xml at <=7.0.1, while blink_core pins
+  # backwards-compatible xml 7.1.0 in the shared workspace.
+  xml: 7.1.0
 
 flutter:
   uses-material-design: true
