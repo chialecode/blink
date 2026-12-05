@@ -21,6 +21,7 @@ class FileTreeNode {
     required this.isExpanded,
     required this.isPrivate,
     required this.isHidden,
+    this.hasDirectPrivateMarker = false,
     this.fileRecord,
     this.fileKind,
     this.byteSize = 0,
@@ -45,6 +46,10 @@ class FileTreeNode {
   final bool isExpanded;
   final bool isPrivate;
   final bool isHidden;
+
+  /// `true` only when this folder directly owns a `.blink-private` marker file
+  /// (as opposed to inheriting privacy from an ancestor private folder).
+  final bool hasDirectPrivateMarker;
   final VaultFileRecord? fileRecord;
   final VaultFileKind? fileKind;
   final int byteSize;
@@ -670,9 +675,16 @@ class FileExplorerController extends ChangeNotifier {
           File(pathJoin(item.entity.path, FileVaultLayout.vaultJsonFileName)),
         );
         final isNested = probe.marksVaultRoot;
+        final hasDirectPriv =
+            !isNested && hasDirectPrivateMarker(item.osRelPath);
         final isPriv =
             !isNested &&
-            _isDirPrivate(active, item.osRelPath, privatePrefixes: prefixes);
+            (hasDirectPriv ||
+                _isDirPrivate(
+                  active,
+                  item.osRelPath,
+                  privatePrefixes: prefixes,
+                ));
         entries.add(
           _RawNodeEntry(
             osRelPath: item.osRelPath,
@@ -683,6 +695,7 @@ class FileExplorerController extends ChangeNotifier {
                 ? FileTreeNodeKind.nestedVault
                 : FileTreeNodeKind.folder,
             isPrivate: isPriv,
+            hasDirectPrivateMarker: hasDirectPriv,
             isHidden: item.isHidden,
             mtimeMs: item.stat.modified.millisecondsSinceEpoch,
             createdAt: formatOffsetTimestamp(item.stat.changed),
@@ -775,6 +788,7 @@ class FileExplorerController extends ChangeNotifier {
             isExpanded: expanded,
             isPrivate: item.isPrivate,
             isHidden: item.isHidden,
+            hasDirectPrivateMarker: item.hasDirectPrivateMarker,
             fileRecord: item.fileRecord,
             fileKind: item.fileKind,
             byteSize: item.byteSize,
@@ -869,6 +883,7 @@ class _RawNodeEntry {
     required this.nodeKind,
     required this.isPrivate,
     required this.isHidden,
+    this.hasDirectPrivateMarker = false,
     this.fileRecord,
     this.fileKind,
     this.byteSize = 0,
@@ -883,6 +898,7 @@ class _RawNodeEntry {
   final FileTreeNodeKind nodeKind;
   final bool isPrivate;
   final bool isHidden;
+  final bool hasDirectPrivateMarker;
   final VaultFileRecord? fileRecord;
   final VaultFileKind? fileKind;
   final int byteSize;

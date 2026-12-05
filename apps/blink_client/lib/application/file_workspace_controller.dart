@@ -189,6 +189,15 @@ class FileWorkspaceController extends ChangeNotifier {
   // Track which tab file IDs currently have unsaved edits in their editor.
   final Set<String> _dirtyTabFileIds = <String>{};
 
+  // Refresh coalescing + per-file parse caches (Fix #10).
+  bool _refreshInFlight = false;
+  bool _refreshQueued = false;
+  Completer<void>? _currentRefreshCompleter;
+  Completer<void>? _queuedRefreshCompleter;
+  final Map<String, _CachedFileBlink> _blinkCache =
+      <String, _CachedFileBlink>{};
+  final Map<String, _CachedFileNote> _noteCache = <String, _CachedFileNote>{};
+
   FileVault? get vault => _vault;
   bool get hasOpenVault => _vault != null && _vault!.isOpen;
 
@@ -319,6 +328,8 @@ class FileWorkspaceController extends ChangeNotifier {
     _activeTabFileId = null;
     _recentFiles.clear();
     _dirtyTabFileIds.clear();
+    _blinkCache.clear();
+    _noteCache.clear();
     _lastMoveUndoHandle = null;
     _activeToast = null;
     _mediaFilter = FileMediaFilter.all;
@@ -427,7 +438,53 @@ class FileWorkspaceController extends ChangeNotifier {
 
   /// Refreshes explorer tree, open tab metadata, recent files, and all mode
   /// caches from the single `vault_files` index.
+  ///
+  /// Concurrent calls coalesce cleanly into at most one in-flight pass plus
+  /// one queued follow-up pass, reusing parsed Markdown caches for unchanged
+  /// files.
   Future<void> refreshAll() async {
+    final active = _vault;
+    if (active == null || !active.isOpen || _isDisposed) {
+      return;
+    }
+    if (_refreshInFlight) {
+      _refreshQueued = true;
+      _queuedRefreshCompleter ??= Completer<void>();
+      return _queuedRefreshCompleter!.future;
+    }
+    _refreshInFlight = true;
+    _currentRefreshCompleter = Completer<void>();
+    try {
+      while (true) {
+        _refreshQueued = false;
+        final passCompleter = _currentRefreshCompleter!;
+        await _runRefreshPass();
+        if (!passCompleter.isCompleted) {
+          passCompleter.complete();
+        }
+        if (!_refreshQueued || _isDisposed) {
+          break;
+        }
+        _currentRefreshCompleter = _queuedRefreshCompleter ?? Completer<void>();
+        _queuedRefreshCompleter = null;
+      }
+    } finally {
+      _refreshInFlight = false;
+      _refreshQueued = false;
+      if (_currentRefreshCompleter != null &&
+          !_currentRefreshCompleter!.isCompleted) {
+        _currentRefreshCompleter!.complete();
+      }
+      if (_queuedRefreshCompleter != null &&
+          !_queuedRefreshCompleter!.isCompleted) {
+        _queuedRefreshCompleter!.complete();
+      }
+      _currentRefreshCompleter = null;
+      _queuedRefreshCompleter = null;
+    }
+  }
+
+  Future<void> _runRefreshPass() async {
     final active = _vault;
     if (active == null || !active.isOpen || _isDisposed) {
       return;
@@ -436,21 +493,50 @@ class FileWorkspaceController extends ChangeNotifier {
     explorer.reloadAllLoaded();
     _reconcileTabsAndRecent(active);
 
-    // Blinks
+    // Blinks (reuse parsed cache when sha256/path/mtime/size all match).
     final blinkRecords = active.repository.listBlinks();
     final blinkPrivacy = active.privacy.getPrivacyMap(
       blinkRecords.map((r) => r.fileId),
     );
+    final activeBlinkIds = <String>{};
     final blinkItems = <FileBlinkItem>[];
     for (final rec in blinkRecords) {
       if (_isDisposed || !identical(_vault, active) || !active.isOpen) {
         return;
       }
-      var body = '';
-      try {
-        body = await active.repository.readFileText(rec.fileId);
-      } catch (_) {}
-      final extracted = _bfm.extractForIndex(body);
+      activeBlinkIds.add(rec.fileId);
+      final cached = _blinkCache[rec.fileId];
+      final String body;
+      final List<String> tags;
+      if (cached != null &&
+          rec.contentSha256 != null &&
+          cached.contentSha256 == rec.contentSha256 &&
+          cached.osRelPath == rec.osRelPath &&
+          cached.mtimeMs == rec.mtimeMs &&
+          cached.byteSize == rec.byteSize) {
+        body = cached.bodyMd;
+        tags = cached.tags;
+      } else {
+        var readBody = '';
+        try {
+          readBody = await active.repository.readFileText(rec.fileId);
+        } catch (_) {}
+        final extracted = _bfm.extractForIndex(readBody);
+        body = readBody;
+        tags = List<String>.unmodifiable(extracted.document.tags);
+        if (rec.contentSha256 != null) {
+          _blinkCache[rec.fileId] = _CachedFileBlink(
+            osRelPath: rec.osRelPath,
+            mtimeMs: rec.mtimeMs,
+            byteSize: rec.byteSize,
+            contentSha256: rec.contentSha256,
+            bodyMd: body,
+            tags: tags,
+          );
+        } else {
+          _blinkCache.remove(rec.fileId);
+        }
+      }
       final parsedCreated =
           DateTime.tryParse(rec.createdAt)?.toLocal() ??
           DateTime.fromMillisecondsSinceEpoch(rec.mtimeMs).toLocal();
@@ -460,12 +546,13 @@ class FileWorkspaceController extends ChangeNotifier {
           bodyMd: body,
           isPrivate: blinkPrivacy[rec.fileId]?.isPrivate ?? false,
           createdAtLocal: parsedCreated,
-          tags: List<String>.unmodifiable(extracted.document.tags),
+          tags: tags,
         ),
       );
     }
+    _blinkCache.removeWhere((id, _) => !activeBlinkIds.contains(id));
 
-    // Notes
+    // Notes (reuse parsed snippet/tags cache when sha256/path/mtime/size match).
     if (_isDisposed || !identical(_vault, active) || !active.isOpen) {
       return;
     }
@@ -473,20 +560,48 @@ class FileWorkspaceController extends ChangeNotifier {
     final notePrivacy = active.privacy.getPrivacyMap(
       noteRecords.map((r) => r.fileId),
     );
+    final activeNoteIds = <String>{};
     final noteItems = <FileNoteItem>[];
     for (final rec in noteRecords) {
       if (_isDisposed || !identical(_vault, active) || !active.isOpen) {
         return;
       }
-      var body = '';
-      try {
-        body = await active.repository.readFileText(rec.fileId);
-      } catch (_) {}
-      final extracted = _bfm.extractForIndex(body);
-      final plain = extracted.plainText.replaceAll(RegExp(r'\s+'), ' ').trim();
-      final snippet = plain.length > 120
-          ? '${plain.substring(0, 120)}…'
-          : plain;
+      activeNoteIds.add(rec.fileId);
+      final cached = _noteCache[rec.fileId];
+      final String snippet;
+      final List<String> tags;
+      if (cached != null &&
+          rec.contentSha256 != null &&
+          cached.contentSha256 == rec.contentSha256 &&
+          cached.osRelPath == rec.osRelPath &&
+          cached.mtimeMs == rec.mtimeMs &&
+          cached.byteSize == rec.byteSize) {
+        snippet = cached.snippet;
+        tags = cached.tags;
+      } else {
+        var body = '';
+        try {
+          body = await active.repository.readFileText(rec.fileId);
+        } catch (_) {}
+        final extracted = _bfm.extractForIndex(body);
+        final plain = extracted.plainText
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        snippet = plain.length > 120 ? '${plain.substring(0, 120)}…' : plain;
+        tags = List<String>.unmodifiable(extracted.document.tags);
+        if (rec.contentSha256 != null) {
+          _noteCache[rec.fileId] = _CachedFileNote(
+            osRelPath: rec.osRelPath,
+            mtimeMs: rec.mtimeMs,
+            byteSize: rec.byteSize,
+            contentSha256: rec.contentSha256,
+            snippet: snippet,
+            tags: tags,
+          );
+        } else {
+          _noteCache.remove(rec.fileId);
+        }
+      }
       final slash = rec.relPath.lastIndexOf('/');
       final baseName = slash < 0
           ? rec.relPath
@@ -506,25 +621,18 @@ class FileWorkspaceController extends ChangeNotifier {
           folderDisplayPath: folderDisplay,
           snippet: snippet,
           isPrivate: notePrivacy[rec.fileId]?.isPrivate ?? false,
-          tags: List<String>.unmodifiable(extracted.document.tags),
+          tags: tags,
         ),
       );
     }
+    _noteCache.removeWhere((id, _) => !activeNoteIds.contains(id));
 
     if (_isDisposed || !identical(_vault, active) || !active.isOpen) {
       return;
     }
 
     // Tasks
-    final tasks = active.repository.listTasks(
-      statuses: _taskStatusFilter == null
-          ? null
-          : <TaskStatus>[_taskStatusFilter!],
-      scope: PrivacyScope.localWithPrivate,
-    );
-    final filteredTasks = _taskPrivacyFilter == PrivacyLevel.private
-        ? tasks.where((t) => t.isPrivate).toList(growable: false)
-        : tasks;
+    final filteredTasks = _queryFilteredTasks(active);
 
     // Media
     final media = active.repository.listMedia();
@@ -544,6 +652,27 @@ class FileWorkspaceController extends ChangeNotifier {
       unrefMedia.map((r) => r.fileId),
     );
     _trashItems = List<TrashItem>.unmodifiable(trash);
+    _safeNotify();
+  }
+
+  List<DerivedFileTask> _queryFilteredTasks(FileVault active) {
+    final tasks = active.repository.listTasks(
+      statuses: _taskStatusFilter == null
+          ? null
+          : <TaskStatus>[_taskStatusFilter!],
+      scope: PrivacyScope.localWithPrivate,
+    );
+    return _taskPrivacyFilter == PrivacyLevel.private
+        ? tasks.where((t) => t.isPrivate).toList(growable: false)
+        : tasks;
+  }
+
+  void _refreshTasksOnly() {
+    final active = _vault;
+    if (active == null || !active.isOpen || _isDisposed) {
+      return;
+    }
+    _allTasks = List<DerivedFileTask>.unmodifiable(_queryFilteredTasks(active));
     _safeNotify();
   }
 
@@ -979,6 +1108,7 @@ class FileWorkspaceController extends ChangeNotifier {
       _lastMoveUndoHandle = handle;
       _checkWindowsPathBudget(active, plan.toOsRelPath);
       explorer.remapMovedPrefix(plan.fromOsRelPath, plan.toOsRelPath);
+      _bumpReloadVersionForRewrittenTabs(handle.rewrittenFiles);
       await refreshAll();
 
       final movedName = pathBasename(plan.toOsRelPath);
@@ -1011,6 +1141,7 @@ class FileWorkspaceController extends ChangeNotifier {
       await active.links.undoMove(handle);
       _lastMoveUndoHandle = null;
       explorer.remapMovedPrefix(handle.toOsRelPath, handle.fromOsRelPath);
+      _bumpReloadVersionForRewrittenTabs(handle.rewrittenFiles);
       clearToast();
       await refreshAll();
       showToast('已撤销上次改名/移动。');
@@ -1039,6 +1170,11 @@ class FileWorkspaceController extends ChangeNotifier {
     if (type == FileSystemEntityType.notFound ||
         type == FileSystemEntityType.link) {
       _emitBanner('无法复制目标项目。', isError: true);
+      return null;
+    }
+    if (type == FileSystemEntityType.directory &&
+        _isNestedVaultDir(Directory(srcAbs))) {
+      _emitBanner('该目录包含独立的 vault.json，已按隔离规则跳过复制。', isError: true);
       return null;
     }
 
@@ -1198,10 +1334,14 @@ class FileWorkspaceController extends ChangeNotifier {
       try {
         if (type == FileSystemEntityType.file) {
           final srcFile = File(trimmed);
-          final safeName = sanitizeFileName(
-            pathBasename(srcFile.path),
-            fallback: 'imported_file',
-          );
+          final rawBase = pathBasename(srcFile.path);
+          if (FileVaultLayout.isBlinkTempName(rawBase) ||
+              rawBase == FileVaultLayout.vaultJsonFileName ||
+              rawBase == FileVaultLayout.privateFolderMarker) {
+            _emitBanner('系统保留文件名无法导入：$rawBase', isError: true);
+            continue;
+          }
+          final safeName = sanitizeFileName(rawBase, fallback: 'imported_file');
           final siblingKeys = _diskSiblingCanonicalKeys(active, targetDir);
           final finalName = dedupeName(
             safeName,
@@ -1228,6 +1368,22 @@ class FileWorkspaceController extends ChangeNotifier {
           }
         } else if (type == FileSystemEntityType.directory) {
           final srcDir = Directory(trimmed);
+          final targetAbsPath = active.layout.directoryOf(targetDir).path;
+          if (_isSameOrAncestorPath(srcDir.path, active.layout.root.path) ||
+              _isSameOrAncestorPath(srcDir.path, targetAbsPath)) {
+            _emitBanner(
+              '不能将当前数据文件夹或其上级目录导入到自身，已跳过：${pathBasename(srcDir.path)}',
+              isError: true,
+            );
+            continue;
+          }
+          if (_isNestedVaultDir(srcDir)) {
+            _emitBanner(
+              '已跳过包含独立 vault.json 的嵌套目录：${pathBasename(srcDir.path)}',
+              isError: true,
+            );
+            continue;
+          }
           final safeFolder = sanitizeFileName(
             pathBasename(srcDir.path),
             fallback: '导入文件夹',
@@ -1241,6 +1397,9 @@ class FileWorkspaceController extends ChangeNotifier {
           final destDirRel = targetDir.isEmpty
               ? finalFolder
               : '$targetDir/$finalFolder';
+          if (FileVaultLayout.isReservedRootEntry(destDirRel)) {
+            continue;
+          }
           final subImported = await _copyDirectoryRecursive(
             active,
             sourceDir: srcDir,
@@ -1286,6 +1445,14 @@ class FileWorkspaceController extends ChangeNotifier {
       return;
     }
     final norm = _normalizeRel(folderOsRelPath);
+    if (!isPrivate && !explorer.hasDirectPrivateMarker(norm)) {
+      if (explorer.isFolderPrivate(norm)) {
+        _emitBanner('该文件夹继承自上级私密文件夹，请在上级目录取消私密标记。', isError: true);
+      } else {
+        _emitBanner('该文件夹当前未设置私密标记。', isError: true);
+      }
+      return;
+    }
     try {
       await active.privacy.setFolderPrivate(
         norm,
@@ -1341,17 +1508,28 @@ class FileWorkspaceController extends ChangeNotifier {
     }
     try {
       if (isPrivate == false && allowPrivacyDowngrade) {
+        final existing = active.repository.getFile(fileId);
+        if (existing != null &&
+            active.privacy.isPathInPrivateFolder(existing.osRelPath)) {
+          _emitBanner(
+            '该文件位于私密文件夹内，无法取消私密；请移出私密文件夹或取消上级文件夹的私密标记。',
+            isError: true,
+          );
+          return null;
+        }
         final updated = await active.repository.updateMarkdownFile(
           fileId: fileId,
           bodyMd: _bfm.stripPrivateTokens(bodyMd),
           privacyLocked: false,
           allowPrivacyDowngrade: true,
         );
-        await active.privacy.downgradeFilePrivacy(
-          fileId,
-          allowPrivacyDowngrade: true,
-          stripPrivateTag: true,
-        );
+        if (active.privacy.getPrivacy(fileId).isPrivate) {
+          await active.privacy.downgradeFilePrivacy(
+            fileId,
+            allowPrivacyDowngrade: true,
+            stripPrivateTag: true,
+          );
+        }
         await refreshAll();
         return active.repository.getFile(fileId) ?? updated;
       }
@@ -1418,7 +1596,7 @@ class FileWorkspaceController extends ChangeNotifier {
       return;
     }
     _taskStatusFilter = status;
-    unawaited(refreshAll());
+    _refreshTasksOnly();
   }
 
   void setTaskPrivacyFilter(PrivacyLevel? privacy) {
@@ -1426,7 +1604,7 @@ class FileWorkspaceController extends ChangeNotifier {
       return;
     }
     _taskPrivacyFilter = privacy;
-    unawaited(refreshAll());
+    _refreshTasksOnly();
   }
 
   Future<void> updateTaskStatus(DerivedFileTask task, TaskStatus status) async {
@@ -1575,7 +1753,7 @@ class FileWorkspaceController extends ChangeNotifier {
     final abs = active.layout.absolutePathOf(osRelPath);
     final result = await shellLauncher.copyImageFile(abs);
     if (result.ok) {
-      showToast('已复制图片');
+      showToast(result.copiedAsPathFallback ? '已复制图片路径' : '已复制图片');
     } else {
       _emitBanner(result.errorMessage ?? '复制图片失败。', isError: true);
     }
@@ -1629,6 +1807,66 @@ class FileWorkspaceController extends ChangeNotifier {
     }
   }
 
+  void _bumpReloadVersionForRewrittenTabs(
+    List<FileRewriteSnapshot> rewrittenFiles,
+  ) {
+    if (rewrittenFiles.isEmpty) {
+      return;
+    }
+    final rewrittenIds = rewrittenFiles.map((r) => r.fileId).toSet();
+    for (var i = 0; i < _openTabs.length; i++) {
+      final tab = _openTabs[i];
+      if (!rewrittenIds.contains(tab.fileId)) {
+        continue;
+      }
+      if (!_dirtyTabFileIds.contains(tab.fileId)) {
+        _openTabs[i] = tab.copyWith(
+          externalReloadVersion: tab.externalReloadVersion + 1,
+        );
+      }
+    }
+  }
+
+  static bool _isNestedVaultDir(Directory dir) {
+    final probe = FileVaultMetaStore.probeSync(
+      File(pathJoin(dir.path, FileVaultLayout.vaultJsonFileName)),
+    );
+    return probe.marksVaultRoot;
+  }
+
+  static String _canonicalFsPath(String rawPath) {
+    String resolved;
+    try {
+      resolved = Directory(rawPath).existsSync()
+          ? Directory(rawPath).resolveSymbolicLinksSync()
+          : File(rawPath).existsSync()
+          ? File(rawPath).resolveSymbolicLinksSync()
+          : File(rawPath).absolute.path;
+    } catch (_) {
+      resolved = File(rawPath).absolute.path;
+    }
+    var normalized = resolved.replaceAll(r'\', '/');
+    while (normalized.length > 1 && normalized.endsWith('/')) {
+      if (Platform.isWindows &&
+          normalized.length == 3 &&
+          normalized[1] == ':') {
+        break;
+      }
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    return Platform.isWindows ? normalized.toLowerCase() : normalized;
+  }
+
+  static bool _isSameOrAncestorPath(String candidateDir, String childPath) {
+    final base = _canonicalFsPath(candidateDir);
+    final target = _canonicalFsPath(childPath);
+    if (base == target) {
+      return true;
+    }
+    final prefix = base.endsWith('/') ? base : '$base/';
+    return target.startsWith(prefix);
+  }
+
   Future<List<VaultFileRecord>> _copyDirectoryRecursive(
     FileVault active, {
     required Directory sourceDir,
@@ -1646,6 +1884,10 @@ class FileWorkspaceController extends ChangeNotifier {
       return created;
     }
 
+    final usedKeys = <String>{
+      ..._diskSiblingCanonicalKeys(active, targetFolderRel),
+    };
+
     for (final entity in children) {
       if (entity is Link) {
         continue;
@@ -1656,8 +1898,24 @@ class FileWorkspaceController extends ChangeNotifier {
           name == FileVaultLayout.vaultJsonFileName) {
         continue;
       }
-      final safeName = sanitizeFileName(name, fallback: 'item');
-      final childRel = '$targetFolderRel/$safeName';
+      if (entity is File && name == FileVaultLayout.privateFolderMarker) {
+        await active.privacy.setFolderPrivate(targetFolderRel, isPrivate: true);
+        continue;
+      }
+      if (entity is Directory) {
+        if (_isNestedVaultDir(entity) ||
+            _isSameOrAncestorPath(entity.path, targetDir.path)) {
+          continue;
+        }
+      }
+      final safeBase = sanitizeFileName(name, fallback: 'item');
+      final finalName = dedupeName(
+        safeBase,
+        (candidate) =>
+            usedKeys.contains(canonicalKey(toLogicalRelPath(candidate))),
+      );
+      usedKeys.add(canonicalKey(toLogicalRelPath(finalName)));
+      final childRel = '$targetFolderRel/$finalName';
       if (entity is Directory) {
         final subCreated = await _copyDirectoryRecursive(
           active,
@@ -1669,13 +1927,6 @@ class FileWorkspaceController extends ChangeNotifier {
         );
         created.addAll(subCreated);
       } else if (entity is File) {
-        if (name == FileVaultLayout.privateFolderMarker) {
-          await active.privacy.setFolderPrivate(
-            targetFolderRel,
-            isPrivate: true,
-          );
-          continue;
-        }
         final bytes = await entity.readAsBytes();
         var wasPrivate = false;
         if (preserveVaultPrivacyFrom != null) {
@@ -1737,10 +1988,48 @@ class FileWorkspaceController extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _blinkCache.clear();
+    _noteCache.clear();
     lifecycle.removeListener(_onLifecycleSettingsChanged);
     unawaited(_reconcileSub?.cancel());
     unawaited(_derivationSub?.cancel());
     explorer.dispose();
     super.dispose();
   }
+}
+
+class _CachedFileBlink {
+  const _CachedFileBlink({
+    required this.osRelPath,
+    required this.mtimeMs,
+    required this.byteSize,
+    required this.contentSha256,
+    required this.bodyMd,
+    required this.tags,
+  });
+
+  final String osRelPath;
+  final int mtimeMs;
+  final int byteSize;
+  final String? contentSha256;
+  final String bodyMd;
+  final List<String> tags;
+}
+
+class _CachedFileNote {
+  const _CachedFileNote({
+    required this.osRelPath,
+    required this.mtimeMs,
+    required this.byteSize,
+    required this.contentSha256,
+    required this.snippet,
+    required this.tags,
+  });
+
+  final String osRelPath;
+  final int mtimeMs;
+  final int byteSize;
+  final String? contentSha256;
+  final String snippet;
+  final List<String> tags;
 }

@@ -443,7 +443,7 @@ class BlinkFileNotesSidebar extends StatelessWidget {
             Divider(height: 1, color: tokens.borderHairline),
             Expanded(
               child: filter == NoteFilterKind.trash
-                  ? _buildTrashList(tokens, fileWorkspace, trashItems)
+                  ? _buildTrashList(context, tokens, fileWorkspace, trashItems)
                   : filteredNotes.isEmpty
                   ? Center(
                       child: Padding(
@@ -555,6 +555,7 @@ class BlinkFileNotesSidebar extends StatelessWidget {
   }
 
   Widget _buildTrashList(
+    BuildContext context,
     BlinkColorTokens tokens,
     FileWorkspaceController fileWorkspace,
     List<TrashItem> items,
@@ -588,7 +589,13 @@ class BlinkFileNotesSidebar extends StatelessWidget {
                   visualDensity: VisualDensity.compact,
                   foregroundColor: tokens.statusErr,
                 ),
-                onPressed: () => unawaited(fileWorkspace.emptyTrash()),
+                onPressed: () => unawaited(
+                  _confirmAndEmptyFileTrash(
+                    context,
+                    fileWorkspace,
+                    items.length,
+                  ),
+                ),
                 child: const Text('清空'),
               ),
             ],
@@ -1127,20 +1134,26 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
     setState(() => _sending = true);
     try {
       final fileWorkspace = widget.workspace.fileWorkspace;
+      final VaultFileRecord? saved;
       if (_editingBlink != null) {
         final target = _editingBlink!;
-        await fileWorkspace.updateMarkdownFile(
+        saved = await fileWorkspace.updateMarkdownFile(
           fileId: target.record.fileId,
           bodyMd: text,
           isPrivate: _isPrivate,
           allowPrivacyDowngrade: target.isPrivate && !_isPrivate,
         );
-        _editingBlink = null;
       } else {
-        await fileWorkspace.createBlink(bodyMd: text, isPrivate: _isPrivate);
+        saved = await fileWorkspace.createBlink(
+          bodyMd: text,
+          isPrivate: _isPrivate,
+        );
       }
-      _composerController.clear();
-      _isPrivate = false;
+      if (saved != null) {
+        _editingBlink = null;
+        _composerController.clear();
+        _isPrivate = false;
+      }
     } finally {
       if (mounted) {
         setState(() => _sending = false);
@@ -1310,6 +1323,14 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
                                     blink.record.osRelPath,
                                   ),
                                 ),
+                                onToggleTaskLine: (lineIndex, nextStatus) =>
+                                    unawaited(
+                                      fileWorkspace.toggleBlinkTaskLine(
+                                        blink,
+                                        lineIndex: lineIndex,
+                                        nextStatus: nextStatus,
+                                      ),
+                                    ),
                               ),
                             ),
                           );
@@ -1380,8 +1401,14 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
                   ),
                   const SizedBox(width: 8),
                   TextButton(
-                    onPressed: () =>
-                        unawaited(fileWorkspace.purgeTrashItem(item.trashId)),
+                    key: Key('file_trash_purge_${item.trashId}'),
+                    onPressed: () => unawaited(
+                      _confirmAndPurgeFileTrashItem(
+                        context,
+                        fileWorkspace,
+                        item,
+                      ),
+                    ),
                     child: Text(
                       '彻底删除',
                       style: BlinkTypography.controlLabel(tokens)
@@ -1468,6 +1495,7 @@ class _BlinkFileMemosPageState extends State<BlinkFileMemosPage> {
                 Row(
                   children: <Widget>[
                     InkWell(
+                      key: const Key('file_memo_private_toggle'),
                       borderRadius: BorderRadius.circular(999),
                       onTap: () => setState(() => _isPrivate = !_isPrivate),
                       child: Container(
@@ -1538,6 +1566,7 @@ class _FileBlinkCard extends StatelessWidget {
     required this.onOpenAsFile,
     required this.onCopy,
     required this.onTrash,
+    required this.onToggleTaskLine,
   });
 
   final FileBlinkItem blink;
@@ -1547,6 +1576,7 @@ class _FileBlinkCard extends StatelessWidget {
   final VoidCallback onOpenAsFile;
   final VoidCallback onCopy;
   final VoidCallback onTrash;
+  final void Function(int lineIndex, TaskStatus nextStatus) onToggleTaskLine;
 
   @override
   Widget build(BuildContext context) {
@@ -1656,10 +1686,102 @@ class _FileBlinkCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          BfmPreviewView(bodyMd: blink.bodyMd),
+          BfmPreviewView(
+            bodyMd: blink.bodyMd,
+            onToggleTaskLine: onToggleTaskLine,
+          ),
         ],
       ),
     );
+  }
+}
+
+/// Confirmation dialog for irreversible format-2 Trash empty (`DEC-034`).
+Future<void> _confirmAndEmptyFileTrash(
+  BuildContext context,
+  FileWorkspaceController fileWorkspace,
+  int itemCount,
+) async {
+  final tokens = BlinkColorTokens.of(context);
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) {
+      return AlertDialog(
+        key: const Key('file_trash_empty_dialog'),
+        backgroundColor: tokens.canvas,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: tokens.borderHairline, width: 1),
+        ),
+        title: Text('清空回收站？', style: BlinkTypography.sectionHeading(tokens)),
+        content: Text(
+          '将彻底删除回收站中的 $itemCount 项内容，此操作无法撤销。',
+          style: BlinkTypography.body(tokens, color: tokens.textSecondary),
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const Key('file_trash_empty_cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('file_trash_empty_confirm'),
+            style: FilledButton.styleFrom(backgroundColor: tokens.statusErr),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('清空回收站'),
+          ),
+        ],
+      );
+    },
+  );
+  if (confirmed == true) {
+    await fileWorkspace.emptyTrash();
+  }
+}
+
+/// Confirmation dialog for irreversible single-item format-2 Trash purge
+/// (`DEC-034`).
+Future<void> _confirmAndPurgeFileTrashItem(
+  BuildContext context,
+  FileWorkspaceController fileWorkspace,
+  TrashItem item,
+) async {
+  final tokens = BlinkColorTokens.of(context);
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) {
+      return AlertDialog(
+        key: const Key('file_trash_purge_dialog'),
+        backgroundColor: tokens.canvas,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: tokens.borderHairline, width: 1),
+        ),
+        title: Text('彻底删除？', style: BlinkTypography.sectionHeading(tokens)),
+        content: Text(
+          '将彻底删除“${pathBasename(item.originalOsRelPath)}”，此操作无法撤销。',
+          style: BlinkTypography.body(tokens, color: tokens.textSecondary),
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const Key('file_trash_purge_cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('file_trash_purge_confirm'),
+            style: FilledButton.styleFrom(backgroundColor: tokens.statusErr),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('彻底删除'),
+          ),
+        ],
+      );
+    },
+  );
+  if (confirmed == true) {
+    await fileWorkspace.purgeTrashItem(item.trashId);
   }
 }
 

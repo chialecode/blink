@@ -350,7 +350,11 @@ class DesktopLifecycleController extends ChangeNotifier {
   }
 
   /// Persists "文件与文件夹" preferences atomically to `settings/desktop.json`.
-  void updateFileFolderSettings({
+  ///
+  /// Returns a Chinese validation error message without modifying settings or
+  /// disk if any supplied folder path is unsafe (`INV-06`, `INV-12`), or `null`
+  /// when valid.
+  String? updateFileFolderSettings({
     String? blinksFolder,
     String? defaultNotesFolder,
     String? attachmentsFolder,
@@ -358,29 +362,57 @@ class DesktopLifecycleController extends ChangeNotifier {
     MarkdownLinkStyle? attachmentLinkStyle,
     bool? showHiddenFiles,
   }) {
-    String? sanitizeFolder(String? raw) {
-      if (raw == null) {
-        return null;
+    String? validatedBlinks;
+    if (blinksFolder != null) {
+      final res = DesktopSettings.validateVaultFolderPath(
+        blinksFolder,
+        fieldLabel: '小记文件夹',
+      );
+      if (res.error != null) {
+        return res.error;
       }
-      final trimmed = raw.trim().replaceAll(r'\', '/');
-      final cleaned = trimmed.replaceAll(RegExp(r'^/+|/+$'), '');
-      return cleaned.isEmpty ? null : cleaned;
+      validatedBlinks = res.normalized;
+    }
+
+    String? validatedNotes;
+    if (defaultNotesFolder != null) {
+      final res = DesktopSettings.validateVaultFolderPath(
+        defaultNotesFolder,
+        fieldLabel: '新笔记默认位置',
+      );
+      if (res.error != null) {
+        return res.error;
+      }
+      validatedNotes = res.normalized;
+    }
+
+    String? validatedAttachments;
+    if (attachmentsFolder != null) {
+      final res = DesktopSettings.validateVaultFolderPath(
+        attachmentsFolder,
+        fieldLabel: '附件根文件夹',
+      );
+      if (res.error != null) {
+        return res.error;
+      }
+      validatedAttachments = res.normalized;
     }
 
     final updated = _settings.copyWith(
-      blinksFolder: sanitizeFolder(blinksFolder),
-      defaultNotesFolder: sanitizeFolder(defaultNotesFolder),
-      attachmentsFolder: sanitizeFolder(attachmentsFolder),
+      blinksFolder: validatedBlinks,
+      defaultNotesFolder: validatedNotes,
+      attachmentsFolder: validatedAttachments,
       attachmentPlacement: attachmentPlacement,
       attachmentLinkStyle: attachmentLinkStyle,
       showHiddenFiles: showHiddenFiles,
     );
     if (updated == _settings) {
-      return;
+      return null;
     }
     _settings = updated;
     settingsStore.saveSync(_settings);
     notifyListeners();
+    return null;
   }
 
   /// Restores and focuses the main window (from tray click or `focus` command).

@@ -35,6 +35,7 @@ class BlinkImageViewer extends StatefulWidget {
 class _BlinkImageViewerState extends State<BlinkImageViewer> {
   static const double _minScale = 0.1;
   static const double _maxScale = 8.0;
+  static const double _canvasPadding = 20.0;
   static const int _maxInMemoryBytes = 64 * 1024 * 1024;
 
   final TransformationController _transformController =
@@ -197,24 +198,25 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
     });
   }
 
-  void _setActualSize() {
+  double _computeFitScale() {
     final natural = _naturalSize;
     if (natural == null ||
         natural.width <= 0 ||
         natural.height <= 0 ||
         _viewportSize.width <= 0 ||
         _viewportSize.height <= 0) {
-      _setScale(2.0);
-      setState(() => _isActualSize = true);
-      return;
+      return 1.0;
     }
+    final availW = math.max(1.0, _viewportSize.width - _canvasPadding * 2);
+    final availH = math.max(1.0, _viewportSize.height - _canvasPadding * 2);
     final rotated = _quarterTurns.isOdd;
     final imgW = rotated ? natural.height : natural.width;
     final imgH = rotated ? natural.width : natural.height;
-    final fitScale = math.min(
-      _viewportSize.width / imgW,
-      _viewportSize.height / imgH,
-    );
+    return math.min(1.0, math.min(availW / imgW, availH / imgH));
+  }
+
+  void _setActualSize() {
+    final fitScale = _computeFitScale();
     final targetScale = fitScale <= 0 ? 1.0 : (1.0 / fitScale);
     _setScale(targetScale.clamp(_minScale, _maxScale));
     setState(() => _isActualSize = true);
@@ -275,22 +277,8 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
   }
 
   int get _displayZoomPercent {
-    final natural = _naturalSize;
-    if (natural != null &&
-        natural.width > 0 &&
-        natural.height > 0 &&
-        _viewportSize.width > 0 &&
-        _viewportSize.height > 0) {
-      final rotated = _quarterTurns.isOdd;
-      final imgW = rotated ? natural.height : natural.width;
-      final imgH = rotated ? natural.width : natural.height;
-      final fitScale = math.min(
-        1.0,
-        math.min(_viewportSize.width / imgW, _viewportSize.height / imgH),
-      );
-      return (_currentScale * fitScale * 100).round().clamp(1, 9999);
-    }
-    return (_currentScale * 100).round().clamp(1, 9999);
+    final fitScale = _computeFitScale();
+    return (_currentScale * fitScale * 100).round().clamp(1, 9999);
   }
 
   @override
@@ -352,7 +340,7 @@ class _BlinkImageViewerState extends State<BlinkImageViewer> {
               boundaryMargin: const EdgeInsets.all(240),
               child: Center(
                 child: Padding(
-                  padding: const EdgeInsets.all(20),
+                  padding: const EdgeInsets.all(_canvasPadding),
                   child: RotatedBox(
                     key: ValueKey<int>(_quarterTurns),
                     quarterTurns: _quarterTurns,

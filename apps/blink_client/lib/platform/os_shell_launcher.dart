@@ -1,3 +1,4 @@
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
@@ -9,14 +10,22 @@ import 'package:win32/win32.dart';
 /// `revealInFileManager`, `openDirectory`, or `copyImageFile`).
 @immutable
 class OsShellResult {
-  const OsShellResult.ok() : ok = true, errorMessage = null;
+  const OsShellResult.ok({this.copiedAsPathFallback = false})
+    : ok = true,
+      errorMessage = null;
 
   const OsShellResult.error(String message)
     : ok = false,
-      errorMessage = message;
+      errorMessage = message,
+      copiedAsPathFallback = false;
 
   final bool ok;
   final String? errorMessage;
+
+  /// `true` when [OsShellLauncher.copyImageFile] fell back to copying the
+  /// file path text because native file/image clipboard is unavailable on the
+  /// current platform (`INV-11` honest feedback).
+  final bool copiedAsPathFallback;
 }
 
 /// Injectable OS shell launcher for opening files with the system default
@@ -95,9 +104,13 @@ class NoopOsShellLauncher implements OsShellLauncher {
 
 /// Recording launcher stub for quiet unit and widget tests.
 class RecordingOsShellLauncher implements OsShellLauncher {
-  RecordingOsShellLauncher({this.nextFailureMessage});
+  RecordingOsShellLauncher({
+    this.nextFailureMessage,
+    this.copyImageAsPathFallback = false,
+  });
 
   String? nextFailureMessage;
+  bool copyImageAsPathFallback;
   final List<String> openedFiles = <String>[];
   final List<String> revealedPaths = <String>[];
   final List<String> openedDirectories = <String>[];
@@ -132,7 +145,11 @@ class RecordingOsShellLauncher implements OsShellLauncher {
   @override
   Future<OsShellResult> copyImageFile(String filePath) async {
     copiedImageFiles.add(filePath);
-    return _result();
+    final err = nextFailureMessage;
+    if (err != null) {
+      return OsShellResult.error(err);
+    }
+    return OsShellResult.ok(copiedAsPathFallback: copyImageAsPathFallback);
   }
 }
 
@@ -182,11 +199,70 @@ class Win32OsShellLauncher implements OsShellLauncher {
     if (!target.existsSync()) {
       return OsShellResult.error('图片文件不存在：$filePath');
     }
-    try {
-      await Clipboard.setData(ClipboardData(text: target.absolute.path));
+    final normalizedPath = _normalizeWindowsPath(target.absolute.path);
+    if (Platform.isWindows &&
+        _tryCopyFileDropToWindowsClipboard(normalizedPath)) {
       return const OsShellResult.ok();
+    }
+    try {
+      await Clipboard.setData(ClipboardData(text: normalizedPath));
+      return const OsShellResult.ok(copiedAsPathFallback: true);
     } catch (error) {
       return OsShellResult.error('复制失败：$error');
+    }
+  }
+
+  /// Places [absoluteWindowsPath] onto the Windows clipboard as `CF_HDROP`
+  /// (`DROPFILES` + double-null-terminated UTF-16 path) so Explorer and image
+  /// editors receive the actual file rather than plain path text (`INV-01`).
+  static bool _tryCopyFileDropToWindowsClipboard(String absoluteWindowsPath) {
+    final utf16Units = absoluteWindowsPath.codeUnits;
+    final headerBytes = sizeOf<DROPFILES>();
+    final payloadBytes = (utf16Units.length + 2) * sizeOf<Uint16>();
+    final totalBytes = headerBytes + payloadBytes;
+
+    final alloc = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, totalBytes);
+    final hGlobal = alloc.value;
+    if (hGlobal == nullptr) {
+      return false;
+    }
+
+    final locked = GlobalLock(hGlobal);
+    final ptr = locked.value;
+    if (ptr == nullptr) {
+      GlobalFree(hGlobal);
+      return false;
+    }
+    try {
+      final dropFiles = ptr.cast<DROPFILES>();
+      dropFiles.ref.pFiles = headerBytes;
+      dropFiles.ref.fWide = true;
+      final pathPtr = (ptr.cast<Uint8>() + headerBytes).cast<Uint16>();
+      for (var i = 0; i < utf16Units.length; i++) {
+        pathPtr[i] = utf16Units[i];
+      }
+      pathPtr[utf16Units.length] = 0;
+      pathPtr[utf16Units.length + 1] = 0;
+    } finally {
+      GlobalUnlock(hGlobal);
+    }
+
+    final opened = OpenClipboard(null);
+    if (!opened.value) {
+      GlobalFree(hGlobal);
+      return false;
+    }
+    try {
+      EmptyClipboard();
+      final setRes = SetClipboardData(CF_HDROP, HANDLE(hGlobal));
+      if (setRes.value == nullptr) {
+        GlobalFree(hGlobal);
+        return false;
+      }
+      // Ownership of hGlobal now belongs to the Windows clipboard.
+      return true;
+    } finally {
+      CloseClipboard();
     }
   }
 
@@ -287,7 +363,7 @@ class PosixOsShellLauncher implements OsShellLauncher {
       await Clipboard.setData(
         ClipboardData(text: File(filePath).absolute.path),
       );
-      return const OsShellResult.ok();
+      return const OsShellResult.ok(copiedAsPathFallback: true);
     } catch (error) {
       return OsShellResult.error('复制失败：$error');
     }

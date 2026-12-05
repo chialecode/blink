@@ -868,5 +868,570 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'PR #88 Fix #1: private-folder note refuses privacy downgrade without mutating #private on disk or drifting UI, and memo edit preserves composer on failure',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(_ExplorerTestFixture.create);
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        late VaultFileRecord secretNote;
+        await tester.runAsync(() async {
+          final fw = fixture!.workspace.fileWorkspace;
+          await fw.createNewFolder(folderName: '秘密');
+          await fw.setFolderPrivate('秘密', isPrivate: true);
+          secretNote = (await fixture.fileVault.repository.createNote(
+            title: '机密日记',
+            folderOsRelPath: '秘密',
+            bodyMd: '# 机密\n\n内部数据 #private',
+          ));
+          await fw.refreshAll();
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final fw = fixture.workspace.fileWorkspace;
+        fw.openFile(secretNote.fileId, activate: true);
+        await tester.pumpAndSettle();
+        fixture.workspace.setNoteEditorMode(NoteEditorMode.source);
+        await tester.pumpAndSettle();
+
+        final diskFile = fixture.fileVault.layout.fileOf(secretNote.osRelPath);
+        final diskBefore = diskFile.readAsStringSync();
+        expect(diskBefore, contains('#private'));
+
+        // Tap private toggle in bottom toolbar -> MUST refuse cleanly!
+        await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
+        await _drainIo(tester);
+
+        expect(fixture.workspace.bannerIsError, isTrue);
+        expect(fixture.workspace.bannerMessage, contains('私密文件夹'));
+        expect(diskFile.readAsStringSync(), equals(diskBefore));
+
+        // Subsequent normal text edit & Ctrl+S still saves cleanly!
+        await tester.enterText(
+          find.byKey(const Key('note_source_input')),
+          '# 机密\n\n追加记录 #private',
+        );
+        await tester.pump();
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await _drainIo(tester);
+        expect(diskFile.readAsStringSync(), contains('追加记录 #private'));
+
+        // Format 2 memo edit inside a private blinks folder preserves composer text on refusal!
+        await tester.runAsync(() async {
+          await fw.createBlink(bodyMd: '私密闪念 #private', isPrivate: true);
+          await fw.setFolderPrivate('小记', isPrivate: true);
+          await fw.refreshAll();
+        });
+        fw.clearToast();
+        fixture.workspace.clearBanner();
+        await tester.tap(find.byKey(const Key('nav_memos')));
+        await tester.pumpAndSettle();
+
+        final blink = fw.allBlinks.first;
+        await tester.tap(
+          find.byKey(Key('file_blink_more_${blink.record.fileId}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('编辑'));
+        await tester.pumpAndSettle();
+
+        // Attempt to turn off privacy lock and save -> refused, composer kept intact!
+        await tester.tap(find.byKey(const Key('file_memo_private_toggle')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('file_memo_submit_button')));
+        await _drainIo(tester);
+
+        expect(fixture.workspace.bannerIsError, isTrue);
+        expect(fixture.workspace.bannerMessage, contains('私密文件夹'));
+        expect(find.text('正在编辑小记'), findsOneWidget);
+        final composerField = tester.widget<TextField>(
+          find.byKey(const Key('file_memo_composer_input')),
+        );
+        expect(composerField.controller?.text, contains('私密闪念'));
+      },
+    );
+
+    testWidgets(
+      'PR #88 Fix #2: inherited private subfolder shows disabled 继承自上级私密文件夹 menu item and controller refuses false unmark toast',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(_ExplorerTestFixture.create);
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        await tester.runAsync(() async {
+          final fw = fixture!.workspace.fileWorkspace;
+          await fw.createNewFolder(folderName: '保密根');
+          await fw.createNewFolder(folderName: '子目录', parentOsRelPath: '保密根');
+          await fw.setFolderPrivate('保密根', isPrivate: true);
+          fw.explorer.expandFolder('保密根');
+          await fw.refreshAll();
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final fw = fixture.workspace.fileWorkspace;
+        final subNode = fw.explorer.nodeByPath('保密根/子目录');
+        expect(subNode, isNotNull);
+        expect(subNode!.isPrivate, isTrue);
+        expect(subNode.hasDirectPrivateMarker, isFalse);
+
+        // Right-click inherited subfolder -> disabled inherited item, no toggle action.
+        await tester.tap(
+          find.byKey(const Key('file_tree_row_保密根/子目录')),
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('tree_ctx_inherited_private')),
+          findsOneWidget,
+        );
+        expect(find.text('继承自上级私密文件夹'), findsOneWidget);
+        expect(find.byKey(const Key('tree_ctx_toggle_private')), findsNothing);
+
+        // Dismiss popup menu.
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // Direct controller call to unmark inherited folder shows honest error, no false toast.
+        fw.clearToast();
+        await tester.runAsync(
+          () => fw.setFolderPrivate('保密根/子目录', isPrivate: false),
+        );
+        await tester.pumpAndSettle();
+        expect(fixture.workspace.bannerIsError, isTrue);
+        expect(fixture.workspace.bannerMessage, contains('继承自上级私密文件夹'));
+        expect(fw.activeToast, isNull);
+        expect(
+          File(fixture.fileVault.layout.absolutePathOf('保密根/.blink-private'))
+              .existsSync(),
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'PR #88 Fix #3: invalid folder settings (../, .blink, vault.json, CON) are rejected in UI and DesktopSettings.tryFromJson falls back safely',
+      (WidgetTester tester) async {
+        // Unit verification of DesktopSettings validation & tryFromJson fallback.
+        for (final bad in <String>[
+          '',
+          '../escape',
+          'a/../b',
+          '.blink',
+          '.blink/sub',
+          'vault.json',
+          '.blink-private',
+          'CON',
+          '/root',
+          '${'Z'}:/abs',
+        ]) {
+          expect(
+            DesktopSettings.validateVaultFolderPath(
+              bad,
+              fieldLabel: '测试目录',
+            ).error,
+            isNotNull,
+            reason: 'Expected "$bad" to be rejected',
+          );
+        }
+        final sanitized = DesktopSettings.tryFromJson(<String, Object?>{
+          'blinksFolder': '../evil',
+          'defaultNotesFolder': '.blink',
+          'attachmentsFolder': 'vault.json',
+        });
+        expect(sanitized, isNotNull);
+        expect(sanitized!.blinksFolder, '小记');
+        expect(sanitized.defaultNotesFolder, '笔记');
+        expect(sanitized.attachmentsFolder, '附件');
+
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(
+          () => _ExplorerTestFixture.create(
+            initialDestination: BlinkNavDestination.settings,
+            initialSettingsCategory: SettingsCategory.filesAndFolders,
+          ),
+        );
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('settings_blinks_folder_input')),
+          '../escape',
+        );
+        await tester.tap(find.byKey(const Key('settings_save_folders_button')));
+        await tester.pumpAndSettle();
+
+        expect(fixture.workspace.bannerIsError, isTrue);
+        expect(fixture.lifecycle.settings.blinksFolder, '小记');
+        final reloaded = DesktopSettingsStore(
+          file: fixture.paths.desktopSettingsFile,
+        ).loadSync();
+        expect(reloaded.settings.blinksFolder, '小记');
+      },
+    );
+
+    testWidgets(
+      'PR #88 Fix #4: format 2 Trash 清空 and 彻底删除 require confirmation dialogs before irreversible deletion (DEC-034)',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(_ExplorerTestFixture.create);
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        late TrashItem trashedOne;
+        await tester.runAsync(() async {
+          final fw = fixture!.workspace.fileWorkspace;
+          final a = await fixture.fileVault.repository.createNote(
+            title: '废纸A',
+            folderOsRelPath: '',
+            bodyMd: '内容 A',
+          );
+          final b = await fixture.fileVault.repository.createNote(
+            title: '废纸B',
+            folderOsRelPath: '',
+            bodyMd: '内容 B',
+          );
+          trashedOne = (await fw.moveToTrash(a.osRelPath))!;
+          await fw.moveToTrash(b.osRelPath);
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final fw = fixture.workspace.fileWorkspace;
+        expect(fw.trashItems, hasLength(2));
+
+        // 1. Notes Trash -> `清空` -> Cancel keeps both items intact.
+        await tester.tap(find.byKey(const Key('nav_notes')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('notes_filter_trash')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('file_trash_empty_button')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('file_trash_empty_dialog')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const Key('file_trash_empty_cancel')));
+        await tester.pumpAndSettle();
+        expect(fw.trashItems, hasLength(2));
+
+        // 2. Memos Trash -> `彻底删除` -> Cancel keeps item, Confirm purges only that item.
+        await tester.tap(find.byKey(const Key('nav_memos')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('memos_filter_trash')));
+        await tester.pumpAndSettle();
+
+        final purgeBtn = find.byKey(
+          Key('file_trash_purge_${trashedOne.trashId}'),
+        );
+        await tester.tap(purgeBtn);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('file_trash_purge_dialog')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const Key('file_trash_purge_cancel')));
+        await tester.pumpAndSettle();
+        expect(fw.trashItems, hasLength(2));
+
+        await tester.tap(purgeBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('file_trash_purge_confirm')));
+        await _drainIo(tester, until: () => fw.trashItems.length == 1);
+        expect(fw.trashItems, hasLength(1));
+
+        // 3. Notes Trash -> `清空` -> Confirm empties remaining item.
+        await tester.tap(find.byKey(const Key('nav_notes')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('file_trash_empty_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('file_trash_empty_confirm')));
+        await _drainIo(tester, until: () => fw.trashItems.isEmpty);
+        expect(fw.trashItems, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'PR #88 Fix #5: external import & duplicate skip nested vaults (INV-06) and reject vault root / ancestor self-recursion',
+      (WidgetTester tester) async {
+        final fixture = await tester.runAsync(_ExplorerTestFixture.create);
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        final fw = fixture!.workspace.fileWorkspace;
+
+        // 1. Importing current vault root or its ancestor is rejected safely without recursion.
+        final rootImported = await tester.runAsync(
+          () => fw.importExternalPaths(<String>[
+            fixture.fileVault.layout.root.path,
+            fixture.tempRoot.path,
+          ], targetFolderOsRelPath: ''),
+        );
+        expect(rootImported, isEmpty);
+        expect(fixture.workspace.bannerIsError, isTrue);
+
+        // 2. External directory containing a normal file + nested vault (`vault.json`) skips nested vault.
+        final extParent = Directory(
+          '${fixture.tempRoot.path}${Platform.pathSeparator}ext_bundle',
+        )..createSync(recursive: true);
+        File('${extParent.path}${Platform.pathSeparator}keep.md')
+            .writeAsStringSync('# 保留文档');
+        final extNestedVault = Directory(
+          '${extParent.path}${Platform.pathSeparator}inner_vault',
+        )..createSync(recursive: true);
+        File('${extNestedVault.path}${Platform.pathSeparator}vault.json')
+            .writeAsStringSync(
+              '{"format_version":2,"vault_id":"01950000-0000-7000-8000-000000000077",'
+              '"channel":"blink-dev","created_at_utc":"2026-12-05T00:00:00Z",'
+              '"created_by_device_id":"nested-dev"}',
+            );
+        File('${extNestedVault.path}${Platform.pathSeparator}ignored.md')
+            .writeAsStringSync('# 不应被导入');
+
+        final imported = await tester.runAsync(
+          () => fw.importExternalPaths(<String>[
+            extParent.path,
+          ], targetFolderOsRelPath: ''),
+        );
+        expect(imported, hasLength(1));
+        expect(
+          File(fixture.fileVault.layout.absolutePathOf('ext_bundle/keep.md'))
+              .existsSync(),
+          isTrue,
+        );
+        expect(
+          Directory(
+            fixture.fileVault.layout.absolutePathOf('ext_bundle/inner_vault'),
+          ).existsSync(),
+          isFalse,
+        );
+
+        // 3. Direct import of a nested vault folder itself is skipped.
+        final directNested = await tester.runAsync(
+          () => fw.importExternalPaths(<String>[
+            extNestedVault.path,
+          ], targetFolderOsRelPath: ''),
+        );
+        expect(directNested, isEmpty);
+
+        // 4. Duplicating a vault folder skips any nested vault inside it.
+        final vaultNested = Directory(
+          fixture.fileVault.layout.absolutePathOf('ext_bundle/nested_in_vault'),
+        )..createSync(recursive: true);
+        File('${vaultNested.path}${Platform.pathSeparator}vault.json')
+            .writeAsStringSync(
+              '{"format_version":2,"vault_id":"01950000-0000-7000-8000-000000000088",'
+              '"channel":"blink-dev","created_at_utc":"2026-12-05T00:00:00Z",'
+              '"created_by_device_id":"nested-dev"}',
+            );
+        File('${vaultNested.path}${Platform.pathSeparator}secret.md')
+            .writeAsStringSync('# skip');
+
+        final dupFolder = await tester.runAsync(
+          () => fw.duplicatePath('ext_bundle'),
+        );
+        expect(dupFolder, isNotNull);
+        expect(
+          File(fixture.fileVault.layout.absolutePathOf('$dupFolder/keep.md'))
+              .existsSync(),
+          isTrue,
+        );
+        expect(
+          Directory(
+            fixture.fileVault.layout.absolutePathOf(
+              '$dupFolder/nested_in_vault',
+            ),
+          ).existsSync(),
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets(
+      'PR #88 Fixes #6, #8, #10: move dialog offers 根目录, open tab live-reloads rewritten links on rename & undo, and concurrent refreshAll coalesces cleanly',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(_ExplorerTestFixture.create);
+        addTearDown(() async {
+          await tester.runAsync(fixture!.dispose);
+        });
+
+        late VaultFileRecord indexRec;
+        await tester.runAsync(() async {
+          final fv = fixture!.fileVault;
+          await fv.repository.createNote(
+            title: '目标',
+            folderOsRelPath: '工作',
+            bodyMd: '# 目标\n\n- [ ] 待办任务',
+          );
+          indexRec = await fv.repository.createNote(
+            title: '索引',
+            folderOsRelPath: '',
+            bodyMd: '参见 [[目标]]',
+          );
+          fixture.workspace.fileWorkspace.explorer.expandFolder('工作');
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture!.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final fw = fixture.workspace.fileWorkspace;
+
+        // Open `索引.md` in Source mode so we can inspect live reloaded text directly.
+        fw.openFile(indexRec.fileId, activate: true);
+        fixture.workspace.setNoteEditorMode(NoteEditorMode.source);
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const Key('note_source_input')))
+              .controller
+              ?.text,
+          contains('[[目标]]'),
+        );
+
+        // Fix #8: Right-click `工作/目标.md` -> `移动到…` offers `move_target_root` (`根目录`).
+        await tester.tap(
+          find.byKey(const Key('file_tree_row_工作/目标.md')),
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tree_ctx_move')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('move_node_dialog')), findsOneWidget);
+        expect(find.byKey(const Key('move_target_root')), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('move_target_root')));
+        await _drainIo(tester);
+        // Dismiss link dialog if shown for path-level link update.
+        if (find
+            .byKey(const Key('move_link_dialog_update_links'))
+            .evaluate()
+            .isNotEmpty) {
+          await tester.tap(
+            find.byKey(const Key('move_link_dialog_update_links')),
+          );
+          await _drainIo(tester);
+        }
+        expect(
+          File(fixture.fileVault.layout.absolutePathOf('目标.md')).existsSync(),
+          isTrue,
+        );
+
+        // Fix #6: Rename root `目标.md` -> `新目标` choosing `更新链接` while `索引.md` is OPEN!
+        await tester.tap(
+          find.byKey(const Key('file_tree_row_目标.md')),
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tree_ctx_rename')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('rename_node_input')),
+          '新目标',
+        );
+        await tester.tap(find.byKey(const Key('rename_node_confirm_button')));
+        await _drainIo(tester);
+        await tester.tap(
+          find.byKey(const Key('move_link_dialog_update_links')),
+        );
+        await _drainIo(tester);
+
+        // Open `索引.md` editor MUST immediately reflect `[[新目标]]`!
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const Key('note_source_input')))
+              .controller
+              ?.text,
+          contains('[[新目标]]'),
+        );
+
+        // Click `撤销` -> open `索引.md` editor MUST immediately revert to `[[目标]]`!
+        await tester.tap(find.byKey(const Key('file_action_toast_action')));
+        await _drainIo(tester);
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const Key('note_source_input')))
+              .controller
+              ?.text,
+          contains('[[目标]]'),
+        );
+
+        // Fix #10: Concurrent refreshAll calls coalesce cleanly, and task filters update without full reload.
+        await tester.runAsync(
+          () => Future.wait<void>(<Future<void>>[
+            fw.refreshAll(),
+            fw.refreshAll(),
+            fw.refreshAll(),
+          ]),
+        );
+        await tester.pumpAndSettle();
+        expect(fw.allNotes, hasLength(2));
+        expect(fw.allTasks, hasLength(1));
+
+        fw.setTaskStatusFilter(TaskStatus.done);
+        expect(fw.allTasks, isEmpty);
+        fw.setTaskStatusFilter(TaskStatus.open);
+        expect(fw.allTasks, hasLength(1));
+      },
+    );
   });
 }

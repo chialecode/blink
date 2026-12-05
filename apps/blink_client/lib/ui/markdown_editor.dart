@@ -100,6 +100,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
   String? _loadedEntryId;
   String? _loadedFileOsRelPath;
   String? _loadedFileBaseSha256;
+  int? _loadedFileMtimeMs;
   String? _fileReadError;
   String _lastPersistedBodyMd = '';
   bool _privacyLocked = false;
@@ -256,6 +257,8 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
             !_isSaving &&
             (widget.externalReloadVersion != oldWidget.externalReloadVersion ||
                 nextCtx.file.osRelPath != _loadedFileOsRelPath ||
+                nextCtx.file.contentSha256 != _loadedFileBaseSha256 ||
+                nextCtx.file.mtimeMs != _loadedFileMtimeMs ||
                 nextCtx.isPrivate != _privacyLocked)) {
           _loadFile(nextCtx, preserveActiveIndex: true);
         }
@@ -404,6 +407,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     _loadedEntryId = ctx.file.fileId;
     _loadedFileOsRelPath = ctx.file.osRelPath;
     _loadedFileBaseSha256 = ctx.file.contentSha256;
+    _loadedFileMtimeMs = ctx.file.mtimeMs;
     _fileReadError = null;
     _privacyLocked = ctx.isPrivate;
     _pendingPrivacyDowngrade = false;
@@ -827,6 +831,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       if (updated != null && mounted && _loadedEntryId == entryId) {
         _lastPersistedBodyMd = body;
         _loadedFileBaseSha256 = updated.contentSha256;
+        _loadedFileMtimeMs = updated.mtimeMs;
         widget.workspace.fileWorkspace.setTabDirty(entryId, false);
       }
       return;
@@ -894,6 +899,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         if (updated != null && mounted && _loadedEntryId == entryId) {
           _lastPersistedBodyMd = body;
           _loadedFileBaseSha256 = updated.contentSha256;
+          _loadedFileMtimeMs = updated.mtimeMs;
           _pendingPrivacyDowngrade = false;
           if (_currentSerializedMarkdown() == body) {
             _isDirty = false;
@@ -2098,9 +2104,26 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     }
     final currentlyPrivate = _isCurrentlyPrivate;
     if (currentlyPrivate) {
-      final currentMd = _currentSerializedMarkdown();
-      final cleanedMd = _bfm.stripPrivateTokens(currentMd);
-      if (cleanedMd != currentMd) {
+      if (_isFileMode) {
+        final fileCtx = widget.fileOpenerContext;
+        if (fileCtx != null &&
+            fileCtx.vault.isOpen &&
+            fileCtx.vault.privacy.isPathInPrivateFolder(
+              fileCtx.file.osRelPath,
+            )) {
+          widget.workspace.showBanner(
+            '该文件位于私密文件夹内，无法取消私密；请移出私密文件夹或取消上级文件夹的私密标记。',
+            isError: true,
+          );
+          return;
+        }
+      }
+      final prevMd = _currentSerializedMarkdown();
+      final prevPrivacyLocked = _privacyLocked;
+      final prevPendingDowngrade = _pendingPrivacyDowngrade;
+      final prevDirty = _isDirty;
+      final cleanedMd = _bfm.stripPrivateTokens(prevMd);
+      if (cleanedMd != prevMd) {
         _replaceBodyPreservingMode(cleanedMd);
       }
       setState(() {
@@ -2109,18 +2132,54 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         _isDirty = true;
       });
       final saved = await _saveNoteNow(allowPrivacyDowngrade: true);
-      if (saved && mounted) {
+      if (!mounted) {
+        return;
+      }
+      if (saved) {
         widget.workspace.showBanner('已取消私密，恢复为常规笔记。');
+      } else {
+        if (_currentSerializedMarkdown() == cleanedMd && cleanedMd != prevMd) {
+          _replaceBodyPreservingMode(prevMd);
+        }
+        setState(() {
+          _privacyLocked = prevPrivacyLocked;
+          _pendingPrivacyDowngrade = prevPendingDowngrade;
+          _isDirty = prevDirty;
+        });
+        if (_isFileMode && _loadedEntryId != null) {
+          widget.workspace.fileWorkspace.setTabDirty(
+            _loadedEntryId!,
+            prevDirty,
+          );
+        }
       }
     } else {
+      final prevPrivacyLocked = _privacyLocked;
+      final prevPendingDowngrade = _pendingPrivacyDowngrade;
+      final prevDirty = _isDirty;
       setState(() {
         _privacyLocked = true;
         _pendingPrivacyDowngrade = false;
         _isDirty = true;
       });
       final saved = await _saveNoteNow();
-      if (saved && mounted) {
+      if (!mounted) {
+        return;
+      }
+      if (saved) {
         widget.workspace.showBanner('已设为私密，仅存本机。');
+      } else {
+        setState(() {
+          _privacyLocked = prevPrivacyLocked;
+          _pendingPrivacyDowngrade = prevPendingDowngrade;
+          _isDirty = prevDirty;
+        });
+        if (_isFileMode && _loadedEntryId != null) {
+          widget.workspace.fileWorkspace.setTabDirty(
+            _loadedEntryId!,
+            prevDirty,
+          );
+        }
       }
     }
   }

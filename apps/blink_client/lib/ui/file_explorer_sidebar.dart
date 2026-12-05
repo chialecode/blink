@@ -43,7 +43,13 @@ Future<bool> promptAndExecuteFileMove({
   required FileWorkspaceController fileWorkspace,
   required String fromOsRelPath,
   required String toOsRelPath,
+  Future<void> Function()? onBeforeMutate,
 }) async {
+  if (onBeforeMutate != null) {
+    try {
+      await onBeforeMutate();
+    } catch (_) {}
+  }
   final plan = await fileWorkspace.planMove(
     fromOsRelPath: fromOsRelPath,
     toOsRelPath: toOsRelPath,
@@ -281,6 +287,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         fileWorkspace: _fileWorkspace,
         fromOsRelPath: data.osRelPath,
         toOsRelPath: destRel,
+        onBeforeMutate: widget.workspace.flushPendingDrafts,
       );
     }
   }
@@ -417,6 +424,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         fileWorkspace: _fileWorkspace,
         fromOsRelPath: node.osRelPath,
         toOsRelPath: destRel,
+        onBeforeMutate: widget.workspace.flushPendingDrafts,
       );
     } finally {
       controller.dispose();
@@ -428,20 +436,20 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
       return;
     }
     final tokens = BlinkColorTokens.of(context);
-    final folders = _explorer
-        .listAllFolders()
-        .where((folder) {
-          if (folder == node.parentOsRelPath) {
-            return false;
-          }
-          if (node.isFolder &&
-              (folder == node.osRelPath ||
-                  folder.startsWith('${node.osRelPath}/'))) {
-            return false;
-          }
-          return true;
-        })
-        .toList(growable: false);
+    final folders = <String>[
+      if (node.parentOsRelPath.isNotEmpty) '',
+      ..._explorer.listAllFolders().where((folder) {
+        if (folder == node.parentOsRelPath) {
+          return false;
+        }
+        if (node.isFolder &&
+            (folder == node.osRelPath ||
+                folder.startsWith('${node.osRelPath}/'))) {
+          return false;
+        }
+        return true;
+      }),
+    ];
 
     final targetFolder = await showDialog<String>(
       context: context,
@@ -522,6 +530,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
       fileWorkspace: _fileWorkspace,
       fromOsRelPath: node.osRelPath,
       toOsRelPath: destRel,
+      onBeforeMutate: widget.workspace.flushPendingDrafts,
     );
   }
 
@@ -586,11 +595,27 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
       ),
       if (node.isFolder) ...<PopupMenuEntry<String>>[
         const PopupMenuDivider(),
-        PopupMenuItem<String>(
-          key: const Key('tree_ctx_toggle_private'),
-          value: 'toggle_private',
-          child: Text(node.isPrivate ? '取消私密文件夹' : '设为私密文件夹'),
-        ),
+        if (node.hasDirectPrivateMarker)
+          const PopupMenuItem<String>(
+            key: Key('tree_ctx_toggle_private'),
+            value: 'toggle_private',
+            child: Text('取消私密文件夹'),
+          )
+        else if (node.isPrivate)
+          PopupMenuItem<String>(
+            key: const Key('tree_ctx_inherited_private'),
+            enabled: false,
+            child: Text(
+              '继承自上级私密文件夹',
+              style: BlinkTypography.body(tokens, color: tokens.textMuted),
+            ),
+          )
+        else
+          const PopupMenuItem<String>(
+            key: Key('tree_ctx_toggle_private'),
+            value: 'toggle_private',
+            child: Text('设为私密文件夹'),
+          ),
       ],
       if (node.isFile &&
           node.fileRecord != null &&
@@ -646,6 +671,9 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
 
     switch (action) {
       case 'new_note':
+        try {
+          await widget.workspace.flushPendingDrafts();
+        } catch (_) {}
         await _fileWorkspace.createNewNote(folderOsRelPath: node.osRelPath);
       case 'new_folder':
         await _promptNewFolder(parentFolderRel: node.osRelPath);
@@ -666,7 +694,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
       case 'toggle_private':
         await _fileWorkspace.setFolderPrivate(
           node.osRelPath,
-          isPrivate: !node.isPrivate,
+          isPrivate: !node.hasDirectPrivateMarker,
         );
       case 'history':
         if (node.fileRecord != null) {
@@ -932,11 +960,14 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
                 tooltip: '新建笔记 (Ctrl+Shift+N)',
                 icon: Icons.note_add_outlined,
                 onPressed: _fileWorkspace.hasOpenVault
-                    ? () => unawaited(
-                        _fileWorkspace.createNewNote(
+                    ? () => unawaited(() async {
+                        try {
+                          await widget.workspace.flushPendingDrafts();
+                        } catch (_) {}
+                        await _fileWorkspace.createNewNote(
                           folderOsRelPath: _explorer.selectedFolderForNewItem,
-                        ),
-                      )
+                        );
+                      }())
                     : null,
               ),
               headerIcon(

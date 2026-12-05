@@ -380,12 +380,36 @@ void main() {
         expect(find.text('1/2'), findsOneWidget);
 
         // Zoom in / fit / actual size controls work cleanly.
-        await tester.tap(find.byKey(const Key('image_viewer_zoom_in_button')));
+        // Fix #9: clicking `原始大小` on a small 1x1 PNG keeps 100% (1:1), NEVER shrinks to 10%!
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('image_viewer_actual_button')));
         await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('image_viewer_zoom_label')))
+              .data,
+          '100%',
+        );
+
+        await tester.tap(find.byKey(const Key('image_viewer_zoom_in_button')));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('image_viewer_zoom_label')))
+              .data,
+          '125%',
+        );
         await tester.tap(find.byKey(const Key('image_viewer_fit_button')));
         await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('image_viewer_zoom_label')))
+              .data,
+          '100%',
+        );
 
         // View-only 90° rotation never modifies original bytes on disk (`INV-01`).
         await tester.tap(find.byKey(const Key('image_viewer_rotate_button')));
@@ -403,7 +427,8 @@ void main() {
         await tester.pumpAndSettle();
         expect(fixture.workspace.fileWorkspace.activeTabFileId, photoAId);
 
-        // Copy image delegates to injectable OsShellLauncher (no real process).
+        // Copy image delegates to injectable OsShellLauncher (no real process) with honest toast wording.
+        fixture.shellLauncher.copyImageAsPathFallback = false;
         await tester.tap(find.byKey(const Key('image_viewer_more_button')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('image_viewer_menu_copy_image')));
@@ -414,6 +439,14 @@ void main() {
           ),
           isTrue,
         );
+        expect(fixture.workspace.fileWorkspace.activeToast?.message, '已复制图片');
+
+        fixture.shellLauncher.copyImageAsPathFallback = true;
+        await tester.tap(find.byKey(const Key('image_viewer_more_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('image_viewer_menu_copy_image')));
+        await tester.pumpAndSettle();
+        expect(fixture.workspace.fileWorkspace.activeToast?.message, '已复制图片路径');
 
         // Switch opener from Image Viewer -> File Info -> system default app.
         await tester.tap(find.byKey(const Key('file_opener_switch_menu')));

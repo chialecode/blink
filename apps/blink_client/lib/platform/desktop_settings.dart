@@ -2,7 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:blink_core/blink_core.dart'
-    show AttachmentPlacement, FileVaultFolderSettings, MarkdownLinkStyle;
+    show
+        AttachmentPlacement,
+        FileVaultFolderSettings,
+        FileVaultLayout,
+        MarkdownLinkStyle,
+        isSafeFileName;
 
 import 'package:blink_client/platform/atomic_io.dart';
 
@@ -135,6 +140,57 @@ class DesktopSettings {
     attachmentPlacement: attachmentPlacement,
     attachmentLinkStyle: attachmentLinkStyle,
   );
+
+  /// Validates a user-configured vault-relative folder path for "文件与文件夹".
+  ///
+  /// Rejects empty paths, `.`/`..` traversal segments, `.blink` internal tree,
+  /// root `vault.json`, `.blink-private`, `.blink-tmp`, and any OS-unsafe
+  /// segment (`INV-06`, `INV-12`).
+  static ({String? normalized, String? error}) validateVaultFolderPath(
+    String raw, {
+    String fieldLabel = '文件夹路径',
+  }) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      return (normalized: null, error: '$fieldLabel不能为空。');
+    }
+    final slashNormalized = trimmed.replaceAll(r'\', '/');
+    if (slashNormalized.startsWith('/') ||
+        RegExp(r'^[A-Za-z]:').hasMatch(slashNormalized)) {
+      return (normalized: null, error: '$fieldLabel必须使用数据文件夹内的相对路径。');
+    }
+    final stripped = slashNormalized.replaceAll(RegExp(r'/+$'), '');
+    if (stripped.isEmpty) {
+      return (normalized: null, error: '$fieldLabel不能为空。');
+    }
+    final segments = stripped.split('/');
+    for (var i = 0; i < segments.length; i++) {
+      final seg = segments[i];
+      if (seg.isEmpty) {
+        return (normalized: null, error: '$fieldLabel不能包含空路径段（如连续斜杠）。');
+      }
+      if (seg == '.' || seg == '..') {
+        return (normalized: null, error: '$fieldLabel不能包含“.”或“..”路径穿越段。');
+      }
+      if (FileVaultLayout.isBlinkTempName(seg) ||
+          seg == FileVaultLayout.privateFolderMarker) {
+        return (normalized: null, error: '$fieldLabel不能使用系统保留名称“$seg”。');
+      }
+      if (!isSafeFileName(seg)) {
+        return (normalized: null, error: '$fieldLabel包含不安全或系统保留的名称“$seg”。');
+      }
+    }
+    final first = segments.first;
+    if (first.toLowerCase() == FileVaultLayout.internalDirName ||
+        first.toLowerCase() == FileVaultLayout.vaultJsonFileName ||
+        FileVaultLayout.isReservedRootEntry(stripped)) {
+      return (
+        normalized: null,
+        error: '$fieldLabel不能指向系统保留目录或文件（如 .blink 或 vault.json）。',
+      );
+    }
+    return (normalized: stripped, error: null);
+  }
 
   DesktopSettings copyWith({
     CloseButtonBehavior? closeButtonBehavior,
@@ -292,9 +348,9 @@ class DesktopSettings {
       if (raw is! String) {
         return null;
       }
-      final trimmed = raw.trim();
-      if (trimmed.isNotEmpty) {
-        blinksFolder = trimmed;
+      final checked = validateVaultFolderPath(raw);
+      if (checked.normalized != null) {
+        blinksFolder = checked.normalized!;
       }
     }
 
@@ -305,9 +361,9 @@ class DesktopSettings {
       if (raw is! String) {
         return null;
       }
-      final trimmed = raw.trim();
-      if (trimmed.isNotEmpty) {
-        defaultNotesFolder = trimmed;
+      final checked = validateVaultFolderPath(raw);
+      if (checked.normalized != null) {
+        defaultNotesFolder = checked.normalized!;
       }
     }
 
@@ -318,9 +374,9 @@ class DesktopSettings {
       if (raw is! String) {
         return null;
       }
-      final trimmed = raw.trim();
-      if (trimmed.isNotEmpty) {
-        attachmentsFolder = trimmed;
+      final checked = validateVaultFolderPath(raw);
+      if (checked.normalized != null) {
+        attachmentsFolder = checked.normalized!;
       }
     }
 

@@ -740,7 +740,9 @@ class BlinkMarkdownInlineText extends StatelessWidget {
       };
       return BfmParsedLink(
         targetKind: kind,
-        targetId: kind == BfmLinkTargetKind.titleQuery ? null : id,
+        targetId: kind == BfmLinkTargetKind.titleQuery
+            ? (targetPart.isNotEmpty ? targetPart : null)
+            : id,
         anchor: anchor,
         label: explicitLabel.isNotEmpty ? explicitLabel : id,
         isContextBind: false,
@@ -749,6 +751,7 @@ class BlinkMarkdownInlineText extends StatelessWidget {
 
     return BfmParsedLink(
       targetKind: BfmLinkTargetKind.titleQuery,
+      targetId: targetPart.isNotEmpty ? targetPart : null,
       label: explicitLabel.isNotEmpty ? explicitLabel : targetPart,
       isContextBind: false,
     );

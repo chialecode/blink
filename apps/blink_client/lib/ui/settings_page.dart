@@ -1321,11 +1321,15 @@ class _FilesAndFoldersSettingsSectionState
   }
 
   void _saveFolders() {
-    widget.workspace.lifecycle.updateFileFolderSettings(
+    final error = widget.workspace.lifecycle.updateFileFolderSettings(
       blinksFolder: _blinksController.text,
       defaultNotesFolder: _notesController.text,
       attachmentsFolder: _attachmentsController.text,
     );
+    if (error != null) {
+      widget.workspace.showBanner(error, isError: true);
+      return;
+    }
     final updated = widget.workspace.lifecycle.settings;
     _blinksController.text = updated.blinksFolder;
     _notesController.text = updated.defaultNotesFolder;
