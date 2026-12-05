@@ -446,5 +446,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_private USING fts5(
   content,
   tokenize='unicode61 remove_diacritics 2'
 );
+
+CREATE TABLE IF NOT EXISTS fts_doc_map (
+  doc_id TEXT PRIMARY KEY,
+  is_private INTEGER NOT NULL CHECK(is_private IN (0, 1)),
+  fts_rowid INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fts_doc_map_rowid
+  ON fts_doc_map (is_private, fts_rowid);
 ''');
 }

@@ -460,6 +460,13 @@ final class DefaultVaultScanner implements VaultScanner {
       index.move(fromRow.fileId, to);
       pass.moved++;
       pass.movedIds.add(fromRow.fileId);
+      pass.movedFiles.add(
+        ScannedFileMove(
+          fileId: fromRow.fileId,
+          fromOsRelPath: fromRow.osRelPath,
+          toOsRelPath: to,
+        ),
+      );
       return;
     }
     final under = index.activeUnder(from);
@@ -471,6 +478,16 @@ final class DefaultVaultScanner implements VaultScanner {
     }
     pass.moved += index.movePrefix(from, to);
     pass.movedIds.addAll(under.map((row) => row.fileId));
+    for (final row in under) {
+      final suffix = row.osRelPath.substring(from.length);
+      pass.movedFiles.add(
+        ScannedFileMove(
+          fileId: row.fileId,
+          fromOsRelPath: row.osRelPath,
+          toOsRelPath: '$to$suffix',
+        ),
+      );
+    }
   }
 
   /// Shared diff core for full and incremental passes. [rows] are the active
@@ -550,6 +567,7 @@ final class DefaultVaultScanner implements VaultScanner {
           // pass re-detects the change and the history write is a no-op.
           await _recordExternalVersion(row.fileId, entry.osRelPath, h);
           pass.modified++;
+          pass.modifiedFileIds.add(row.fileId);
         }
         updates.add((row.fileId, entry, h));
       }
@@ -625,6 +643,13 @@ final class DefaultVaultScanner implements VaultScanner {
           );
           pass.moved++;
           pass.movedIds.add(partner.fileId);
+          pass.movedFiles.add(
+            ScannedFileMove(
+              fileId: partner.fileId,
+              fromOsRelPath: partner.osRelPath,
+              toOsRelPath: entry.osRelPath,
+            ),
+          );
         }
         for (final (entry, h) in inserts) {
           // A BLINK write may have indexed the path while we were hashing.
@@ -650,6 +675,7 @@ final class DefaultVaultScanner implements VaultScanner {
         } else {
           await _recordExternalVersion(record.fileId, entry.osRelPath, h);
           pass.added++;
+          pass.addedFileIds.add(record.fileId);
         }
       }
       await _yield();
@@ -687,6 +713,7 @@ final class DefaultVaultScanner implements VaultScanner {
             for (final row in chunk) {
               if (_stillGone(row)) {
                 index.markDeleted(row.fileId, at: at);
+                pass.deletedFileIds.add(row.fileId);
               }
             }
           });
@@ -734,6 +761,7 @@ final class DefaultVaultScanner implements VaultScanner {
                   if (_stillGone(row)) {
                     index.markDeleted(row.fileId, at: at);
                     pass.deleted++;
+                    pass.deletedFileIds.add(row.fileId);
                   }
                 }
               });
@@ -1069,6 +1097,10 @@ final class _PassCounters {
   int pendingDeleteCount = 0;
   bool unavailable = false;
   final Set<String> movedIds = <String>{};
+  final List<String> addedFileIds = <String>[];
+  final List<String> modifiedFileIds = <String>[];
+  final List<ScannedFileMove> movedFiles = <ScannedFileMove>[];
+  final List<String> deletedFileIds = <String>[];
 
   ScanReport toReport(List<String> nested, Duration elapsed) => ScanReport(
     added: added,
@@ -1081,6 +1113,10 @@ final class _PassCounters {
     skippedNestedVaults: (nested.toSet().toList()..sort()),
     vaultUnavailable: unavailable,
     elapsed: elapsed,
+    addedFileIds: addedFileIds,
+    modifiedFileIds: modifiedFileIds,
+    movedFiles: movedFiles,
+    deletedFileIds: deletedFileIds,
   );
 }
 

@@ -20,7 +20,11 @@ export 'src/bfm/bfm_engine.dart'
     show
         BfmDocument,
         BfmEngine,
+        BfmHeading,
+        BfmIndexExtraction,
         BfmParsedLink,
+        BfmRawLinkKind,
+        BfmRawLinkOccurrence,
         BfmTaskItem,
         BfmTimestamp,
         MirrorLinkResolver;
@@ -28,9 +32,48 @@ export 'src/errors/blink_error.dart'
     show BlinkDiagnostic, BlinkErrorCode, BlinkException;
 export 'src/files/echo_suppressor.dart'
     show DefaultEchoSuppressor, EchoSuppressor, SelfWriteTicket;
+export 'src/files/file_derivation_engine.dart'
+    show DefaultFileDerivationEngine, FileDerivationEngine;
 export 'src/files/file_hashing.dart'
     show fileHashBufferSize, sha256OfBytes, sha256OfFileSync;
+export 'src/files/file_link_service.dart'
+    show
+        DefaultFileLinkService,
+        FileLinkService,
+        PostMoveReconcileCallback,
+        VaultFileLookupSnapshot;
+export 'src/files/file_privacy_service.dart'
+    show DefaultFilePrivacyService, FilePrivacyService;
 export 'src/files/file_vault.dart' show FileVault, FileVaultConfig;
+export 'src/files/file_vault_derivation_models.dart'
+    show
+        AttachmentPlacement,
+        DerivationReport,
+        DerivedFileTask,
+        ExternalMoveLinkNotice,
+        FileLinkRecord,
+        FileLinkResolutionStatus,
+        FilePrivacyState,
+        FileRewriteSnapshot,
+        FileSearchHit,
+        FileSortBy,
+        FileVaultFolderSettings,
+        FileVaultMode,
+        LinkResolutionResult,
+        LinkRewriteDirection,
+        MarkdownLinkStyle,
+        MoveBatchUndoHandle,
+        PlannedFileMove,
+        PlannedLinkRewrite,
+        PrivacyReviewEvent,
+        PrivacyReviewReason,
+        PrivacyReviewStatus,
+        RenameMovePlan,
+        SavedAttachmentResult,
+        TaskFingerprint,
+        normalizeTaskText;
+export 'src/files/file_vault_external_ai.dart'
+    show DefaultFileVaultExternalAiRepository, FileVaultExternalAiRepository;
 export 'src/files/file_vault_layout.dart'
     show FileVaultLayout, isLowerHexSha256;
 export 'src/files/file_vault_meta.dart'
@@ -55,6 +98,7 @@ export 'src/files/file_vault_models.dart'
         PendingExternalDelete,
         RevisionOrigin,
         ScanReport,
+        ScannedFileMove,
         TrashItem,
         TrashOrigin,
         VaultChangeBatch,
@@ -69,11 +113,21 @@ export 'src/files/file_vault_models.dart'
         WriteTransactionRunner,
         formatOffsetTimestamp,
         vaultFileExtension;
+export 'src/files/file_vault_repository.dart'
+    show DefaultFileVaultRepository, FileVaultRepository;
 export 'src/files/file_vault_schema.dart'
     show
+        fileVaultDerivedTables,
         fileVaultMainTables,
+        fileVaultNormalViews,
+        fileVaultRetainedTables,
         initializeFileVaultFtsSchema,
         initializeFileVaultMainSchema;
+export 'src/files/file_vault_search.dart'
+    show
+        FileVaultFtsBatch,
+        FileVaultSearchService,
+        SqliteFileVaultSearchService;
 export 'src/files/history_store.dart' show DefaultHistoryStore, HistoryStore;
 export 'src/files/path_rules.dart'
     show

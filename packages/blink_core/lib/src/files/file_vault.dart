@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:blink_sanitizer/blink_sanitizer.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
+import '../bfm/bfm_engine.dart';
 import '../errors/blink_error.dart';
 import '../models/blink_models.dart';
 import '../utils/atomic_io.dart';
@@ -12,11 +14,18 @@ import '../utils/uuid_v7.dart';
 import '../vault/vault_config.dart';
 import '../vault/vault_schema.dart';
 import 'echo_suppressor.dart';
+import 'file_derivation_engine.dart';
 import 'file_hashing.dart';
+import 'file_link_service.dart';
+import 'file_privacy_service.dart';
+import 'file_vault_derivation_models.dart';
+import 'file_vault_external_ai.dart';
 import 'file_vault_layout.dart';
 import 'file_vault_meta.dart';
 import 'file_vault_models.dart';
+import 'file_vault_repository.dart';
 import 'file_vault_schema.dart';
+import 'file_vault_search.dart';
 import 'history_store.dart';
 import 'path_rules.dart' as rules;
 import 'trash_store.dart';
@@ -33,6 +42,8 @@ final class FileVaultConfig {
     required this.expectedChannel,
     this.deviceId,
     this.deviceName,
+    this.folders = const FileVaultFolderSettings(),
+    this.autoDeriveOnWatch = true,
     this.scannerConfig = const VaultScannerConfig(),
     this.watcherConfig = const VaultWatcherConfig(),
     this.watchFactory,
@@ -43,6 +54,11 @@ final class FileVaultConfig {
   final BlinkChannel expectedChannel;
   final String? deviceId;
   final String? deviceName;
+  final FileVaultFolderSettings folders;
+
+  /// When `true` (default), watcher-driven scan passes automatically update
+  /// derived tables, sticky privacy, and FTS5, and emit external move notices.
+  final bool autoDeriveOnWatch;
   final VaultScannerConfig scannerConfig;
   final VaultWatcherConfig watcherConfig;
 
@@ -126,6 +142,92 @@ final class FileVault {
       watchFactory: config.watchFactory,
       clock: clock,
     );
+    bfm = const BfmEngine();
+    search = SqliteFileVaultSearchService(
+      mainDb: _requireMainDb,
+      ftsDb: () => ftsDatabase,
+      foldersProvider: () => repository.folders,
+    );
+    final privacyImpl = DefaultFilePrivacyService(
+      layout: layout,
+      db: _requireMainDb,
+      runWriteTx: _runWriteTx,
+      index: index,
+      writer: writer,
+      echo: echo,
+      search: search,
+      bfm: bfm,
+      clock: clock,
+    );
+    privacy = privacyImpl;
+    final linksImpl = DefaultFileLinkService(
+      layout: layout,
+      db: _requireMainDb,
+      runWriteTx: _runWriteTx,
+      index: index,
+      writer: writer,
+      history: history,
+      echo: echo,
+      pathLock: pathLock,
+      bfm: bfm,
+      clock: clock,
+    );
+    links = linksImpl;
+    derivations = DefaultFileDerivationEngine(
+      layout: layout,
+      db: _requireMainDb,
+      runWriteTx: _runWriteTx,
+      index: index,
+      bfm: bfm,
+      privacy: privacy,
+      links: links,
+      search: search,
+      resetSearchIndex: resetSearchIndex,
+    );
+    privacyImpl.onContentRewritten = (fileId, content, allowDowngrade) async {
+      await derivations.deriveFile(
+        fileId,
+        content: content,
+        allowPrivacyDowngrade: allowDowngrade,
+      );
+    };
+    linksImpl.onAfterMove =
+        (affectedIds, {movedFiles = const <PlannedFileMove>[]}) async {
+          await derivations.deriveAfterMove(
+            affectedIds,
+            movedFiles: movedFiles,
+          );
+        };
+    repository = DefaultFileVaultRepository(
+      layout: layout,
+      db: _requireMainDb,
+      runWriteTx: _runWriteTx,
+      index: index,
+      writer: writer,
+      trash: trash,
+      bfm: bfm,
+      privacy: privacy,
+      links: links,
+      derivations: derivations,
+      folders: config.folders,
+      clock: clock,
+    );
+    _externalAiNormal = DefaultFileVaultExternalAiRepository(
+      scope: PrivacyScope.normalOnly,
+      db: _requireMainDb,
+      repository: repository,
+      links: links,
+      searchService: search,
+      bfm: bfm,
+    );
+    _externalAiPrivate = DefaultFileVaultExternalAiRepository(
+      scope: PrivacyScope.localWithPrivate,
+      db: _requireMainDb,
+      repository: repository,
+      links: links,
+      searchService: search,
+      bfm: bfm,
+    );
   }
 
   static String _composedPathKey(String osRelPath) =>
@@ -150,19 +252,47 @@ final class FileVault {
   late final TrashStore trash;
   late final VaultScanner scanner;
   late final VaultWatcher watcher;
+  late final BfmEngine bfm;
+  late final FileVaultSearchService search;
+  late final FilePrivacyService privacy;
+  late final FileLinkService links;
+  late final FileDerivationEngine derivations;
+  late final FileVaultRepository repository;
+  late final FileVaultExternalAiRepository _externalAiNormal;
+  late final FileVaultExternalAiRepository _externalAiPrivate;
 
   bool _isOpen = true;
   StreamSubscription<VaultChangeBatch>? _batchSub;
   Future<void> _reconcileChain = Future<void>.value();
   final StreamController<ScanReport> _reports =
       StreamController<ScanReport>.broadcast();
+  final StreamController<DerivationReport> _derivationReports =
+      StreamController<DerivationReport>.broadcast();
+  final StreamController<ExternalMoveLinkNotice> _externalMoveNotices =
+      StreamController<ExternalMoveLinkNotice>.broadcast();
 
   bool get isOpen => _isOpen;
 
   bool get isWatching => _batchSub != null;
 
+  /// Default `PrivacyScope.normalOnly` external AI / MCP facade (`INV-01`, `INV-03`).
+  FileVaultExternalAiRepository get externalAi => _externalAiNormal;
+
+  /// Scope-parameterized external AI facade (`normalOnly` or `localWithPrivate`).
+  FileVaultExternalAiRepository externalAiWithScope(PrivacyScope scope) =>
+      scope == PrivacyScope.localWithPrivate
+      ? _externalAiPrivate
+      : _externalAiNormal;
+
   /// Reports of watcher-driven reconcile passes.
   Stream<ScanReport> get reconcileReports => _reports.stream;
+
+  /// Reports emitted when watcher-driven reconcile passes update derived tables.
+  Stream<DerivationReport> get derivationReports => _derivationReports.stream;
+
+  /// Non-mutating advisories emitted when external renames/moves affect links.
+  Stream<ExternalMoveLinkNotice> get externalMoveNotices =>
+      _externalMoveNotices.stream;
 
   /// Creates a new format 2 vault in [FileVaultConfig.vaultDir] (the folder
   /// may already contain user files) and opens it.
@@ -280,6 +410,23 @@ final class FileVault {
         }
         try {
           final report = await scanner.reconcileChanges(batch);
+          if (config.autoDeriveOnWatch &&
+              !report.vaultUnavailable &&
+              (report.addedFileIds.isNotEmpty ||
+                  report.modifiedFileIds.isNotEmpty ||
+                  report.movedFiles.isNotEmpty ||
+                  report.deletedFileIds.isNotEmpty ||
+                  report.pendingDeleteCount > 0)) {
+            final derived = await derivations.reconcileScanReport(report);
+            if (!_derivationReports.isClosed) {
+              _derivationReports.add(derived);
+            }
+            for (final notice in derived.externalMoveNotices) {
+              if (!_externalMoveNotices.isClosed) {
+                _externalMoveNotices.add(notice);
+              }
+            }
+          }
           if (!_reports.isClosed) {
             _reports.add(report);
           }
@@ -391,6 +538,30 @@ final class FileVault {
     }
   }
 
+  /// Runs a full disk scan and reconciles all derived metadata, sticky privacy,
+  /// links, and FTS5 for any detected external additions, edits, moves, or deletes.
+  Future<({ScanReport scan, DerivationReport derivation})>
+  scanAndDerive() async {
+    _requireMainDb();
+    final scan = await scanner.fullScan();
+    final derivation = await derivations.reconcileScanReport(scan);
+    if (!_derivationReports.isClosed) {
+      _derivationReports.add(derivation);
+    }
+    for (final notice in derivation.externalMoveNotices) {
+      if (!_externalMoveNotices.isClosed) {
+        _externalMoveNotices.add(notice);
+      }
+    }
+    return (scan: scan, derivation: derivation);
+  }
+
+  /// Wipes ONLY `.blink/index/` and derived tables (`file_headings`,
+  /// `file_tags`, `file_tasks`, `file_links`), then rebuilds them from disk
+  /// while keeping `vault_files`, `file_privacy`, `file_revisions`,
+  /// `file_task_plans`, and `privacy_review_events` intact (`INV-09`).
+  Future<DerivationReport> rebuildDerivedIndex() => derivations.rebuildAll();
+
   /// Stops watching, checkpoints both databases (`TRUNCATE`), and closes them.
   Future<void> close() async {
     if (!_isOpen) {
@@ -409,6 +580,8 @@ final class FileVault {
       _ftsDb.close();
       _mainDb.close();
       await _reports.close();
+      await _derivationReports.close();
+      await _externalMoveNotices.close();
     }
   }
 

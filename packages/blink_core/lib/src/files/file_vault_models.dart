@@ -209,6 +209,25 @@ abstract final class FileVaultDiagnosticCodes {
 
   /// Draft flush found the disk file changed since `base_sha256`.
   static const String draftBaseMismatch = 'draft_base_mismatch';
+
+  /// Attempted to downgrade a private file without explicit user confirmation
+  /// or while a live privacy source (private folder / private reference) holds.
+  static const String privacyDowngradeBlocked = 'privacy_downgrade_blocked';
+
+  /// Wiki link matched multiple files by filename; UI must disambiguate.
+  static const String linkTargetAmbiguous = 'link_target_ambiguous';
+
+  /// Link target file does not exist.
+  static const String linkTargetBroken = 'link_target_broken';
+
+  /// Legacy `[[entry:...]]`, `[[book:...]]`, or `blink-blob://` target missing.
+  static const String legacyLinkUnresolved = 'legacy_link_unresolved';
+
+  /// Rename/move target already occupied by another active file.
+  static const String moveTargetOccupied = 'move_target_occupied';
+
+  /// Batch move undo refused because a rewritten file changed after the batch.
+  static const String moveUndoConflict = 'move_undo_conflict';
 }
 
 /// One active or tombstoned row of `vault_files`.
@@ -491,6 +510,20 @@ final class VaultChangeBatch {
   final String? reason;
 }
 
+/// One file move detected and applied by the scanner.
+@immutable
+final class ScannedFileMove {
+  const ScannedFileMove({
+    required this.fileId,
+    required this.fromOsRelPath,
+    required this.toOsRelPath,
+  });
+
+  final String fileId;
+  final String fromOsRelPath;
+  final String toOsRelPath;
+}
+
 /// Summary of a scan / reconcile pass.
 @immutable
 final class ScanReport {
@@ -505,7 +538,15 @@ final class ScanReport {
     List<String> skippedNestedVaults = const <String>[],
     this.vaultUnavailable = false,
     this.elapsed = Duration.zero,
-  }) : skippedNestedVaults = List<String>.unmodifiable(skippedNestedVaults);
+    List<String> addedFileIds = const <String>[],
+    List<String> modifiedFileIds = const <String>[],
+    List<ScannedFileMove> movedFiles = const <ScannedFileMove>[],
+    List<String> deletedFileIds = const <String>[],
+  }) : skippedNestedVaults = List<String>.unmodifiable(skippedNestedVaults),
+       addedFileIds = List<String>.unmodifiable(addedFileIds),
+       modifiedFileIds = List<String>.unmodifiable(modifiedFileIds),
+       movedFiles = List<ScannedFileMove>.unmodifiable(movedFiles),
+       deletedFileIds = List<String>.unmodifiable(deletedFileIds);
 
   final int added;
   final int modified;
@@ -525,6 +566,18 @@ final class ScanReport {
   /// Root missing / `vault.json` invalid: nothing was deleted (`INV-11`).
   final bool vaultUnavailable;
   final Duration elapsed;
+
+  /// `file_id`s newly indexed during this pass (for incremental derivation).
+  final List<String> addedFileIds;
+
+  /// `file_id`s whose on-disk content changed externally during this pass.
+  final List<String> modifiedFileIds;
+
+  /// External file moves detected during this pass (watcher or `(size, sha256)`).
+  final List<ScannedFileMove> movedFiles;
+
+  /// `file_id`s tombstoned during this pass.
+  final List<String> deletedFileIds;
 }
 
 /// Bytes plus their SHA-256, used by writers and history.

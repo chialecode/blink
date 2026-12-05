@@ -119,28 +119,183 @@ CREATE TABLE IF NOT EXISTS pending_external_deletes (
 );
 CREATE INDEX IF NOT EXISTS idx_pending_external_deletes_batch
   ON pending_external_deletes (batch_id);
+
+-- Retained metadata (#70): task focus plans keyed by task fingerprint
+-- (never wiped by index rebuild; text changes naturally orphan old plans).
+CREATE TABLE IF NOT EXISTS file_task_plans (
+  file_id TEXT NOT NULL REFERENCES vault_files(file_id) ON DELETE CASCADE,
+  normalized_text TEXT NOT NULL,
+  occurrence_index INTEGER NOT NULL CHECK(occurrence_index >= 0),
+  focus_date TEXT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (file_id, normalized_text, occurrence_index)
+);
+CREATE INDEX IF NOT EXISTS idx_file_task_plans_focus_date
+  ON file_task_plans (focus_date) WHERE focus_date IS NOT NULL;
+
+-- Retained metadata (#70): audit queue when external edits remove a live
+-- privacy source while sticky privacy stays latched (design §8).
+CREATE TABLE IF NOT EXISTS privacy_review_events (
+  event_id TEXT PRIMARY KEY CHECK(length(event_id) = 36),
+  file_id TEXT NOT NULL REFERENCES vault_files(file_id) ON DELETE CASCADE,
+  previous_source TEXT NOT NULL CHECK(previous_source IN (
+    'tag', 'folder', 'referenced', 'sticky')),
+  reason TEXT NOT NULL CHECK(reason IN (
+    'tag_removed', 'moved_out_of_private_folder',
+    'unreferenced_by_private', 'private_marker_removed')),
+  detected_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN (
+    'pending', 'downgraded', 'kept_private', 'retagged')),
+  resolved_at TEXT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_privacy_review_events_status
+  ON privacy_review_events (status, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_privacy_review_events_file
+  ON privacy_review_events (file_id, status);
+
+-- Derived / rebuildable tables (#70, INV-09): cleared and recomputed from files.
+CREATE TABLE IF NOT EXISTS file_headings (
+  file_id TEXT NOT NULL REFERENCES vault_files(file_id) ON DELETE CASCADE,
+  order_index INTEGER NOT NULL CHECK(order_index >= 0),
+  level INTEGER NOT NULL CHECK(level BETWEEN 1 AND 6),
+  title TEXT NOT NULL,
+  line_index INTEGER NOT NULL CHECK(line_index >= 0),
+  PRIMARY KEY (file_id, order_index)
+);
+
+CREATE TABLE IF NOT EXISTS file_tags (
+  file_id TEXT NOT NULL REFERENCES vault_files(file_id) ON DELETE CASCADE,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (file_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_file_tags_tag
+  ON file_tags (tag, file_id);
+
+CREATE TABLE IF NOT EXISTS file_tasks (
+  file_id TEXT NOT NULL REFERENCES vault_files(file_id) ON DELETE CASCADE,
+  line_index INTEGER NOT NULL CHECK(line_index >= 0),
+  status TEXT NOT NULL CHECK(status IN ('open', 'done', 'deferred', 'dropped')),
+  title TEXT NOT NULL,
+  normalized_text TEXT NOT NULL,
+  occurrence_index INTEGER NOT NULL CHECK(occurrence_index >= 0),
+  PRIMARY KEY (file_id, line_index)
+);
+CREATE INDEX IF NOT EXISTS idx_file_tasks_status
+  ON file_tasks (status, file_id);
+CREATE INDEX IF NOT EXISTS idx_file_tasks_fingerprint
+  ON file_tasks (file_id, normalized_text, occurrence_index);
+
+CREATE TABLE IF NOT EXISTS file_links (
+  link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_file_id TEXT NOT NULL REFERENCES vault_files(file_id) ON DELETE CASCADE,
+  line_index INTEGER NOT NULL CHECK(line_index >= 0),
+  syntax_kind TEXT NOT NULL CHECK(syntax_kind IN (
+    'wikilink', 'wiki_embed', 'markdown_link', 'markdown_image',
+    'legacy_entry', 'legacy_book', 'legacy_blob', 'ai_embed')),
+  raw_target TEXT NOT NULL,
+  display_text TEXT NULL,
+  anchor TEXT NULL,
+  resolution_status TEXT NOT NULL CHECK(resolution_status IN (
+    'resolved', 'ambiguous', 'broken', 'external', 'derived')),
+  target_file_id TEXT NULL REFERENCES vault_files(file_id) ON DELETE SET NULL,
+  target_legacy_id TEXT NULL,
+  candidates_json TEXT NULL CHECK(candidates_json IS NULL OR json_valid(candidates_json))
+);
+CREATE INDEX IF NOT EXISTS idx_file_links_source
+  ON file_links (source_file_id);
+CREATE INDEX IF NOT EXISTS idx_file_links_target
+  ON file_links (target_file_id) WHERE target_file_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_file_links_status
+  ON file_links (resolution_status);
+
+-- INV-03 normal-scope isolation views (default MCP / external AI normal_only).
+CREATE VIEW IF NOT EXISTS v_normal_vault_files AS
+  SELECT vf.*
+  FROM vault_files vf
+  LEFT JOIN file_privacy fp ON fp.file_id = vf.file_id
+  WHERE vf.deleted_at IS NULL
+    AND COALESCE(fp.privacy_level, 'normal') = 'normal'
+    AND vf.os_rel_path != '.blink-private'
+    AND vf.os_rel_path NOT LIKE '%/.blink-private';
+
+CREATE VIEW IF NOT EXISTS v_normal_file_tags AS
+  SELECT ft.file_id, ft.tag
+  FROM file_tags ft
+  INNER JOIN v_normal_vault_files vf ON vf.file_id = ft.file_id;
+
+CREATE VIEW IF NOT EXISTS v_normal_file_tasks AS
+  SELECT
+    t.file_id,
+    t.line_index,
+    t.status,
+    t.title,
+    t.normalized_text,
+    t.occurrence_index,
+    p.focus_date,
+    vf.rel_path,
+    vf.os_rel_path,
+    vf.title AS file_title
+  FROM file_tasks t
+  INNER JOIN v_normal_vault_files vf ON vf.file_id = t.file_id
+  LEFT JOIN file_task_plans p
+    ON p.file_id = t.file_id
+    AND p.normalized_text = t.normalized_text
+    AND p.occurrence_index = t.occurrence_index;
+
+CREATE VIEW IF NOT EXISTS v_normal_file_links AS
+  SELECT
+    fl.link_id,
+    fl.source_file_id,
+    fl.line_index,
+    fl.syntax_kind,
+    fl.raw_target,
+    fl.display_text,
+    fl.anchor,
+    fl.resolution_status,
+    fl.target_file_id,
+    fl.target_legacy_id,
+    CASE
+      WHEN fl.candidates_json IS NULL THEN NULL
+      ELSE (
+        SELECT json_group_array(je.value)
+        FROM json_each(fl.candidates_json) je
+        INNER JOIN v_normal_vault_files cand ON cand.file_id = je.value
+      )
+    END AS candidates_json
+  FROM file_links fl
+  INNER JOIN v_normal_vault_files src ON src.file_id = fl.source_file_id
+  WHERE (
+      fl.target_file_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM v_normal_vault_files dst
+        WHERE dst.file_id = fl.target_file_id
+      )
+    )
+    AND (
+      fl.candidates_json IS NULL
+      OR EXISTS (
+        SELECT 1
+        FROM json_each(fl.candidates_json) je
+        INNER JOIN v_normal_vault_files cand ON cand.file_id = je.value
+      )
+    );
+
+CREATE VIEW IF NOT EXISTS v_normal_file_headings AS
+  SELECT fh.file_id, fh.order_index, fh.level, fh.title, fh.line_index
+  FROM file_headings fh
+  INNER JOIN v_normal_vault_files vf ON vf.file_id = fh.file_id;
 ''');
 }
 
 /// Format 2 `.blink/index/fts.db`: the format 1 `fts_normal` / `fts_private`
-/// split (`INV-03`) plus `fts_doc_map` so #70 deletes by `rowid` instead of
-/// scanning `UNINDEXED doc_id` (SPK-FV-02: 86.6× faster). Fully rebuildable.
+/// split (`INV-03`) plus `fts_doc_map` so deletes hit `rowid` in O(1) instead
+/// of scanning `UNINDEXED doc_id` (SPK-FV-02: 86.6× faster). Fully rebuildable.
 void initializeFileVaultFtsSchema(Database ftsDb) {
   initializeFtsDatabaseSchema(ftsDb);
-  ftsDb.execute('''
-CREATE TABLE IF NOT EXISTS fts_doc_map (
-  doc_id TEXT PRIMARY KEY,
-  is_private INTEGER NOT NULL CHECK(is_private IN (0, 1)),
-  fts_rowid INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_fts_doc_map_rowid
-  ON fts_doc_map (is_private, fts_rowid);
-''');
 }
 
-/// Table names created by [initializeFileVaultMainSchema] (for tests and
-/// integrity checks).
-const List<String> fileVaultMainTables = <String>[
+/// Retained metadata tables that index rebuild must NEVER clear.
+const List<String> fileVaultRetainedTables = <String>[
   'vault_meta',
   'vault_files',
   'file_revisions',
@@ -148,4 +303,31 @@ const List<String> fileVaultMainTables = <String>[
   'file_drafts',
   'trash_items',
   'pending_external_deletes',
+  'file_task_plans',
+  'privacy_review_events',
+];
+
+/// Derived tables that index rebuild safely wipes and recomputes from files.
+const List<String> fileVaultDerivedTables = <String>[
+  'file_headings',
+  'file_tags',
+  'file_tasks',
+  'file_links',
+];
+
+/// Normal-scope SQL views (`INV-03`) hiding `#private`, `.blink-private`, and
+/// private-referenced media from `normal_only` readers.
+const List<String> fileVaultNormalViews = <String>[
+  'v_normal_vault_files',
+  'v_normal_file_tags',
+  'v_normal_file_tasks',
+  'v_normal_file_links',
+  'v_normal_file_headings',
+];
+
+/// Table names created by [initializeFileVaultMainSchema] (for tests and
+/// integrity checks).
+const List<String> fileVaultMainTables = <String>[
+  ...fileVaultRetainedTables,
+  ...fileVaultDerivedTables,
 ];
