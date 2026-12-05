@@ -4,18 +4,24 @@ import 'package:blink_core/blink_core.dart';
 import 'package:flutter/foundation.dart';
 
 /// Live CJK FTS5 search controller backing the `Ctrl+K` search modal (`INV-02`).
+///
+/// Supports both format 2 [FileVault] (`fileHits`) and legacy format 1
+/// [VaultManager] (`hits`).
 class BlinkSearchController extends ChangeNotifier {
   BlinkSearchController({
     required this.vaultProvider,
+    this.fileVaultProvider,
     this.debounce = const Duration(milliseconds: 120),
   });
 
   final VaultManager? Function() vaultProvider;
+  final FileVault? Function()? fileVaultProvider;
   final Duration debounce;
 
   String _query = '';
   PrivacyScope _scope = PrivacyScope.localWithPrivate;
   List<FtsSearchHit> _hits = const <FtsSearchHit>[];
+  List<FileSearchHit> _fileHits = const <FileSearchHit>[];
   bool _isSearching = false;
   String? _errorMessage;
   bool _isDisposed = false;
@@ -25,14 +31,21 @@ class BlinkSearchController extends ChangeNotifier {
   String get query => _query;
   PrivacyScope get scope => _scope;
   List<FtsSearchHit> get hits => _hits;
+  List<FileSearchHit> get fileHits => _fileHits;
   bool get isSearching => _isSearching;
   String? get errorMessage => _errorMessage;
+
+  bool get isFileVaultActive {
+    final fv = fileVaultProvider?.call();
+    return fv != null && fv.isOpen;
+  }
 
   void setQuery(String nextQuery) {
     _query = nextQuery;
     _debounceTimer?.cancel();
     if (nextQuery.trim().isEmpty) {
       _hits = const <FtsSearchHit>[];
+      _fileHits = const <FileSearchHit>[];
       _isSearching = false;
       _errorMessage = null;
       _safeNotify();
@@ -60,6 +73,7 @@ class BlinkSearchController extends ChangeNotifier {
     _debounceTimer?.cancel();
     _query = '';
     _hits = const <FtsSearchHit>[];
+    _fileHits = const <FileSearchHit>[];
     _isSearching = false;
     _errorMessage = null;
     _safeNotify();
@@ -70,17 +84,53 @@ class BlinkSearchController extends ChangeNotifier {
     final trimmed = rawQuery.trim();
     if (trimmed.isEmpty) {
       _hits = const <FtsSearchHit>[];
+      _fileHits = const <FileSearchHit>[];
       _isSearching = false;
       _errorMessage = null;
       _safeNotify();
       return _hits;
     }
 
+    final fileVault = fileVaultProvider?.call();
+    if (fileVault != null && fileVault.isOpen) {
+      final epoch = ++_searchEpoch;
+      _isSearching = true;
+      _errorMessage = null;
+      _safeNotify();
+      try {
+        final results = await fileVault.search.search(
+          trimmed,
+          scope: _scope,
+          limit: 50,
+        );
+        if (_isDisposed || epoch != _searchEpoch) {
+          return _hits;
+        }
+        _fileHits = List<FileSearchHit>.unmodifiable(results);
+        _hits = const <FtsSearchHit>[];
+        _errorMessage = null;
+        return _hits;
+      } catch (error) {
+        if (_isDisposed || epoch != _searchEpoch) {
+          return _hits;
+        }
+        _fileHits = const <FileSearchHit>[];
+        _errorMessage = '检索失败：$error';
+        return _hits;
+      } finally {
+        if (!_isDisposed && epoch == _searchEpoch) {
+          _isSearching = false;
+          _safeNotify();
+        }
+      }
+    }
+
     final vault = vaultProvider();
     if (vault == null || !vault.isOpen) {
       _hits = const <FtsSearchHit>[];
+      _fileHits = const <FileSearchHit>[];
       _isSearching = false;
-      _errorMessage = '便携库尚未打开，暂时无法检索。';
+      _errorMessage = '数据文件夹尚未打开，暂时无法检索。';
       _safeNotify();
       return _hits;
     }
@@ -100,6 +150,7 @@ class BlinkSearchController extends ChangeNotifier {
         return _hits;
       }
       _hits = List<FtsSearchHit>.unmodifiable(results);
+      _fileHits = const <FileSearchHit>[];
       _errorMessage = null;
       return _hits;
     } catch (error) {

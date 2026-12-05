@@ -871,6 +871,7 @@ void main() {
         lifecycle: lifecycle,
         filePicker: const NoopBlinkFilePicker(),
         enableMirrorExporter: true,
+        preferLegacyFormat1ForNewVault: true,
       );
       await workspace.initialize();
 
@@ -1090,6 +1091,7 @@ void main() {
         lifecycle: lifecycle,
         filePicker: const NoopBlinkFilePicker(),
         enableMirrorExporter: false,
+        preferLegacyFormat1ForNewVault: true,
       );
       await workspace.initialize();
       try {

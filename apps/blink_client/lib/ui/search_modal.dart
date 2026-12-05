@@ -4,6 +4,8 @@ import 'package:blink_core/blink_core.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_theme.dart';
+import 'package:blink_client/application/file_explorer_controller.dart';
+import 'package:blink_client/application/path_utils.dart';
 import 'package:blink_client/application/search_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 
@@ -14,15 +16,17 @@ class BlinkSearchModal extends StatefulWidget {
     required this.onClose,
     this.workspace,
     this.onSelectHit,
+    this.onSelectFileHit,
     super.key,
   }) : assert(
-         workspace != null || onSelectHit != null,
-         'Either workspace or onSelectHit must be provided.',
+         workspace != null || onSelectHit != null || onSelectFileHit != null,
+         'Either workspace or onSelectHit/onSelectFileHit must be provided.',
        );
 
   final BlinkSearchController controller;
   final BlinkWorkspaceController? workspace;
   final ValueChanged<FtsSearchHit>? onSelectHit;
+  final ValueChanged<FileSearchHit>? onSelectFileHit;
   final VoidCallback onClose;
 
   @override
@@ -134,6 +138,25 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
     return null;
   }
 
+  void _handleSelectFileHit(FileSearchHit hit) {
+    if (widget.onSelectFileHit != null) {
+      widget.onSelectFileHit!(hit);
+      return;
+    }
+    widget.onClose();
+    final ws = widget.workspace;
+    if (ws == null) {
+      return;
+    }
+    ws.fileWorkspace.openFile(hit.fileId, activate: true, revealInTree: true);
+    ws.setDestination(BlinkNavDestination.explorer);
+  }
+
+  void _handleRevealFileHit(FileSearchHit hit) {
+    widget.onClose();
+    widget.workspace?.revealFileInExplorerTree(hit.osRelPath);
+  }
+
   void _handleSelectHit(FtsSearchHit hit) {
     if (widget.onSelectHit != null) {
       widget.onSelectHit!(hit);
@@ -183,7 +206,10 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
         child: ListenableBuilder(
           listenable: widget.controller,
           builder: (context, _) {
+            final isFileMode = widget.controller.isFileVaultActive;
             final hits = widget.controller.hits;
+            final fileHits = widget.controller.fileHits;
+            final isEmptyResults = isFileMode ? fileHits.isEmpty : hits.isEmpty;
             final error = widget.controller.errorMessage;
             final includePrivate =
                 widget.controller.scope == PrivacyScope.localWithPrivate;
@@ -288,7 +314,7 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                       ),
                     ),
                   )
-                else if (hits.isEmpty)
+                else if (isEmptyResults)
                   Expanded(
                     child: Center(
                       child: Text(
@@ -298,6 +324,141 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                           color: tokens.textMuted,
                         ),
                       ),
+                    ),
+                  )
+                else if (isFileMode)
+                  Expanded(
+                    child: ListView.separated(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      itemCount: fileHits.length,
+                      separatorBuilder: (_, _) =>
+                          Divider(height: 1, color: tokens.borderHairline),
+                      itemBuilder: (context, index) {
+                        final hit = fileHits[index];
+                        final isPrivate = hit.isPrivate;
+                        final isTask = hit.docKind == 'task';
+                        final isBlink = hit.docKind == 'blink';
+                        final badgeLabel = isTask
+                            ? '待办'
+                            : isBlink
+                            ? '小记'
+                            : '笔记';
+                        final badgeFg = isTask
+                            ? tokens.statusWarn
+                            : tokens.accentPrimary;
+                        final badgeBg = isTask
+                            ? tokens.statusWarnSubtle
+                            : tokens.accentSubtle;
+                        final baseName = pathBasename(hit.relPath);
+                        final title =
+                            (hit.fileTitle != null &&
+                                hit.fileTitle!.trim().isNotEmpty)
+                            ? hit.fileTitle!.trim()
+                            : FileTreeNode.formatDisplayName(
+                                baseName,
+                                isFile: true,
+                              );
+                        final slash = hit.relPath.lastIndexOf('/');
+                        final folder = slash < 0
+                            ? '根目录'
+                            : hit.relPath.substring(0, slash);
+                        return InkWell(
+                          key: Key('search_file_hit_${hit.fileId}'),
+                          onTap: () => _handleSelectFileHit(hit),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: <Widget>[
+                                Row(
+                                  children: <Widget>[
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: badgeBg,
+                                        borderRadius: BorderRadius.circular(
+                                          999,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        badgeLabel,
+                                        style: BlinkTypography.badge(
+                                          color: badgeFg,
+                                        ),
+                                      ),
+                                    ),
+                                    if (isPrivate) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: tokens.privacySubtle,
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '🔒 私密',
+                                          style: BlinkTypography.badge(
+                                            color: tokens.privacyPrivate,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        '$title · $folder',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: BlinkTypography.metaLabel(
+                                          tokens,
+                                          color: tokens.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      key: Key(
+                                        'search_file_reveal_${hit.fileId}',
+                                      ),
+                                      tooltip: '在文件树中显示',
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 26,
+                                        minHeight: 26,
+                                      ),
+                                      onPressed: () =>
+                                          _handleRevealFileHit(hit),
+                                      icon: Icon(
+                                        Icons.account_tree_outlined,
+                                        size: 15,
+                                        color: tokens.textMuted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 5),
+                                Text(
+                                  hit.snippet,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: BlinkTypography.body(tokens),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   )
                 else

@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:blink_core/blink_core.dart'
+    show AttachmentPlacement, FileVaultFolderSettings, MarkdownLinkStyle;
+
 import 'package:blink_client/platform/atomic_io.dart';
 
 /// User-configurable appearance surface preference (`null` = follow system).
@@ -83,6 +86,12 @@ class DesktopSettings {
     this.surfaceMode,
     this.customVaultPath,
     this.defaultNoteEditorMode = NoteEditorMode.wysiwyg,
+    this.blinksFolder = '小记',
+    this.defaultNotesFolder = '笔记',
+    this.attachmentsFolder = '附件',
+    this.attachmentPlacement = AttachmentPlacement.vaultByMonth,
+    this.attachmentLinkStyle = MarkdownLinkStyle.wikilink,
+    this.showHiddenFiles = false,
   });
 
   final CloseButtonBehavior closeButtonBehavior;
@@ -100,6 +109,33 @@ class DesktopSettings {
   /// Preferred default editor mode for long-form notes (`wysiwyg` or `source`).
   final NoteEditorMode defaultNoteEditorMode;
 
+  /// Format 2 folder convention for Quick Memos (`小记`).
+  final String blinksFolder;
+
+  /// Format 2 default folder for newly created Notes (`笔记`).
+  final String defaultNotesFolder;
+
+  /// Format 2 root folder for attachments when using [AttachmentPlacement.vaultByMonth].
+  final String attachmentsFolder;
+
+  /// Where pasted or dropped note attachments are stored (`docs/ui.md` §4.5).
+  final AttachmentPlacement attachmentPlacement;
+
+  /// Link syntax used when embedding attachments (`wikilink` or `standard_markdown`).
+  final MarkdownLinkStyle attachmentLinkStyle;
+
+  /// Whether dot-prefixed hidden files and folders are shown in the File Explorer.
+  final bool showHiddenFiles;
+
+  /// Converts persisted folder preferences into [FileVaultFolderSettings].
+  FileVaultFolderSettings get fileVaultFolders => FileVaultFolderSettings(
+    blinksDir: blinksFolder,
+    notesDir: defaultNotesFolder,
+    attachmentsDir: attachmentsFolder,
+    attachmentPlacement: attachmentPlacement,
+    attachmentLinkStyle: attachmentLinkStyle,
+  );
+
   DesktopSettings copyWith({
     CloseButtonBehavior? closeButtonBehavior,
     double? windowWidth,
@@ -110,6 +146,12 @@ class DesktopSettings {
     String? customVaultPath,
     bool clearCustomVaultPath = false,
     NoteEditorMode? defaultNoteEditorMode,
+    String? blinksFolder,
+    String? defaultNotesFolder,
+    String? attachmentsFolder,
+    AttachmentPlacement? attachmentPlacement,
+    MarkdownLinkStyle? attachmentLinkStyle,
+    bool? showHiddenFiles,
   }) {
     return DesktopSettings(
       closeButtonBehavior: closeButtonBehavior ?? this.closeButtonBehavior,
@@ -122,6 +164,12 @@ class DesktopSettings {
           : (customVaultPath ?? this.customVaultPath),
       defaultNoteEditorMode:
           defaultNoteEditorMode ?? this.defaultNoteEditorMode,
+      blinksFolder: blinksFolder ?? this.blinksFolder,
+      defaultNotesFolder: defaultNotesFolder ?? this.defaultNotesFolder,
+      attachmentsFolder: attachmentsFolder ?? this.attachmentsFolder,
+      attachmentPlacement: attachmentPlacement ?? this.attachmentPlacement,
+      attachmentLinkStyle: attachmentLinkStyle ?? this.attachmentLinkStyle,
+      showHiddenFiles: showHiddenFiles ?? this.showHiddenFiles,
     );
   }
 
@@ -135,7 +183,37 @@ class DesktopSettings {
       if (customVaultPath != null && customVaultPath!.trim().isNotEmpty)
         'customVaultPath': customVaultPath!.trim(),
       'defaultNoteEditorMode': defaultNoteEditorMode.wireValue,
+      'blinksFolder': blinksFolder,
+      'defaultNotesFolder': defaultNotesFolder,
+      'attachmentsFolder': attachmentsFolder,
+      'attachmentPlacement': attachmentPlacement.wireValue,
+      'attachmentLinkStyle': attachmentLinkStyle.wireValue,
+      'showHiddenFiles': showHiddenFiles,
     };
+  }
+
+  static AttachmentPlacement? _parseAttachmentPlacement(Object? value) {
+    if (value is! String) {
+      return null;
+    }
+    for (final item in AttachmentPlacement.values) {
+      if (item.wireValue == value) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  static MarkdownLinkStyle? _parseMarkdownLinkStyle(Object? value) {
+    if (value is! String) {
+      return null;
+    }
+    for (final item in MarkdownLinkStyle.values) {
+      if (item.wireValue == value) {
+        return item;
+      }
+    }
+    return null;
   }
 
   /// Parses [json] strictly; returns null if any known field has an invalid
@@ -208,6 +286,74 @@ class DesktopSettings {
       defaultNoteEditorMode = parsed;
     }
 
+    var blinksFolder = '小记';
+    if (json.containsKey('blinksFolder') && json['blinksFolder'] != null) {
+      final raw = json['blinksFolder'];
+      if (raw is! String) {
+        return null;
+      }
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) {
+        blinksFolder = trimmed;
+      }
+    }
+
+    var defaultNotesFolder = '笔记';
+    if (json.containsKey('defaultNotesFolder') &&
+        json['defaultNotesFolder'] != null) {
+      final raw = json['defaultNotesFolder'];
+      if (raw is! String) {
+        return null;
+      }
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) {
+        defaultNotesFolder = trimmed;
+      }
+    }
+
+    var attachmentsFolder = '附件';
+    if (json.containsKey('attachmentsFolder') &&
+        json['attachmentsFolder'] != null) {
+      final raw = json['attachmentsFolder'];
+      if (raw is! String) {
+        return null;
+      }
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) {
+        attachmentsFolder = trimmed;
+      }
+    }
+
+    var attachmentPlacement = AttachmentPlacement.vaultByMonth;
+    if (json.containsKey('attachmentPlacement') &&
+        json['attachmentPlacement'] != null) {
+      final parsed = _parseAttachmentPlacement(json['attachmentPlacement']);
+      if (parsed == null) {
+        return null;
+      }
+      attachmentPlacement = parsed;
+    }
+
+    var attachmentLinkStyle = MarkdownLinkStyle.wikilink;
+    if (json.containsKey('attachmentLinkStyle') &&
+        json['attachmentLinkStyle'] != null) {
+      final parsed = _parseMarkdownLinkStyle(json['attachmentLinkStyle']);
+      if (parsed == null) {
+        return null;
+      }
+      attachmentLinkStyle = parsed;
+    }
+
+    var showHiddenFiles = false;
+    if (json.containsKey('showHiddenFiles') &&
+        json['showHiddenFiles'] != null) {
+      final raw = json['showHiddenFiles'];
+      if (raw is! bool) {
+        return null;
+      }
+      showHiddenFiles = raw;
+    }
+
     return DesktopSettings(
       closeButtonBehavior: behavior,
       windowWidth: width,
@@ -216,6 +362,12 @@ class DesktopSettings {
       surfaceMode: surfaceMode,
       customVaultPath: customVaultPath,
       defaultNoteEditorMode: defaultNoteEditorMode,
+      blinksFolder: blinksFolder,
+      defaultNotesFolder: defaultNotesFolder,
+      attachmentsFolder: attachmentsFolder,
+      attachmentPlacement: attachmentPlacement,
+      attachmentLinkStyle: attachmentLinkStyle,
+      showHiddenFiles: showHiddenFiles,
     );
   }
 
@@ -231,7 +383,13 @@ class DesktopSettings {
         other.windowMaximized == windowMaximized &&
         other.surfaceMode == surfaceMode &&
         other.customVaultPath == customVaultPath &&
-        other.defaultNoteEditorMode == defaultNoteEditorMode;
+        other.defaultNoteEditorMode == defaultNoteEditorMode &&
+        other.blinksFolder == blinksFolder &&
+        other.defaultNotesFolder == defaultNotesFolder &&
+        other.attachmentsFolder == attachmentsFolder &&
+        other.attachmentPlacement == attachmentPlacement &&
+        other.attachmentLinkStyle == attachmentLinkStyle &&
+        other.showHiddenFiles == showHiddenFiles;
   }
 
   @override
@@ -243,6 +401,12 @@ class DesktopSettings {
     surfaceMode,
     customVaultPath,
     defaultNoteEditorMode,
+    blinksFolder,
+    defaultNotesFolder,
+    attachmentsFolder,
+    attachmentPlacement,
+    attachmentLinkStyle,
+    showHiddenFiles,
   );
 }
 

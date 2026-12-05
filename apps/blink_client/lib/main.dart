@@ -15,6 +15,7 @@ import 'package:blink_client/platform/control_protocol.dart';
 import 'package:blink_client/platform/desktop_settings.dart';
 import 'package:blink_client/platform/file_picker.dart';
 import 'package:blink_client/platform/lifecycle.dart';
+import 'package:blink_client/platform/os_shell_launcher.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/platform/secret_store.dart';
 import 'package:blink_client/platform/tray.dart';
@@ -102,7 +103,7 @@ Future<void> main(List<String> args) async {
     windowAdapter: windowAdapter,
     trayAdapter: trayAdapter,
     isBusy: () async =>
-        workspaceController?.vault?.isCriticalOperationRunning ?? false,
+        workspaceController?.isCriticalOperationRunning ?? false,
     onStopSyncBeforeShutdown: () async {
       await workspaceController?.sync.stopForShutdown();
     },
@@ -152,6 +153,7 @@ Future<void> main(List<String> args) async {
   workspaceController = BlinkWorkspaceController(
     lifecycle: controller,
     filePicker: createDefaultBlinkFilePicker(quietOverride: options.quiet),
+    shellLauncher: createDefaultOsShellLauncher(quietOverride: options.quiet),
     syncController: syncController,
     enableMirrorExporter:
         !options.quiet && !Platform.isAndroid && !Platform.isIOS,

@@ -152,6 +152,12 @@ class BlinkSettingsSidebar extends StatelessWidget {
                     label: '常规与外观',
                   ),
                   categoryRow(
+                    itemKey: const Key('settings_cat_files_and_folders'),
+                    category: SettingsCategory.filesAndFolders,
+                    icon: Icons.folder_copy_outlined,
+                    label: '文件与文件夹',
+                  ),
+                  categoryRow(
                     itemKey: const Key('settings_cat_storage'),
                     category: SettingsCategory.storage,
                     icon: Icons.folder_outlined,
@@ -405,6 +411,15 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
                             const SizedBox(width: 6),
                             _compactCategoryPill(
                               tokens,
+                              const Key(
+                                'settings_compact_cat_files_and_folders',
+                              ),
+                              SettingsCategory.filesAndFolders,
+                              '文件与文件夹',
+                            ),
+                            const SizedBox(width: 6),
+                            _compactCategoryPill(
+                              tokens,
                               const Key('settings_compact_cat_storage'),
                               SettingsCategory.storage,
                               '存储与备份',
@@ -527,6 +542,18 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
                     ),
                     Divider(height: 1, color: tokens.borderHairline),
                     _MobileSettingsRow(
+                      itemKey: const Key('mobile_settings_files_and_folders'),
+                      icon: Icons.folder_copy_outlined,
+                      title: '文件与文件夹',
+                      subtitle:
+                          '小记：${settings.blinksFolder} · 笔记：${settings.defaultNotesFolder}',
+                      onTap: () => _openMobileCategory(
+                        context,
+                        SettingsCategory.filesAndFolders,
+                      ),
+                    ),
+                    Divider(height: 1, color: tokens.borderHairline),
+                    _MobileSettingsRow(
                       itemKey: const Key('mobile_settings_storage'),
                       icon: Icons.folder_outlined,
                       title: '存储与备份',
@@ -580,6 +607,8 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
     switch (category) {
       case SettingsCategory.general:
         return '常规与外观';
+      case SettingsCategory.filesAndFolders:
+        return '文件与文件夹';
       case SettingsCategory.storage:
         return '存储与备份';
       case SettingsCategory.sync:
@@ -760,6 +789,11 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
               constraints: const BoxConstraints(maxWidth: 720),
               child: switch (category) {
                 SettingsCategory.general => _buildGeneralSection(tokens),
+                SettingsCategory.filesAndFolders =>
+                  _FilesAndFoldersSettingsSection(
+                    workspace: workspace,
+                    compactPadding: isCompactWidth,
+                  ),
                 SettingsCategory.storage => _buildStorageSection(
                   tokens,
                   labelWidth,
@@ -928,7 +962,9 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
     final stats = workspace.stats;
     final mirrorStatus = workspace.mirrorStatus;
     final vaultChannel =
-        workspace.vault?.metadata.channel ?? workspace.expectedChannel;
+        workspace.fileVault?.meta.channel ??
+        workspace.vault?.metadata.channel ??
+        workspace.expectedChannel;
     final channelLabel = vaultChannel == BlinkChannel.blink
         ? '数据通道：正式版'
         : '数据通道：开发版';
@@ -1003,7 +1039,20 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
             valueStyle: BlinkTypography.monoValue(tokens),
             labelWidth: labelWidth,
           ),
-          if (stats != null)
+          if (workspace.isFileNativeMode)
+            _InfoRow(
+              label: '数据概况',
+              value:
+                  '${workspace.fileWorkspace.allBlinks.length} 条小记 · '
+                  '${workspace.fileWorkspace.allNotes.length} 篇笔记 · '
+                  '${workspace.fileWorkspace.allTasks.length} 项待办 · '
+                  '${workspace.fileWorkspace.allMedia.length} 个媒体'
+                  '（${formatByteSize(workspace.fileWorkspace.totalMediaBytes)}）',
+              valueKey: const Key('vault_stats_summary'),
+              valueStyle: BlinkTypography.metaValue(tokens, tabular: true),
+              labelWidth: labelWidth,
+            )
+          else if (stats != null)
             _InfoRow(
               label: '数据概况',
               value:
@@ -1016,17 +1065,30 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
               labelWidth: labelWidth,
             ),
           if (!isMobilePlatform) ...<Widget>[
-            _InfoRow(
-              label: 'Markdown 自动导出',
-              value: mirrorStatus == null
-                  ? '尚未导出'
-                  : mirrorStatus.lastExportedAtUtc == null
-                  ? '已开启，等待导出'
-                  : '上次导出：${_formatLocalDateTime(mirrorStatus.lastExportedAtUtc!)}',
-              valueKey: const Key('vault_mirror_status'),
-              valueStyle: BlinkTypography.metaValue(tokens, tabular: true),
-              labelWidth: labelWidth,
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                key: const Key('vault_open_folder_button'),
+                onPressed: () =>
+                    unawaited(workspace.openVaultDirectoryInSystemExplorer()),
+                icon: const Icon(Icons.folder_open_outlined, size: 16),
+                label: const Text('在资源管理器中打开数据文件夹'),
+              ),
             ),
+            const SizedBox(height: 10),
+            if (!workspace.isFileNativeMode)
+              _InfoRow(
+                label: 'Markdown 自动导出',
+                value: mirrorStatus == null
+                    ? '尚未导出'
+                    : mirrorStatus.lastExportedAtUtc == null
+                    ? '已开启，等待导出'
+                    : '上次导出：${_formatLocalDateTime(mirrorStatus.lastExportedAtUtc!)}',
+                valueKey: const Key('vault_mirror_status'),
+                valueStyle: BlinkTypography.metaValue(tokens, tabular: true),
+                labelWidth: labelWidth,
+              ),
             const SizedBox(height: 14),
             Row(
               children: <Widget>[
@@ -1098,7 +1160,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                 icon: const Icon(Icons.refresh_rounded, size: 16),
                 label: const Text('重建搜索索引'),
               ),
-              if (!isMobilePlatform)
+              if (!isMobilePlatform && !workspace.isFileNativeMode)
                 OutlinedButton.icon(
                   key: const Key('vault_mirror_button'),
                   onPressed: workspace.hasOpenVault
@@ -1132,6 +1194,39 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
             Text(
               '提示：请勿将正在使用的数据文件夹直接放入第三方网盘同步；如需网盘存档，请使用上方的“立即备份数据”或“立即导出 Markdown”。',
               style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('vault_private_disk_notice'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: tokens.privacySubtle,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: tokens.privacyPrivate.withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(
+                    Icons.lock_outline_rounded,
+                    size: 16,
+                    color: tokens.privacyPrivate,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '隐私边界提示：标记为私密的笔记与私密文件夹不会通过 BLINK 同步或 BLINK 内置/授权 AI 出境；但文件本身以明文存放在本机数据文件夹内，若直接让外部 AI 工具扫描整个数据文件夹，外部工具仍可读取磁盘上的私密文件。',
+                      style: BlinkTypography.metaLabel(
+                        tokens,
+                        color: tokens.privacyPrivate,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
             if (BlinkPaths.isOneDrivePath(
               workspace.effectiveVaultDir.path,
@@ -1182,6 +1277,189 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
     final hh = local.hour.toString().padLeft(2, '0');
     final mm = local.minute.toString().padLeft(2, '0');
     return '$y-$m-$d $hh:$mm';
+  }
+}
+
+/// Settings category: "文件与文件夹" (`docs/ui.md` §4.5).
+class _FilesAndFoldersSettingsSection extends StatefulWidget {
+  const _FilesAndFoldersSettingsSection({
+    required this.workspace,
+    required this.compactPadding,
+  });
+
+  final BlinkWorkspaceController workspace;
+  final bool compactPadding;
+
+  @override
+  State<_FilesAndFoldersSettingsSection> createState() =>
+      _FilesAndFoldersSettingsSectionState();
+}
+
+class _FilesAndFoldersSettingsSectionState
+    extends State<_FilesAndFoldersSettingsSection> {
+  late final TextEditingController _blinksController;
+  late final TextEditingController _notesController;
+  late final TextEditingController _attachmentsController;
+
+  @override
+  void initState() {
+    super.initState();
+    final settings = widget.workspace.lifecycle.settings;
+    _blinksController = TextEditingController(text: settings.blinksFolder);
+    _notesController = TextEditingController(text: settings.defaultNotesFolder);
+    _attachmentsController = TextEditingController(
+      text: settings.attachmentsFolder,
+    );
+  }
+
+  @override
+  void dispose() {
+    _blinksController.dispose();
+    _notesController.dispose();
+    _attachmentsController.dispose();
+    super.dispose();
+  }
+
+  void _saveFolders() {
+    widget.workspace.lifecycle.updateFileFolderSettings(
+      blinksFolder: _blinksController.text,
+      defaultNotesFolder: _notesController.text,
+      attachmentsFolder: _attachmentsController.text,
+    );
+    final updated = widget.workspace.lifecycle.settings;
+    _blinksController.text = updated.blinksFolder;
+    _notesController.text = updated.defaultNotesFolder;
+    _attachmentsController.text = updated.attachmentsFolder;
+    widget.workspace.showBanner('已保存文件与文件夹设置。');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+    final lifecycle = widget.workspace.lifecycle;
+    final settings = lifecycle.settings;
+
+    return _FlatSettingsPanel(
+      key: const Key('files_and_folders_settings_section'),
+      compactPadding: widget.compactPadding,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text('文件夹约定', style: BlinkTypography.sectionHeading(tokens)),
+          const SizedBox(height: 4),
+          Text(
+            '配置小记、新建笔记与附件的默认存放路径，所有设置立即生效并写入本机配置。',
+            style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+          ),
+          const SizedBox(height: 14),
+          TextField(
+            key: const Key('settings_blinks_folder_input'),
+            controller: _blinksController,
+            style: BlinkTypography.body(tokens),
+            decoration: InputDecoration(
+              labelText: '小记文件夹',
+              helperText: '小记文件按年/月存放在该文件夹内（默认：小记）',
+              isDense: true,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('settings_notes_folder_input'),
+            controller: _notesController,
+            style: BlinkTypography.body(tokens),
+            decoration: InputDecoration(
+              labelText: '新笔记默认位置',
+              helperText: '在非文件模式下新建笔记时默认存入的文件夹（默认：笔记）',
+              isDense: true,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('settings_attachments_folder_input'),
+            controller: _attachmentsController,
+            style: BlinkTypography.body(tokens),
+            decoration: InputDecoration(
+              labelText: '附件根文件夹',
+              helperText: '按月集中存放附件时使用的文件夹名（默认：附件）',
+              isDense: true,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilledButton(
+              key: const Key('settings_save_folders_button'),
+              onPressed: _saveFolders,
+              child: const Text('保存文件夹设置'),
+            ),
+          ),
+          const SizedBox(height: 18),
+          Divider(height: 1, color: tokens.borderHairline),
+          const SizedBox(height: 16),
+          Text('附件存放位置', style: BlinkTypography.controlLabel(tokens)),
+          const SizedBox(height: 4),
+          Text(
+            '在笔记中插入或粘贴图片与文件时的默认落盘位置',
+            style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+          ),
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: SegmentedButton<AttachmentPlacement>(
+              key: const Key('settings_attachment_placement_toggle'),
+              showSelectedIcon: false,
+              segments: const <ButtonSegment<AttachmentPlacement>>[
+                ButtonSegment<AttachmentPlacement>(
+                  value: AttachmentPlacement.vaultByMonth,
+                  label: Text('附件/年/月'),
+                ),
+                ButtonSegment<AttachmentPlacement>(
+                  value: AttachmentPlacement.sameAsNote,
+                  label: Text('与笔记同目录'),
+                ),
+                ButtonSegment<AttachmentPlacement>(
+                  value: AttachmentPlacement.noteSubfolder,
+                  label: Text('笔记同目录下 附件/'),
+                ),
+              ],
+              selected: <AttachmentPlacement>{settings.attachmentPlacement},
+              onSelectionChanged: (selection) {
+                if (selection.isNotEmpty) {
+                  lifecycle.updateFileFolderSettings(
+                    attachmentPlacement: selection.first,
+                  );
+                }
+              },
+            ),
+          ),
+          const SizedBox(height: 18),
+          Divider(height: 1, color: tokens.borderHairline),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            key: const Key('settings_show_hidden_files_switch'),
+            contentPadding: EdgeInsets.zero,
+            title: Text('显示隐藏文件', style: BlinkTypography.controlLabel(tokens)),
+            subtitle: Text(
+              '在文件树中显示以点开头的文件和文件夹（始终隐藏内部索引目录与根目录 vault.json）',
+              style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+            ),
+            value: settings.showHiddenFiles,
+            onChanged: (value) {
+              lifecycle.updateFileFolderSettings(showHiddenFiles: value);
+            },
+          ),
+        ],
+      ),
+    );
   }
 }
 

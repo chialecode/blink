@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show Offset, Rect;
 
+import 'package:blink_core/blink_core.dart'
+    show AttachmentPlacement, MarkdownLinkStyle;
 import 'package:flutter/foundation.dart';
 
 import 'package:blink_client/platform/atomic_io.dart';
@@ -343,6 +345,40 @@ class DesktopLifecycleController extends ChangeNotifier {
       return;
     }
     _settings = _settings.copyWith(defaultNoteEditorMode: mode);
+    settingsStore.saveSync(_settings);
+    notifyListeners();
+  }
+
+  /// Persists "文件与文件夹" preferences atomically to `settings/desktop.json`.
+  void updateFileFolderSettings({
+    String? blinksFolder,
+    String? defaultNotesFolder,
+    String? attachmentsFolder,
+    AttachmentPlacement? attachmentPlacement,
+    MarkdownLinkStyle? attachmentLinkStyle,
+    bool? showHiddenFiles,
+  }) {
+    String? sanitizeFolder(String? raw) {
+      if (raw == null) {
+        return null;
+      }
+      final trimmed = raw.trim().replaceAll(r'\', '/');
+      final cleaned = trimmed.replaceAll(RegExp(r'^/+|/+$'), '');
+      return cleaned.isEmpty ? null : cleaned;
+    }
+
+    final updated = _settings.copyWith(
+      blinksFolder: sanitizeFolder(blinksFolder),
+      defaultNotesFolder: sanitizeFolder(defaultNotesFolder),
+      attachmentsFolder: sanitizeFolder(attachmentsFolder),
+      attachmentPlacement: attachmentPlacement,
+      attachmentLinkStyle: attachmentLinkStyle,
+      showHiddenFiles: showHiddenFiles,
+    );
+    if (updated == _settings) {
+      return;
+    }
+    _settings = updated;
     settingsStore.saveSync(_settings);
     notifyListeners();
   }
