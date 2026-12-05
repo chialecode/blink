@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:blink_core/blink_core.dart';
@@ -8,9 +9,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/editor_controller.dart';
 import 'package:blink_client/application/file_opener_registry.dart';
+import 'package:blink_client/application/path_utils.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/application/wysiwyg_document.dart';
 import 'package:blink_client/ui/bfm_preview_view.dart';
+import 'package:blink_client/ui/external_modify_banner.dart';
+import 'package:blink_client/ui/file_history_panel.dart';
 
 /// Typora-style dual-mode Markdown editor (`所见即所得` / `源代码`) for BLINK
 /// long-form notes (`EntryKind.diary`).
@@ -117,6 +121,14 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
   Timer? _autoSaveTimer;
   Timer? _draftTimer;
 
+  StreamSubscription<ScanReport>? _vaultReconcileSub;
+  StreamSubscription<DerivationReport>? _vaultDerivationSub;
+  FileVault? _subscribedFileVault;
+  String? _localExternalReloadNotice;
+  String? _externalConflictDiskBody;
+  String? _externalConflictDiskSha;
+  bool _resolvingExternalConflict = false;
+
   AutocompleteTrigger? _activeTrigger;
   List<AutocompleteCandidate> _candidates = const <AutocompleteCandidate>[];
   int _selectedCandidateIndex = 0;
@@ -187,10 +199,40 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     widget.workspace.addListener(_onWorkspaceChanged);
     widget.workspace.addDraftFlushHook(_flushForShutdown);
     if (_isFileMode) {
+      _bindFileVaultStreams(widget.fileOpenerContext!.vault);
       _loadFile(widget.fileOpenerContext!);
     } else {
       _loadEntry(widget.entry);
     }
+  }
+
+  void _bindFileVaultStreams(FileVault? vault) {
+    if (identical(_subscribedFileVault, vault)) {
+      return;
+    }
+    unawaited(_vaultReconcileSub?.cancel());
+    unawaited(_vaultDerivationSub?.cancel());
+    _vaultReconcileSub = null;
+    _vaultDerivationSub = null;
+    _subscribedFileVault = vault;
+    if (vault == null || !vault.isOpen) {
+      return;
+    }
+    _vaultReconcileSub = vault.reconcileReports.listen((report) {
+      if (!mounted || !_isFileMode) {
+        return;
+      }
+      final fid = _loadedEntryId;
+      if (fid != null && report.modifiedFileIds.contains(fid)) {
+        _checkDiskForExternalModification(fromExternalSignal: true);
+      }
+    }, onError: (_) {});
+    _vaultDerivationSub = vault.derivationReports.listen((_) {
+      if (!mounted || !_isFileMode) {
+        return;
+      }
+      _checkDiskForExternalModification(fromExternalSignal: false);
+    }, onError: (_) {});
   }
 
   @override
@@ -210,6 +252,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     if (_isFileMode) {
       final nextCtx = widget.fileOpenerContext!;
       final prevCtx = oldWidget.fileOpenerContext;
+      _bindFileVaultStreams(nextCtx.vault);
       if (nextCtx.file.fileId != _loadedEntryId) {
         final prevId = _loadedEntryId;
         final prevWasFile = prevCtx != null;
@@ -218,13 +261,17 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         final prevAllowDowngrade = _pendingPrivacyDowngrade;
         final prevBlobs = List<String>.of(_attachedBlobSha256s);
         final prevDirty = _isDirty;
+        final prevHadConflict = _externalConflictDiskBody != null;
         _isDirty = false;
         _pendingPrivacyDowngrade = false;
+        _localExternalReloadNotice = null;
+        _externalConflictDiskBody = null;
+        _externalConflictDiskSha = null;
         _cancelTimers();
         if (prevId != null && prevWasFile) {
           oldWidget.workspace.fileWorkspace.setTabDirty(prevId, false);
         }
-        if (prevId != null && prevDirty) {
+        if (prevId != null && prevDirty && !prevHadConflict) {
           if (prevWasFile) {
             unawaited(
               _persistFileSnapshot(
@@ -255,16 +302,39 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         }
         if (!_isDirty &&
             !_isSaving &&
+            !_resolvingExternalConflict &&
             (widget.externalReloadVersion != oldWidget.externalReloadVersion ||
                 nextCtx.file.osRelPath != _loadedFileOsRelPath ||
                 nextCtx.file.contentSha256 != _loadedFileBaseSha256 ||
                 nextCtx.file.mtimeMs != _loadedFileMtimeMs ||
                 nextCtx.isPrivate != _privacyLocked)) {
-          _loadFile(nextCtx, preserveActiveIndex: true);
+          final isExternalRev =
+              widget.externalReloadNotice != null ||
+              (nextCtx.file.contentSha256 != null &&
+                  _loadedFileBaseSha256 != null &&
+                  nextCtx.file.contentSha256 != _loadedFileBaseSha256 &&
+                  nextCtx.vault.isOpen &&
+                  nextCtx.vault.history
+                          .latestRevision(nextCtx.file.fileId)
+                          ?.origin ==
+                      RevisionOrigin.external);
+          _loadFile(
+            nextCtx,
+            preserveActiveIndex: true,
+            externalReloadNotice: isExternalRev ? '已载入外部修改' : null,
+          );
+        } else if (_isDirty &&
+            !_isSaving &&
+            !_resolvingExternalConflict &&
+            nextCtx.file.contentSha256 != null &&
+            _loadedFileBaseSha256 != null &&
+            nextCtx.file.contentSha256 != _loadedFileBaseSha256) {
+          _checkDiskForExternalModification(fromExternalSignal: true);
         }
       }
       return;
     }
+    _bindFileVaultStreams(null);
 
     final nextEntry = widget.entry;
     if (nextEntry?.id != _loadedEntryId ||
@@ -327,16 +397,25 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     final pendingBlobs = List<String>.of(_attachedBlobSha256s);
     final pendingDirty = _isDirty;
     final pendingTrashed = _isTrashed;
+    final pendingHadExternalConflict = _externalConflictDiskBody != null;
 
     _isDirty = false;
     _pendingPrivacyDowngrade = false;
     _cancelTimers();
+    unawaited(_vaultReconcileSub?.cancel());
+    unawaited(_vaultDerivationSub?.cancel());
+    _vaultReconcileSub = null;
+    _vaultDerivationSub = null;
+    _subscribedFileVault = null;
     if (pendingId != null && pendingWasFile) {
       widget.workspace.fileWorkspace.setTabDirty(pendingId, false);
     }
     widget.workspace.removeListener(_onWorkspaceChanged);
     widget.workspace.removeDraftFlushHook(_flushForShutdown);
-    if (pendingId != null && pendingDirty && !pendingTrashed) {
+    if (pendingId != null &&
+        pendingDirty &&
+        !pendingTrashed &&
+        !pendingHadExternalConflict) {
       if (pendingWasFile) {
         unawaited(
           _persistFileSnapshot(
@@ -401,12 +480,15 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     _blockFocusNodes.clear();
   }
 
-  void _loadFile(FileOpenerContext ctx, {bool preserveActiveIndex = false}) {
+  void _loadFile(
+    FileOpenerContext ctx, {
+    bool preserveActiveIndex = false,
+    String? externalReloadNotice,
+  }) {
     _cancelTimers();
     _dismissAutocomplete(notify: false);
     _loadedEntryId = ctx.file.fileId;
     _loadedFileOsRelPath = ctx.file.osRelPath;
-    _loadedFileBaseSha256 = ctx.file.contentSha256;
     _loadedFileMtimeMs = ctx.file.mtimeMs;
     _fileReadError = null;
     _privacyLocked = ctx.isPrivate;
@@ -414,19 +496,27 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     _attachedBlobSha256s = const <String>[];
     _isDirty = false;
     _isSaving = false;
+    _externalConflictDiskBody = null;
+    _externalConflictDiskSha = null;
+    _localExternalReloadNotice = externalReloadNotice;
     _syncedMode = _desiredEditorMode;
     widget.workspace.fileWorkspace.setTabDirty(ctx.file.fileId, false);
 
     var body = '';
+    Uint8List? rawBytes;
     if (!ctx.diskFile.existsSync()) {
       _fileReadError = '磁盘上找不到该文件，可能已被外部移动或删除。';
     } else {
       try {
-        body = ctx.diskFile.readAsStringSync();
+        rawBytes = ctx.diskFile.readAsBytesSync();
+        body = utf8.decode(rawBytes);
       } catch (error) {
         _fileReadError = '无法按 UTF-8 文本读取该文件：$error';
       }
     }
+    _loadedFileBaseSha256 = rawBytes != null
+        ? sha256OfBytes(rawBytes)
+        : ctx.file.contentSha256;
     _lastPersistedBodyMd = body;
 
     _suppressListeners = true;
@@ -750,6 +840,11 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
   }
 
   void _markDirtyAndScheduleSave() {
+    if (_localExternalReloadNotice != null ||
+        widget.externalReloadNotice != null) {
+      _localExternalReloadNotice = null;
+      widget.onDismissExternalNotice?.call();
+    }
     if (!_isDirty) {
       _isDirty = true;
       if (_isFileMode && _loadedEntryId != null) {
@@ -764,9 +859,11 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       unawaited(_saveDraftNow());
     });
     _autoSaveTimer?.cancel();
-    _autoSaveTimer = Timer(_autoSaveDelay, () {
-      unawaited(_saveNoteNow());
-    });
+    if (_externalConflictDiskBody == null) {
+      _autoSaveTimer = Timer(_autoSaveDelay, () {
+        unawaited(_saveNoteNow());
+      });
+    }
   }
 
   Future<void> _saveDraftNow() async {
@@ -821,6 +918,30 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     _isDirty = false;
     _pendingPrivacyDowngrade = false;
     if (_isFileMode) {
+      final ctx = widget.fileOpenerContext;
+      if (ctx != null && ctx.vault.isOpen && ctx.diskFile.existsSync()) {
+        try {
+          final diskSha = sha256OfBytes(ctx.diskFile.readAsBytesSync());
+          if (_externalConflictDiskBody != null ||
+              (_loadedFileBaseSha256 != null &&
+                  diskSha != _loadedFileBaseSha256)) {
+            // Preserve local edits in a sibling conflict copy without
+            // overwriting the external modification on disk (`INV-01`, §6).
+            ctx.vault.writer.saveDraft(
+              FileDraft(
+                draftKey: 'file:$entryId',
+                fileId: entryId,
+                osRelPath: ctx.file.osRelPath,
+                body: body,
+                baseSha256: _loadedFileBaseSha256,
+                updatedAtUtc: DateTime.now().toUtc(),
+              ),
+            );
+            await ctx.vault.writer.flushDraft('file:$entryId');
+            return;
+          }
+        } catch (_) {}
+      }
       final updated = await _persistFileSnapshot(
         fileId: entryId,
         bodyMd: body,
@@ -874,6 +995,9 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       if (ctx == null) {
         return false;
       }
+      if (_externalConflictDiskBody != null) {
+        return false;
+      }
       final needsUpdate =
           _isDirty ||
           effectiveAllowDowngrade ||
@@ -884,6 +1008,37 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
           widget.workspace.showBanner('文件已是最新状态。');
         }
         return true;
+      }
+      // Guard against overwriting an external edit that landed on disk before
+      // the watcher/scanner fired (`docs/design/file-vault.md` §6).
+      if (ctx.vault.isOpen &&
+          ctx.diskFile.existsSync() &&
+          _loadedFileBaseSha256 != null) {
+        try {
+          final diskBytes = ctx.diskFile.readAsBytesSync();
+          final diskSha = sha256OfBytes(diskBytes);
+          if (diskSha != _loadedFileBaseSha256) {
+            final diskText = utf8.decode(diskBytes, allowMalformed: true);
+            if (diskText != _lastPersistedBodyMd) {
+              if (ctx.vault.history.latestRevision(entryId)?.sha256 !=
+                  diskSha) {
+                await ctx.vault.history.recordTextVersion(
+                  fileId: entryId,
+                  bytes: diskBytes,
+                  origin: RevisionOrigin.external,
+                  sha256: diskSha,
+                );
+              }
+              if (mounted) {
+                setState(() {
+                  _externalConflictDiskBody = diskText;
+                  _externalConflictDiskSha = diskSha;
+                });
+              }
+              return false;
+            }
+          }
+        } catch (_) {}
       }
       if (mounted) {
         setState(() => _isSaving = true);
@@ -898,7 +1053,9 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         );
         if (updated != null && mounted && _loadedEntryId == entryId) {
           _lastPersistedBodyMd = body;
-          _loadedFileBaseSha256 = updated.contentSha256;
+          _loadedFileBaseSha256 =
+              updated.contentSha256 ??
+              sha256OfBytes(Uint8List.fromList(utf8.encode(body)));
           _loadedFileMtimeMs = updated.mtimeMs;
           _pendingPrivacyDowngrade = false;
           if (_currentSerializedMarkdown() == body) {
@@ -2217,6 +2374,309 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     }
   }
 
+  void _checkDiskForExternalModification({required bool fromExternalSignal}) {
+    final ctx = widget.fileOpenerContext;
+    if (!mounted ||
+        ctx == null ||
+        !ctx.vault.isOpen ||
+        _isSaving ||
+        _resolvingExternalConflict) {
+      return;
+    }
+    final latestRec = ctx.vault.index.byId(ctx.file.fileId) ?? ctx.file;
+    final diskFile = ctx.vault.layout.fileOf(latestRec.osRelPath);
+    if (!diskFile.existsSync()) {
+      return;
+    }
+    final Uint8List diskBytes;
+    final String diskText;
+    try {
+      diskBytes = diskFile.readAsBytesSync();
+      diskText = utf8.decode(diskBytes, allowMalformed: true);
+    } catch (_) {
+      return;
+    }
+    final diskSha = sha256OfBytes(diskBytes);
+    if (_loadedFileBaseSha256 != null && diskSha == _loadedFileBaseSha256) {
+      if (_externalConflictDiskBody != null) {
+        setState(() {
+          _externalConflictDiskBody = null;
+          _externalConflictDiskSha = null;
+        });
+      }
+      return;
+    }
+
+    final currentEditorText = _currentSerializedMarkdown();
+    if (diskText == currentEditorText) {
+      _loadedFileBaseSha256 = diskSha;
+      _loadedFileMtimeMs = diskFile.statSync().modified.millisecondsSinceEpoch;
+      _lastPersistedBodyMd = diskText;
+      if (_externalConflictDiskBody != null) {
+        setState(() {
+          _externalConflictDiskBody = null;
+          _externalConflictDiskSha = null;
+        });
+      }
+      return;
+    }
+
+    if (!_isDirty) {
+      final isExternalRev =
+          fromExternalSignal ||
+          ctx.vault.history.latestRevision(latestRec.fileId)?.origin ==
+              RevisionOrigin.external;
+      _replaceBodyPreservingMode(diskText);
+      _loadedFileBaseSha256 = diskSha;
+      _loadedFileMtimeMs = diskFile.statSync().modified.millisecondsSinceEpoch;
+      _lastPersistedBodyMd = diskText;
+      _externalConflictDiskBody = null;
+      _externalConflictDiskSha = null;
+      if (isExternalRev) {
+        _localExternalReloadNotice = '已载入外部修改';
+      }
+      setState(() {});
+      return;
+    }
+
+    // Dirty buffer + external modification on disk -> pause auto-save and
+    // surface the top amber 3-way conflict banner (`docs/ui.md` §4.5).
+    _autoSaveTimer?.cancel();
+    _autoSaveTimer = null;
+    if (_externalConflictDiskSha != diskSha ||
+        _externalConflictDiskBody != diskText) {
+      setState(() {
+        _externalConflictDiskBody = diskText;
+        _externalConflictDiskSha = diskSha;
+      });
+    }
+  }
+
+  Future<void> _compareExternalConflict() async {
+    final ctx = widget.fileOpenerContext;
+    final externalText = _externalConflictDiskBody;
+    if (ctx == null || externalText == null || !mounted) {
+      return;
+    }
+    final choice = await BlinkExternalModifyCompareDialog.show(
+      context: context,
+      filePath: ctx.file.osRelPath,
+      localUnsavedText: _currentSerializedMarkdown(),
+      externalDiskText: externalText,
+    );
+    if (!mounted || choice == null) {
+      return;
+    }
+    if (choice == 'keep_mine') {
+      await _keepMyVersionResolveConflict();
+    } else if (choice == 'adopt_external') {
+      await _adoptExternalVersionResolveConflict();
+    }
+  }
+
+  /// Resolves dirty external-modify conflict by saving the external disk
+  /// version as a sibling conflict copy and writing our local edits back to
+  /// the original file (`docs/design/file-vault.md` §6).
+  Future<void> _keepMyVersionResolveConflict() async {
+    final ctx = widget.fileOpenerContext;
+    if (ctx == null ||
+        !ctx.vault.isOpen ||
+        _resolvingExternalConflict ||
+        !mounted) {
+      return;
+    }
+    setState(() => _resolvingExternalConflict = true);
+    _cancelTimers();
+    try {
+      final latestRec = ctx.vault.index.byId(ctx.file.fileId) ?? ctx.file;
+      final diskFile = ctx.vault.layout.fileOf(latestRec.osRelPath);
+      final externalText = diskFile.existsSync()
+          ? await diskFile.readAsString()
+          : (_externalConflictDiskBody ?? '');
+      final localBody = _currentSerializedMarkdown();
+
+      // 1. Save external version to a deduplicated sibling conflict copy.
+      final conflictCopyRel = _buildExternalConflictCopyPath(
+        ctx.vault,
+        latestRec.osRelPath,
+      );
+      final copyWritten = await ctx.vault.writer.writeString(
+        conflictCopyRel,
+        externalText,
+        mustNotExist: true,
+        origin: RevisionOrigin.external,
+      );
+      if (copyWritten.fileId != null) {
+        await ctx.vault.derivations.deriveFile(
+          copyWritten.fileId!,
+          content: externalText,
+          forcePrivateSticky: _privacyLocked,
+        );
+      }
+
+      // 2. Write our local version to the original file (VaultFileWriter
+      //    automatically ensures the prior disk version is in HistoryStore).
+      final updated = await _persistFileSnapshot(
+        fileId: latestRec.fileId,
+        bodyMd: localBody,
+        isPrivate: _privacyLocked,
+        workspace: widget.workspace,
+        allowPrivacyDowngrade: _pendingPrivacyDowngrade,
+      );
+      if (!mounted) {
+        return;
+      }
+      _lastPersistedBodyMd = localBody;
+      _loadedFileBaseSha256 =
+          updated?.contentSha256 ??
+          sha256OfBytes(Uint8List.fromList(utf8.encode(localBody)));
+      _loadedFileMtimeMs = updated?.mtimeMs ?? _loadedFileMtimeMs;
+      _isDirty = false;
+      _pendingPrivacyDowngrade = false;
+      _externalConflictDiskBody = null;
+      _externalConflictDiskSha = null;
+      widget.workspace.fileWorkspace.setTabDirty(latestRec.fileId, false);
+      await widget.workspace.fileWorkspace.refreshAll();
+      widget.workspace.fileWorkspace.showToast(
+        '已保留我的版本，外部版本另存为 ${pathBasename(conflictCopyRel)}',
+      );
+      setState(() {});
+    } catch (error) {
+      widget.workspace.showBanner('保留我的版本失败：$error', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _resolvingExternalConflict = false);
+      }
+    }
+  }
+
+  /// Resolves dirty external-modify conflict by recording our current unsaved
+  /// local edits into `HistoryStore` first, then loading the disk external
+  /// version (`docs/design/file-vault.md` §6).
+  Future<void> _adoptExternalVersionResolveConflict() async {
+    final ctx = widget.fileOpenerContext;
+    if (ctx == null ||
+        !ctx.vault.isOpen ||
+        _resolvingExternalConflict ||
+        !mounted) {
+      return;
+    }
+    setState(() => _resolvingExternalConflict = true);
+    _cancelTimers();
+    try {
+      final latestRec = ctx.vault.index.byId(ctx.file.fileId) ?? ctx.file;
+      final diskFile = ctx.vault.layout.fileOf(latestRec.osRelPath);
+      final localUnsavedBody = _currentSerializedMarkdown();
+      final externalBytes = diskFile.existsSync()
+          ? await diskFile.readAsBytes()
+          : Uint8List.fromList(utf8.encode(_externalConflictDiskBody ?? ''));
+      final externalSha = sha256OfBytes(externalBytes);
+      final externalText = utf8.decode(externalBytes, allowMalformed: true);
+
+      // 1. Preserve current unsaved local edits into HistoryStore (append-only).
+      final localBytes = Uint8List.fromList(utf8.encode(localUnsavedBody));
+      await ctx.vault.history.recordTextVersion(
+        fileId: latestRec.fileId,
+        bytes: localBytes,
+        origin: RevisionOrigin.app,
+      );
+
+      // 2. Ensure the adopted external disk version is the newest revision.
+      await ctx.vault.history.recordTextVersion(
+        fileId: latestRec.fileId,
+        bytes: externalBytes,
+        origin: RevisionOrigin.external,
+        sha256: externalSha,
+      );
+
+      final mtimeMs = diskFile.existsSync()
+          ? diskFile.statSync().modified.millisecondsSinceEpoch
+          : DateTime.now().millisecondsSinceEpoch;
+      ctx.vault.index.updateContent(
+        latestRec.fileId,
+        byteSize: externalBytes.length,
+        mtimeMs: mtimeMs,
+        contentSha256: externalSha,
+      );
+      ctx.vault.writer.discardDraft('file:${latestRec.fileId}');
+      await ctx.vault.derivations.deriveFile(
+        latestRec.fileId,
+        content: externalText,
+      );
+
+      if (!mounted) {
+        return;
+      }
+      _replaceBodyPreservingMode(externalText);
+      _lastPersistedBodyMd = externalText;
+      _loadedFileBaseSha256 = externalSha;
+      _loadedFileMtimeMs = mtimeMs;
+      _isDirty = false;
+      _pendingPrivacyDowngrade = false;
+      _externalConflictDiskBody = null;
+      _externalConflictDiskSha = null;
+      _localExternalReloadNotice = null;
+      widget.workspace.fileWorkspace.setTabDirty(latestRec.fileId, false);
+      await widget.workspace.fileWorkspace.refreshAll();
+      widget.workspace.fileWorkspace.showToast('已采用外部版本，当前编辑已保存到历史版本。');
+      setState(() {});
+    } catch (error) {
+      widget.workspace.showBanner('采用外部版本失败：$error', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _resolvingExternalConflict = false);
+      }
+    }
+  }
+
+  static String _buildExternalConflictCopyPath(
+    FileVault vault,
+    String osRelPath,
+  ) {
+    final slash = osRelPath.lastIndexOf('/');
+    final parentRel = slash < 0 ? '' : osRelPath.substring(0, slash);
+    final baseName = slash < 0 ? osRelPath : osRelPath.substring(slash + 1);
+    final (:stem, :ext) = splitStemAndExt(baseName);
+    final now = DateTime.now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    final stamp =
+        '${now.year.toString().padLeft(4, '0')}-${two(now.month)}-'
+        '${two(now.day)} ${two(now.hour)}${two(now.minute)}';
+    final desired = '$stem (冲突副本 外部版本 $stamp)$ext';
+
+    final siblingKeys = <String>{};
+    final dir = vault.layout.directoryOf(parentRel);
+    if (dir.existsSync()) {
+      for (final entity in dir.listSync(followLinks: false)) {
+        siblingKeys.add(
+          canonicalKey(toLogicalRelPath(pathBasename(entity.path))),
+        );
+      }
+    }
+    final uniqueName = dedupeName(desired, (candidate) {
+      final candidateRel = parentRel.isEmpty
+          ? candidate
+          : '$parentRel/$candidate';
+      return siblingKeys.contains(canonicalKey(toLogicalRelPath(candidate))) ||
+          vault.index.activeByCanonicalKeyOf(candidateRel).isNotEmpty;
+    });
+    return parentRel.isEmpty ? uniqueName : '$parentRel/$uniqueName';
+  }
+
+  void _openHistoryForActiveFile(FileOpenerContext fileCtx) {
+    if (fileCtx.onOpenHistory != null) {
+      fileCtx.onOpenHistory!(fileCtx.file);
+      return;
+    }
+    unawaited(
+      showBlinkFileHistoryDialog(
+        context: context,
+        workspace: widget.workspace,
+        file: fileCtx.file,
+      ),
+    );
+  }
+
   void _handleLinkTap(BfmParsedLink link) {
     if (_isFileMode) {
       final ctx = widget.fileOpenerContext;
@@ -2334,53 +2794,13 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             if (widget.isMobile) _buildMobileHeader(context, tokens),
-            if (widget.externalReloadNotice != null)
-              Container(
-                key: const Key('editor_external_reload_banner'),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: tokens.accentSubtle,
-                  border: Border(
-                    bottom: BorderSide(color: tokens.borderHairline, width: 1),
-                  ),
-                ),
-                child: Row(
-                  children: <Widget>[
-                    Icon(
-                      Icons.sync_rounded,
-                      size: 14,
-                      color: tokens.accentPrimary,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        widget.externalReloadNotice!,
-                        style: BlinkTypography.metaLabel(
-                          tokens,
-                          color: tokens.accentPrimary,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 24,
-                        minHeight: 24,
-                      ),
-                      tooltip: '关闭提示',
-                      onPressed: widget.onDismissExternalNotice,
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 14,
-                        color: tokens.accentPrimary,
-                      ),
-                    ),
-                  ],
-                ),
+            if (_externalConflictDiskBody != null)
+              BlinkExternalModifyBanner(
+                isBusy: _resolvingExternalConflict,
+                onCompare: () => unawaited(_compareExternalConflict()),
+                onKeepMine: () => unawaited(_keepMyVersionResolveConflict()),
+                onAdoptExternal: () =>
+                    unawaited(_adoptExternalVersionResolveConflict()),
               ),
             if (_isTrashed && entry != null) _buildTrashBanner(tokens, entry),
             Expanded(
@@ -2409,6 +2829,17 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
                     : _buildSourceBody(context, tokens),
               ),
             ),
+            if (_externalConflictDiskBody == null &&
+                (_localExternalReloadNotice ?? widget.externalReloadNotice) !=
+                    null)
+              BlinkExternalReloadNoticeBar(
+                message:
+                    _localExternalReloadNotice ?? widget.externalReloadNotice!,
+                onDismiss: () {
+                  setState(() => _localExternalReloadNotice = null);
+                  widget.onDismissExternalNotice?.call();
+                },
+              ),
             if (widget.isMobile && !_isTrashed)
               _buildMobileBottomAccessory(context, tokens)
             else if (!widget.isMobile && !_isTrashed)
@@ -2877,7 +3308,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
                   } else if (action == 'copy_path' && fileCtx != null) {
                     unawaited(fileCtx.onCopyPath(fileCtx.file.osRelPath));
                   } else if (action == 'history' && fileCtx != null) {
-                    fileCtx.onOpenHistory?.call(fileCtx.file);
+                    _openHistoryForActiveFile(fileCtx);
                   } else if (action == 'copy') {
                     unawaited(_copyMarkdown());
                   } else if (action == 'delete') {
@@ -2956,11 +3387,11 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
                       value: 'copy',
                       child: Text('复制 Markdown'),
                     ),
-                    if (fileCtx.onOpenHistory != null)
-                      const PopupMenuItem<String>(
-                        value: 'history',
-                        child: Text('历史版本'),
-                      ),
+                    const PopupMenuItem<String>(
+                      key: Key('note_editor_history_item'),
+                      value: 'history',
+                      child: Text('历史版本'),
+                    ),
                     const PopupMenuDivider(),
                     PopupMenuItem<String>(
                       value: 'delete',

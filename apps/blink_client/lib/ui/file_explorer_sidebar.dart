@@ -5,11 +5,13 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_theme.dart';
+import 'package:blink_client/application/external_changes_controller.dart';
 import 'package:blink_client/application/file_explorer_controller.dart';
 import 'package:blink_client/application/file_workspace_controller.dart';
 import 'package:blink_client/application/path_utils.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
+import 'package:blink_client/ui/external_changes_panel.dart';
 import 'package:blink_client/ui/file_info_viewer.dart';
 
 /// Fixed height of every virtualized directory tree row (`SPK-FV-02`).
@@ -122,24 +124,30 @@ Future<bool> promptAndExecuteFileMove({
 class BlinkFileExplorerSidebar extends StatefulWidget {
   const BlinkFileExplorerSidebar({
     required this.workspace,
+    this.externalChanges,
     this.isDrawer = false,
     this.onItemSelected,
     this.onCollapse,
     this.onOpenExternalChanges,
     this.onOpenHistory,
+    this.onOpenMigration,
     super.key,
   });
 
   final BlinkWorkspaceController workspace;
+  final BlinkExternalChangesController? externalChanges;
   final bool isDrawer;
   final VoidCallback? onItemSelected;
   final VoidCallback? onCollapse;
 
-  /// Extension slot reserved for `#75` external changes review popover.
+  /// Callback for opening the `#75` external changes review panel.
   final VoidCallback? onOpenExternalChanges;
 
-  /// Extension slot reserved for `#75` file version history panel.
+  /// Callback for opening the `#75` file version history panel.
   final ValueChanged<VaultFileRecord>? onOpenHistory;
+
+  /// Callback for opening the `#71` format migration page from format 1 placeholder.
+  final VoidCallback? onOpenMigration;
 
   @override
   State<BlinkFileExplorerSidebar> createState() =>
@@ -786,6 +794,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         widget.workspace,
         _fileWorkspace,
         _explorer,
+        if (widget.externalChanges != null) widget.externalChanges!,
       ]),
       builder: (context, _) {
         if (!widget.workspace.isFileNativeMode) {
@@ -793,7 +802,24 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         }
 
         final nodes = _explorer.visibleNodes;
-        final externalCount = _explorer.pendingExternalChangeCount;
+        final externalCount =
+            widget.externalChanges?.unreadCount ??
+            _explorer.pendingExternalChangeCount;
+        final VoidCallback? openExternalChanges =
+            widget.onOpenExternalChanges ??
+            (widget.externalChanges == null
+                ? null
+                : () => unawaited(
+                    showBlinkExternalChangesDialog(
+                      context: context,
+                      controller: widget.externalChanges!,
+                      onOpenFile: (fileId) => _fileWorkspace.openFile(
+                        fileId,
+                        activate: true,
+                        revealInTree: true,
+                      ),
+                    ),
+                  ));
 
         return Column(
           key: const Key('file_explorer_sidebar'),
@@ -803,7 +829,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
             if (externalCount > 0)
               InkWell(
                 key: const Key('explorer_external_changes_slot'),
-                onTap: widget.onOpenExternalChanges,
+                onTap: openExternalChanges,
                 child: Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -832,11 +858,19 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
                       Expanded(
                         child: Text(
                           '外部改动 $externalCount',
-                          style: BlinkTypography.metaLabel(
-                            tokens,
-                            color: tokens.statusWarn,
-                          ),
+                          style:
+                              BlinkTypography.metaLabel(
+                                tokens,
+                                color: tokens.statusWarn,
+                              ).copyWith(
+                                fontFeatures: BlinkTypography.tabularFigures,
+                              ),
                         ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 15,
+                        color: tokens.statusWarn,
                       ),
                     ],
                   ),
@@ -1314,11 +1348,24 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                OutlinedButton(
-                  onPressed: () => widget.workspace.setDestination(
-                    BlinkNavDestination.notes,
-                  ),
-                  child: const Text('前往笔记'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    if (widget.workspace.requiresMigration &&
+                        widget.onOpenMigration != null)
+                      FilledButton(
+                        key: const Key('legacy_sidebar_open_migration_button'),
+                        onPressed: widget.onOpenMigration,
+                        child: const Text('升级为文件目录'),
+                      ),
+                    OutlinedButton(
+                      onPressed: () => widget.workspace.setDestination(
+                        BlinkNavDestination.notes,
+                      ),
+                      child: const Text('前往笔记'),
+                    ),
+                  ],
                 ),
               ],
             ),

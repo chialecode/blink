@@ -6,15 +6,101 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_brand_mark.dart';
 import 'package:blink_client/app/blink_theme.dart';
+import 'package:blink_client/application/external_changes_controller.dart';
+import 'package:blink_client/application/migration_controller.dart';
+import 'package:blink_client/application/vault_agents_doc_generator.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/build_info.dart';
 import 'package:blink_client/platform/desktop_settings.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/files_page.dart';
+import 'package:blink_client/ui/migration_page.dart';
 import 'package:blink_client/ui/sync_conflict_dialog.dart';
 import 'package:blink_client/ui/sync_settings_section.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
+
+/// Opens `#71` [BlinkMigrationPage] inside a responsive modal dialog wired to
+/// [BlinkWorkspaceController]'s pause/close and format-reload lifecycle hooks
+/// (`docs/design/file-vault.md` §10).
+Future<void> showBlinkMigrationDialog({
+  required BuildContext context,
+  required BlinkWorkspaceController workspace,
+  VoidCallback? onCompleted,
+}) async {
+  final wasDefaultVault = workspace.lifecycle.settings.customVaultPath == null;
+  final vaultDir = workspace.effectiveVaultDir;
+  final deviceId =
+      workspace.fileVault?.deviceId ??
+      workspace.vault?.localDeviceId ??
+      generateUuidV7();
+  final deviceName =
+      workspace.fileVault?.deviceName ?? workspace.vault?.localDeviceName;
+  var formatFlipped = false;
+
+  final controller = BlinkMigrationController(
+    vaultDir: vaultDir,
+    expectedChannel: workspace.expectedChannel,
+    localDeviceId: deviceId,
+    localDeviceName: deviceName,
+    folders: workspace.lifecycle.settings.fileVaultFolders,
+    onPauseVaultWork: () async {
+      await workspace.flushAndCloseForShutdown();
+    },
+    onVaultFormatChanged: (_) async {
+      formatFlipped = true;
+    },
+    onResumeVaultWork: () async {
+      if (workspace.lifecycle.paths.hasVaultDirOverride) {
+        if (formatFlipped) {
+          workspace.showBanner('格式切换已完成，因数据文件夹由环境变量锁定，请重启 BLINK 以重新加载。');
+        }
+        return;
+      }
+      await workspace.switchVaultDirectory(vaultDir.path);
+      if (wasDefaultVault) {
+        workspace.lifecycle.updateCustomVaultPath(null);
+      }
+    },
+  );
+
+  try {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        final tokens = BlinkColorTokens.of(dialogContext);
+        final viewport = MediaQuery.sizeOf(dialogContext);
+        final maxWidth = viewport.width >= 900 ? 840.0 : viewport.width - 24;
+        final maxHeight = viewport.height * 0.88;
+        return Dialog(
+          key: const Key('migration_page_dialog'),
+          backgroundColor: tokens.canvas,
+          surfaceTintColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 20,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: tokens.borderHairline, width: 1),
+          ),
+          child: SizedBox(
+            width: maxWidth,
+            height: maxHeight,
+            child: BlinkMigrationPage(
+              controller: controller,
+              onClose: () => Navigator.of(dialogContext).pop(),
+            ),
+          ),
+        );
+      },
+    );
+  } finally {
+    controller.dispose();
+    onCompleted?.call();
+  }
+}
 
 /// Feishu-style Pane 2 category sidebar for Settings (`设置`).
 class BlinkSettingsSidebar extends StatelessWidget {
@@ -1183,6 +1269,10 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                 ),
             ],
           ),
+          if (!isMobilePlatform) ...<Widget>[
+            const SizedBox(height: 14),
+            _VaultMigrationEntryCard(workspace: workspace),
+          ],
           const SizedBox(height: 12),
           if (isMobilePlatform)
             Text(
@@ -1297,9 +1387,16 @@ class _FilesAndFoldersSettingsSection extends StatefulWidget {
 
 class _FilesAndFoldersSettingsSectionState
     extends State<_FilesAndFoldersSettingsSection> {
+  static const List<int> _cleanupDayOptions = <int>[7, 30, 90, 180, 365];
+
   late final TextEditingController _blinksController;
   late final TextEditingController _notesController;
   late final TextEditingController _attachmentsController;
+
+  HistoryStorageStats _historyStats = HistoryStorageStats.empty;
+  int _selectedCleanupDays = 30;
+  bool _cleaningHistory = false;
+  bool _generatingAgentsDoc = false;
 
   @override
   void initState() {
@@ -1310,6 +1407,13 @@ class _FilesAndFoldersSettingsSectionState
     _attachmentsController = TextEditingController(
       text: settings.attachmentsFolder,
     );
+    _refreshHistoryStats();
+  }
+
+  @override
+  void didUpdateWidget(covariant _FilesAndFoldersSettingsSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _refreshHistoryStats();
   }
 
   @override
@@ -1318,6 +1422,196 @@ class _FilesAndFoldersSettingsSectionState
     _notesController.dispose();
     _attachmentsController.dispose();
     super.dispose();
+  }
+
+  void _refreshHistoryStats() {
+    final fv = widget.workspace.fileVault;
+    final next = (fv != null && fv.isOpen)
+        ? VaultHistoryMaintenanceService.inspect(fv)
+        : HistoryStorageStats.empty;
+    if (mounted) {
+      setState(() => _historyStats = next);
+    } else {
+      _historyStats = next;
+    }
+  }
+
+  Future<void> _confirmAndCleanupHistory() async {
+    final fv = widget.workspace.fileVault;
+    if (fv == null || !fv.isOpen || _cleaningHistory) {
+      return;
+    }
+    final tokens = BlinkColorTokens.of(context);
+    final days = _selectedCleanupDays;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          key: const Key('history_cleanup_confirm_dialog'),
+          backgroundColor: tokens.canvas,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: tokens.borderHairline, width: 1),
+          ),
+          title: Text(
+            '确认清理早于 $days 天的历史版本？',
+            style: BlinkTypography.sectionHeading(tokens),
+          ),
+          content: Text(
+            '将删除早于 $days 天的历史版本记录并回收不再被引用的历史内容，同时始终保留每个文件的最新一条历史版本。当前磁盘上的所有笔记和文件不受影响。',
+            style: BlinkTypography.body(tokens, color: tokens.textSecondary),
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('history_cleanup_cancel_button'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('history_cleanup_confirm_button'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认清理'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    setState(() => _cleaningHistory = true);
+    try {
+      final result = await VaultHistoryMaintenanceService.cleanupOlderThanDays(
+        fv,
+        olderThanDays: days,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() => _historyStats = result.remainingStats);
+      if (result.deletedRevisions == 0) {
+        widget.workspace.showBanner('没有早于 $days 天的可清理历史版本（每个文件的最新版本已保留）。');
+      } else {
+        widget.workspace.showBanner(
+          '已清理 ${result.deletedRevisions} 条历史版本，释放 ${formatByteSize(result.reclaimedBytes)}。',
+        );
+      }
+    } catch (error) {
+      widget.workspace.showBanner('清理历史版本失败：$error', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _cleaningHistory = false);
+      }
+    }
+  }
+
+  Future<void> _confirmAndGenerateAgentsMd() async {
+    if (_generatingAgentsDoc) {
+      return;
+    }
+    final tokens = BlinkColorTokens.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          key: const Key('generate_agents_md_dialog'),
+          backgroundColor: tokens.canvas,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: tokens.borderHairline, width: 1),
+          ),
+          title: Text(
+            '确认生成给 AI 的说明文件（AGENTS.md）？',
+            style: BlinkTypography.sectionHeading(tokens),
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '将在数据文件夹根目录原子写入 AGENTS.md，仅包含当前配置的小记/笔记/附件路径约定、链接写法、#private 含义、勿改动 .blink/ 规则与整理提案建议，不包含任何用户笔记内容、标签统计或私密文件名。',
+                  style: BlinkTypography.body(
+                    tokens,
+                    color: tokens.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  key: const Key('generate_agents_md_privacy_warning'),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: tokens.statusWarnSubtle,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: tokens.statusWarn.withValues(alpha: 0.45),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        size: 16,
+                        color: tokens.statusWarn,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          VaultAgentsDocGenerator.privacyWarningMessage,
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.statusWarn,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              key: const Key('generate_agents_md_cancel_button'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('generate_agents_md_confirm_button'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('确认生成'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+
+    setState(() => _generatingAgentsDoc = true);
+    try {
+      await VaultAgentsDocGenerator.writeAtomically(
+        vaultDir: widget.workspace.effectiveVaultDir,
+        folders: widget.workspace.lifecycle.settings.fileVaultFolders,
+        fileVault: widget.workspace.fileVault,
+      );
+      if (widget.workspace.isFileNativeMode) {
+        await widget.workspace.fileWorkspace.refreshAll();
+      }
+      widget.workspace.showBanner('已在数据文件夹根目录生成 AGENTS.md。');
+      _refreshHistoryStats();
+    } catch (error) {
+      widget.workspace.showBanner('生成 AGENTS.md 失败：$error', isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _generatingAgentsDoc = false);
+      }
+    }
   }
 
   void _saveFolders() {
@@ -1342,6 +1636,7 @@ class _FilesAndFoldersSettingsSectionState
     final tokens = BlinkColorTokens.of(context);
     final lifecycle = widget.workspace.lifecycle;
     final settings = lifecycle.settings;
+    final isFileNative = widget.workspace.isFileNativeMode;
 
     return _FlatSettingsPanel(
       key: const Key('files_and_folders_settings_section'),
@@ -1460,6 +1755,296 @@ class _FilesAndFoldersSettingsSectionState
             onChanged: (value) {
               lifecycle.updateFileFolderSettings(showHiddenFiles: value);
             },
+          ),
+          const SizedBox(height: 14),
+          Divider(height: 1, color: tokens.borderHairline),
+          const SizedBox(height: 16),
+          Column(
+            key: const Key('settings_history_section'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text('历史版本占用与清理', style: BlinkTypography.controlLabel(tokens)),
+              const SizedBox(height: 4),
+              Text(
+                isFileNative
+                    ? '当前 .blink/history/ 占用 ${formatByteSize(_historyStats.totalBytes)}（共 ${_historyStats.revisionCount} 条历史记录，${_historyStats.blobCount} 个去重快照）。默认永久保留，可按需手动清理旧历史，清理时始终保留每个文件的最新历史版本。'
+                    : '升级为文件即正本数据文件夹后，此处将显示文本文件版本历史占用并提供手动清理。',
+                key: const Key('settings_history_usage_text'),
+                style: BlinkTypography.metaLabel(
+                  tokens,
+                  color: tokens.textSecondary,
+                ).copyWith(fontFeatures: BlinkTypography.tabularFigures),
+              ),
+              if (isFileNative) ...<Widget>[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    for (final days in _cleanupDayOptions)
+                      ChoiceChip(
+                        key: Key('settings_history_days_$days'),
+                        label: Text('$days 天'),
+                        selected: _selectedCleanupDays == days,
+                        showCheckmark: false,
+                        backgroundColor: tokens.canvas,
+                        selectedColor: tokens.accentSubtle,
+                        side: BorderSide(
+                          color: _selectedCleanupDays == days
+                              ? tokens.accentPrimary
+                              : tokens.borderHairline,
+                        ),
+                        labelStyle: BlinkTypography.metaLabel(
+                          tokens,
+                          color: _selectedCleanupDays == days
+                              ? tokens.accentPrimary
+                              : tokens.textSecondary,
+                        ),
+                        onSelected: (_) {
+                          setState(() => _selectedCleanupDays = days);
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    OutlinedButton.icon(
+                      key: const Key('settings_history_cleanup_button'),
+                      onPressed: _cleaningHistory
+                          ? null
+                          : () => unawaited(_confirmAndCleanupHistory()),
+                      icon: const Icon(
+                        Icons.cleaning_services_outlined,
+                        size: 16,
+                      ),
+                      label: Text('清理早于 $_selectedCleanupDays 天的历史'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _cleaningHistory ? null : _refreshHistoryStats,
+                      icon: const Icon(Icons.refresh_rounded, size: 15),
+                      label: const Text('刷新占用'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 18),
+          Divider(height: 1, color: tokens.borderHairline),
+          const SizedBox(height: 16),
+          Column(
+            key: const Key('settings_agents_md_section'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                '给外部 AI 的目录说明（AGENTS.md）',
+                style: BlinkTypography.controlLabel(tokens),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '在数据文件夹根目录生成 AGENTS.md，写明小记/笔记/附件路径约定、链接写法、#private 含义、勿改 .blink/ 与整理提案规范。生成前会再次确认隐私边界，文件本身绝不包含任何笔记内容、标签统计或私密文件名。',
+                style: BlinkTypography.metaLabel(
+                  tokens,
+                  color: tokens.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                key: const Key('settings_generate_agents_md_button'),
+                onPressed: _generatingAgentsDoc
+                    ? null
+                    : () => unawaited(_confirmAndGenerateAgentsMd()),
+                icon: const Icon(Icons.description_outlined, size: 16),
+                label: Text(
+                  _generatingAgentsDoc ? '正在生成…' : '生成给 AI 的说明文件（AGENTS.md）',
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Inspects current vault migration / 30-day rollback status and exposes a clean
+/// entry to `#71` [BlinkMigrationPage] inside Settings → 存储与备份.
+class _VaultMigrationEntryCard extends StatefulWidget {
+  const _VaultMigrationEntryCard({required this.workspace});
+
+  final BlinkWorkspaceController workspace;
+
+  @override
+  State<_VaultMigrationEntryCard> createState() =>
+      _VaultMigrationEntryCardState();
+}
+
+class _VaultMigrationEntryCardState extends State<_VaultMigrationEntryCard> {
+  VaultMigrationStatusSnapshot? _snapshot;
+  String? _inspectedPath;
+  VaultStorageFormat? _inspectedFormat;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refreshStatus());
+  }
+
+  @override
+  void didUpdateWidget(covariant _VaultMigrationEntryCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final currentPath = widget.workspace.effectiveVaultDir.path;
+    final currentFormat = widget.workspace.storageFormat;
+    if (currentPath != _inspectedPath || currentFormat != _inspectedFormat) {
+      unawaited(_refreshStatus());
+    }
+  }
+
+  Future<void> _refreshStatus() async {
+    final vaultDir = widget.workspace.effectiveVaultDir;
+    final format = widget.workspace.storageFormat;
+    _inspectedPath = vaultDir.path;
+    _inspectedFormat = format;
+
+    final phase = MigrationLogStore.probePhaseSync(vaultDir);
+    final hasLegacyDir = FileVaultLayout(vaultDir).legacyDir.existsSync();
+    if (phase == null && !hasLegacyDir) {
+      if (mounted && _snapshot != null) {
+        setState(() => _snapshot = null);
+      }
+      return;
+    }
+
+    final deviceId =
+        widget.workspace.fileVault?.deviceId ??
+        widget.workspace.vault?.localDeviceId ??
+        'unknown-device';
+    try {
+      final snap = await const VaultMigrationService().inspectStatus(
+        vaultDir: vaultDir,
+        expectedChannel: widget.workspace.expectedChannel,
+        localDeviceId: deviceId,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() => _snapshot = snap);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _snapshot = null);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+    final snap = _snapshot;
+    final requiresMigration = widget.workspace.requiresMigration;
+    final needsRecovery = snap?.needsRecovery == true;
+    final rollbackEligible = snap?.rollbackEligibility?.eligible == true;
+    final hasLegacyArchive = snap?.hasLegacyArchive == true;
+
+    if (!requiresMigration &&
+        !needsRecovery &&
+        !rollbackEligible &&
+        !hasLegacyArchive) {
+      return const SizedBox.shrink();
+    }
+
+    final String title;
+    final String description;
+    final String buttonLabel;
+    final Color accentColor;
+    final Color bgColor;
+
+    if (needsRecovery) {
+      title = '检测到未完成的格式迁移';
+      description = '上次数据文件夹格式迁移或回滚尚未完成，可立即按迁移日志安全恢复到一致状态。';
+      buttonLabel = '立即恢复迁移';
+      accentColor = tokens.statusWarn;
+      bgColor = tokens.statusWarnSubtle;
+    } else if (requiresMigration) {
+      title = '数据文件夹格式升级（format 1 → format 2）';
+      description =
+          '将旧版数据库目录一次性升级为可见的 Markdown 与文件夹目录。默认先只读演练并完整备份，30 天内支持恢复到迁移前。';
+      buttonLabel = '打开格式迁移';
+      accentColor = tokens.accentPrimary;
+      bgColor = tokens.accentSubtle;
+    } else if (rollbackEligible) {
+      final remainingDays =
+          snap?.rollbackEligibility?.remainingWindow?.inDays ?? 0;
+      title = '迁移 30 天回滚窗口与旧档管理';
+      description =
+          '当前仍处于迁移后 30 天回滚窗口内（约剩余 $remainingDays 天），可无损恢复到迁移前或手动清理迁移旧档。';
+      buttonLabel = '回滚与旧档管理';
+      accentColor = tokens.accentPrimary;
+      bgColor = tokens.sidebar;
+    } else {
+      final archiveBytes = snap?.legacyArchiveBytes ?? 0;
+      title = '迁移旧档清理（.blink/legacy/）';
+      description =
+          '检测到迁移旧档占用约 ${formatByteSize(archiveBytes)}，确认不再需要后可在迁移页手动清理。';
+      buttonLabel = '管理迁移旧档';
+      accentColor = tokens.textSecondary;
+      bgColor = tokens.sidebar;
+    }
+
+    return Container(
+      key: const Key('settings_migration_entry_card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: (requiresMigration || needsRecovery)
+              ? accentColor.withValues(alpha: 0.45)
+              : tokens.borderHairline,
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: <Widget>[
+          Icon(
+            needsRecovery
+                ? Icons.restore_rounded
+                : Icons.drive_file_move_outlined,
+            size: 18,
+            color: accentColor,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(title, style: BlinkTypography.controlLabel(tokens)),
+                const SizedBox(height: 2),
+                Text(
+                  description,
+                  style: BlinkTypography.metaLabel(
+                    tokens,
+                    color: tokens.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          FilledButton(
+            key: const Key('settings_open_migration_button'),
+            onPressed: () => unawaited(
+              showBlinkMigrationDialog(
+                context: context,
+                workspace: widget.workspace,
+                onCompleted: () => unawaited(_refreshStatus()),
+              ),
+            ),
+            child: Text(buttonLabel),
           ),
         ],
       ),
