@@ -18,6 +18,7 @@ import 'package:blink_client/ui/file_explorer_sidebar.dart';
 import 'package:blink_client/ui/file_mode_views.dart';
 import 'package:blink_client/ui/files_page.dart';
 import 'package:blink_client/ui/memos_page.dart';
+import 'package:blink_client/ui/mobile_files_page.dart';
 import 'package:blink_client/ui/notes_page.dart';
 import 'package:blink_client/ui/quick_capture_overlay.dart';
 import 'package:blink_client/ui/search_modal.dart';
@@ -30,7 +31,8 @@ import 'package:blink_client/ui/tasks_page.dart';
 /// - `>= 1280px`: `60px` icon rail + collapsible `260px` resource sidebar + main panel
 /// - `960..1279px`: `60px` icon rail + collapsible `232px` resource sidebar + main panel
 /// - `600..959px`: `52px` icon rail + contextual sidebar drawer + main panel
-/// - `< 600px`: minimal `52px` 4-tab bottom nav (`小记`/`笔记`/`待办`/`设置`) + drawer
+/// - `< 600px`: minimal `52px` 4-tab bottom nav (`小记`/`文件`/`待办`/`设置`;
+///   legacy format 1 keeps `笔记`) + drawer
 class BlinkWorkspaceShell extends StatefulWidget {
   const BlinkWorkspaceShell({required this.workspace, super.key});
 
@@ -962,14 +964,16 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
 
   Widget _buildMobileBottomBar(BlinkColorTokens tokens) {
     final active = widget.workspace.destination;
+    final useFileExplorerTab = !widget.workspace.isLegacyFormat1;
 
     Widget tab({
       required Key itemKey,
       required BlinkNavDestination destination,
       required IconData icon,
       required String label,
+      bool? selectedOverride,
     }) {
-      final selected = active == destination;
+      final selected = selectedOverride ?? (active == destination);
       final color = selected ? tokens.accentPrimary : tokens.textSecondary;
       return Expanded(
         child: InkWell(
@@ -1018,12 +1022,23 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
               icon: Icons.bolt_rounded,
               label: '小记',
             ),
-            tab(
-              itemKey: const Key('nav_notes'),
-              destination: BlinkNavDestination.notes,
-              icon: Icons.description_outlined,
-              label: '笔记',
-            ),
+            if (useFileExplorerTab)
+              tab(
+                itemKey: const Key('nav_explorer'),
+                destination: BlinkNavDestination.explorer,
+                icon: Icons.folder_outlined,
+                label: '文件',
+                selectedOverride:
+                    active == BlinkNavDestination.explorer ||
+                    active == BlinkNavDestination.notes,
+              )
+            else
+              tab(
+                itemKey: const Key('nav_notes'),
+                destination: BlinkNavDestination.notes,
+                icon: Icons.description_outlined,
+                label: '笔记',
+              ),
             tab(
               itemKey: const Key('nav_tasks'),
               destination: BlinkNavDestination.tasks,
@@ -1065,6 +1080,12 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             showExpandSidebarButton: showExpandSidebarButton,
           );
         }
+        if (isMobile) {
+          return BlinkMobileFilesPage(
+            workspace: widget.workspace,
+            onOpenSearch: openSearch,
+          );
+        }
         return BlinkFileTabWorkbench(
           workspace: widget.workspace,
           onExpandSidebar: expandSidebar,
@@ -1095,6 +1116,12 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         );
       case BlinkNavDestination.notes:
         if (isFileNative) {
+          if (isMobile) {
+            return BlinkMobileFilesPage(
+              workspace: widget.workspace,
+              onOpenSearch: openSearch,
+            );
+          }
           return BlinkFileTabWorkbench(
             workspace: widget.workspace,
             onExpandSidebar: expandSidebar,
