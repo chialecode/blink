@@ -10,12 +10,14 @@ import '../files/file_hashing.dart';
 import '../files/file_vault.dart';
 import '../files/file_vault_derivation_models.dart';
 import '../files/file_vault_models.dart';
+import '../files/path_rules.dart' as rules;
 import '../models/blink_models.dart';
 import '../storage/blob_store.dart';
 import '../sync/file_sync_engine.dart';
 import '../sync/file_sync_models.dart';
 import '../sync/file_sync_path_mapper.dart';
 import '../sync/sync_models.dart';
+import '../utils/atomic_io.dart';
 import 'migration_mapper.dart';
 import 'migration_models.dart';
 
@@ -150,17 +152,24 @@ final class LegacyOutboxConverter {
     var conflictsCreated = 0;
     var skipped = 0;
 
-    // Track current active paths + legacy entry -> relPath mapping for link rewrites.
+    // Track current active paths + legacy entry -> relPath mapping for link rewrites,
+    // blob SHA -> (relPath, fileId) for privacy upgrade (`INV-03`), and in-session
+    // expected SHA per `legacy_entry_id` so sequential offline ops from the same
+    // device advance cleanly without self-conflict or self-swallowed deletes.
     final activeEntryRelByLegacyId = <String, String>{};
     final blobRelBySha = <String, String>{};
+    final blobFileIdBySha = <String, String>{};
     final takenKeys = <String>{};
+    final sessionExpectedShaByLegacyId = <String, String>{};
     for (final rec in targetVault.index.activeUnder('')) {
       takenKeys.add(rec.canonicalKey);
       if (rec.legacyEntryId != null && rec.legacyEntryId!.isNotEmpty) {
         activeEntryRelByLegacyId[rec.legacyEntryId!] = rec.relPath;
       }
       if (!rec.kind.isTextual && rec.contentSha256 != null) {
-        blobRelBySha[rec.contentSha256!.toLowerCase()] = rec.relPath;
+        final sha = rec.contentSha256!.toLowerCase();
+        blobRelBySha[sha] = rec.relPath;
+        blobFileIdBySha[sha] = rec.fileId;
       }
     }
 
@@ -178,6 +187,8 @@ final class LegacyOutboxConverter {
           takenKeys: takenKeys,
           activeEntryRelByLegacyId: activeEntryRelByLegacyId,
           blobRelBySha: blobRelBySha,
+          blobFileIdBySha: blobFileIdBySha,
+          sessionExpectedShaByLegacyId: sessionExpectedShaByLegacyId,
         );
         converted.add(res.item);
         filePuts += res.filePuts;
@@ -243,6 +254,8 @@ final class LegacyOutboxConverter {
     required Set<String> takenKeys,
     required Map<String, String> activeEntryRelByLegacyId,
     required Map<String, String> blobRelBySha,
+    required Map<String, String> blobFileIdBySha,
+    required Map<String, String> sessionExpectedShaByLegacyId,
   }) async {
     final entryId = op.entityId;
     final match = targetSyncEngine.findByLegacyEntryId(entryId);
@@ -267,12 +280,16 @@ final class LegacyOutboxConverter {
           skipped: true,
         );
       }
-      final currentSha = match.file.contentSha256;
-      final migBaseSha = match.migrationBaseSha256;
-      if (migBaseSha != null &&
-          currentSha != null &&
-          currentSha != migBaseSha) {
-        // Remote/target file was edited after migration -> edit beats delete!
+      final diskFile = targetVault.layout.fileOf(match.file.osRelPath);
+      final currentSha = await diskFile.exists()
+          ? sha256OfFileSync(diskFile)
+          : match.file.contentSha256;
+      final expectedBaseSha =
+          sessionExpectedShaByLegacyId[entryId] ?? match.migrationBaseSha256;
+      if (expectedBaseSha == null ||
+          (currentSha != null && currentSha != expectedBaseSha)) {
+        // Unknown baseline or remote/target file was edited after migration ->
+        // edit beats delete!
         return (
           item: ConvertedLegacyOp(
             legacyClientOpId: op.clientOpId,
@@ -293,6 +310,9 @@ final class LegacyOutboxConverter {
         match.file.fileId,
         opOrigin: 'migration',
       );
+      sessionExpectedShaByLegacyId.remove(entryId);
+      activeEntryRelByLegacyId.remove(entryId);
+      takenKeys.remove(match.file.canonicalKey);
       return (
         item: ConvertedLegacyOp(
           legacyClientOpId: op.clientOpId,
@@ -349,60 +369,123 @@ final class LegacyOutboxConverter {
         ? PrivacyLevel.private
         : PrivacyLevel.normal;
 
-    // Materialize any offline blobs referenced by this entry that aren't yet in targetVault.
+    // Ensure every referenced blob is materialized AND upgraded to `private
+    // (referenced)` whenever referenced by a private offline entry (`INV-03`).
     var extraBlobPuts = 0;
     final referencedBlobs = <String>{
       if (audioSha != null && isValidBlobSha256(audioSha)) audioSha,
       ...imageShas,
       ...MigrationMapper.extractInlineBlobShas(rawBodyMd),
     };
-    if (legacyBlobsDir != null) {
-      for (final sha in referencedBlobs) {
-        if (blobRelBySha.containsKey(sha)) {
-          continue;
+    for (final sha in referencedBlobs) {
+      final existingBlobFileId = blobFileIdBySha[sha];
+      if (existingBlobFileId != null) {
+        if (effectivePrivacy == PrivacyLevel.private) {
+          final currentBlobPrivacy = targetSyncEngine.getFilePrivacy(
+            existingBlobFileId,
+          );
+          if (currentBlobPrivacy.level != PrivacyLevel.private) {
+            targetVault.writeTransaction<void>((db) {
+              db.execute(
+                "UPDATE outbox_ops SET privacy_level = 'private' "
+                "WHERE entity_id = ? AND status = 'pending'",
+                <Object?>[existingBlobFileId],
+              );
+              db.execute(
+                "UPDATE sync_oplog SET privacy_level = 'private' "
+                'WHERE entity_id = ?',
+                <Object?>[existingBlobFileId],
+              );
+            });
+            await targetSyncEngine.recordFilePut(
+              existingBlobFileId,
+              opOrigin: 'migration',
+              explicitPrivacy: PrivacyLevel.private,
+              explicitPrivacySource: FilePrivacySource.referenced,
+            );
+            extraBlobPuts++;
+          }
         }
-        final srcBlobFile = File(
-          p.join(
-            legacyBlobsDir.path,
-            sha.substring(0, 2),
-            sha.substring(2, 4),
-            sha,
-          ),
-        );
-        if (!await srcBlobFile.exists()) {
-          continue;
-        }
-        final bytes = await srcBlobFile.readAsBytes();
-        if (sha256OfBytes(bytes) != sha) {
-          continue;
-        }
-        final mime = legacyBlobMimeBySha[sha] ?? 'application/octet-stream';
-        final alloc = MigrationMapper.allocateAttachmentPath(
-          sha256: sha,
-          mimeType: mime,
-          createdAtUtc: createdAtUtc,
-          tzOffsetMinutes: tzOffsetMinutes,
-          folders: folders,
-          takenCanonicalKeys: takenKeys,
-        );
-        await targetSyncEngine.writeAndRecordFile(
-          osRelPath: alloc.relPath,
-          bytes: bytes,
-          createdAt: createdAtOffset,
-          privacyLevel: effectivePrivacy,
-          privacySource: effectivePrivacy == PrivacyLevel.private
-              ? FilePrivacySource.referenced
-              : null,
-          origin: RevisionOrigin.migration,
-        );
-        blobRelBySha[sha] = alloc.relPath;
-        extraBlobPuts++;
+        continue;
       }
+      if (legacyBlobsDir == null) {
+        continue;
+      }
+      final srcBlobFile = File(
+        p.join(
+          legacyBlobsDir.path,
+          sha.substring(0, 2),
+          sha.substring(2, 4),
+          sha,
+        ),
+      );
+      if (!await srcBlobFile.exists()) {
+        continue;
+      }
+      final bytes = await srcBlobFile.readAsBytes();
+      if (sha256OfBytes(bytes) != sha) {
+        continue;
+      }
+      final mime = legacyBlobMimeBySha[sha] ?? 'application/octet-stream';
+      final alloc = MigrationMapper.allocateAttachmentPath(
+        sha256: sha,
+        mimeType: mime,
+        createdAtUtc: createdAtUtc,
+        tzOffsetMinutes: tzOffsetMinutes,
+        folders: folders,
+        takenCanonicalKeys: takenKeys,
+      );
+      final writtenBlob = await targetSyncEngine.writeAndRecordFile(
+        osRelPath: alloc.relPath,
+        bytes: bytes,
+        createdAt: createdAtOffset,
+        privacyLevel: effectivePrivacy,
+        privacySource: effectivePrivacy == PrivacyLevel.private
+            ? FilePrivacySource.referenced
+            : null,
+        origin: RevisionOrigin.migration,
+      );
+      blobRelBySha[sha] = writtenBlob.file.relPath;
+      blobFileIdBySha[sha] = writtenBlob.file.fileId;
+      takenKeys.add(writtenBlob.file.canonicalKey);
+      extraBlobPuts++;
     }
 
-    // Determine target path: existing migrated file or newly allocated path.
+    // Determine target path: existing migrated file (deduping on resurrect if
+    // another active file now occupies the original path) or newly allocated path.
     final String targetRelPath;
-    if (match != null) {
+    if (match != null && match.file.isDeleted) {
+      final desiredRel = match.file.relPath;
+      final desiredOccupied =
+          targetVault.index
+              .activeByCanonicalKeyOf(
+                desiredRel,
+                excludeFileId: match.file.fileId,
+              )
+              .isNotEmpty ||
+          await targetVault.layout.fileOf(desiredRel).exists();
+      if (!desiredOccupied) {
+        targetRelPath = desiredRel;
+      } else {
+        final dir = p.posix.dirname(desiredRel);
+        final baseName = p.posix.basename(desiredRel);
+        final freeName = rules.dedupeName(baseName, (candidate) {
+          final candRel = dir == '.' || dir.isEmpty
+              ? candidate
+              : '$dir/$candidate';
+          final candKey = rules.canonicalKey(rules.toLogicalRelPath(candRel));
+          return takenKeys.contains(candKey) ||
+              targetVault.index
+                  .activeByCanonicalKeyOf(
+                    candRel,
+                    excludeFileId: match.file.fileId,
+                  )
+                  .isNotEmpty ||
+              targetVault.layout.fileOf(candRel).existsSync();
+        });
+        targetRelPath = dir == '.' || dir.isEmpty ? freeName : '$dir/$freeName';
+      }
+    } else if (match != null) {
       targetRelPath = match.file.relPath;
     } else if (entryKind == EntryKind.diary) {
       targetRelPath = MigrationMapper.allocateDiaryPath(
@@ -449,6 +532,8 @@ final class LegacyOutboxConverter {
         legacyEntryId: entryId,
       );
       activeEntryRelByLegacyId[entryId] = written.file.relPath;
+      takenKeys.add(written.file.canonicalKey);
+      sessionExpectedShaByLegacyId[entryId] = newSha;
       return (
         item: ConvertedLegacyOp(
           legacyClientOpId: op.clientOpId,
@@ -467,20 +552,55 @@ final class LegacyOutboxConverter {
       );
     }
 
-    // Case B: Target file was deleted on format 2 -> edit beats delete, resurrect!
+    // Case B: Target file was deleted on format 2 -> edit beats delete: revive
+    // the original `file_id` (preserving history & avoiding duplicate
+    // `legacy_entry_id` rows) at a collision-free path.
     if (match.file.isDeleted) {
-      final written = await targetSyncEngine.writeAndRecordFile(
-        osRelPath: match.file.osRelPath,
+      final restoreDiskFile = await _writeBytesWithEcho(
+        targetVault,
+        osRelPath: targetRelPath,
         bytes: newBytes,
-        createdAt: match.file.createdAt,
-        privacyLevel: effectivePrivacy,
-        privacySource: effectivePrivacy == PrivacyLevel.private
+        sha256: newSha,
+      );
+      final mtimeMs = restoreDiskFile
+          .statSync()
+          .modified
+          .toUtc()
+          .millisecondsSinceEpoch;
+      targetVault.index.restore(match.file.fileId, targetRelPath);
+      targetVault.index.updateContent(
+        match.file.fileId,
+        byteSize: newBytes.length,
+        mtimeMs: mtimeMs,
+        contentSha256: newSha,
+      );
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      targetVault.writeTransaction<void>((db) {
+        db.execute(
+          'UPDATE trash_items SET restored_at = ? '
+          'WHERE file_id = ? AND restored_at IS NULL AND purged_at IS NULL',
+          <Object?>[nowIso, match.file.fileId],
+        );
+      });
+      await targetVault.history.recordTextVersion(
+        fileId: match.file.fileId,
+        bytes: newBytes,
+        origin: RevisionOrigin.migration,
+        sha256: newSha,
+      );
+      final revivedOp = await targetSyncEngine.recordFilePut(
+        match.file.fileId,
+        opOrigin: 'migration',
+        explicitPrivacy: effectivePrivacy,
+        explicitPrivacySource: effectivePrivacy == PrivacyLevel.private
             ? FilePrivacySource.tag
             : null,
-        origin: RevisionOrigin.migration,
-        legacyEntryId: entryId,
+        knownBytes: newBytes,
       );
-      activeEntryRelByLegacyId[entryId] = written.file.relPath;
+      final revivedRecord = targetVault.index.byId(match.file.fileId)!;
+      activeEntryRelByLegacyId[entryId] = revivedRecord.relPath;
+      takenKeys.add(revivedRecord.canonicalKey);
+      sessionExpectedShaByLegacyId[entryId] = newSha;
       return (
         item: ConvertedLegacyOp(
           legacyClientOpId: op.clientOpId,
@@ -488,9 +608,9 @@ final class LegacyOutboxConverter {
           legacyEntityId: entryId,
           legacyOpType: opType,
           outcome: 'resurrected',
-          targetFileId: written.file.fileId,
-          targetRelPath: written.file.relPath,
-          emittedOp: written.op,
+          targetFileId: revivedRecord.fileId,
+          targetRelPath: revivedRecord.relPath,
+          emittedOp: revivedOp,
         ),
         filePuts: 1 + extraBlobPuts,
         fileDeletes: 0,
@@ -504,10 +624,22 @@ final class LegacyOutboxConverter {
     final currentSha = await diskFile.exists()
         ? sha256OfFileSync(diskFile)
         : match.file.contentSha256;
-    final migBaseSha = match.migrationBaseSha256;
+    final expectedBaseSha =
+        sessionExpectedShaByLegacyId[entryId] ?? match.migrationBaseSha256;
 
-    // Case C: Content already identical -> no-op.
+    // Case C: Content already identical -> no-op (still latch privacy if upgraded).
     if (currentSha == newSha) {
+      SyncOpEnvelope? privacyOp;
+      if (effectivePrivacy == PrivacyLevel.private &&
+          existingPrivacy != PrivacyLevel.private) {
+        privacyOp = await targetSyncEngine.recordFilePut(
+          match.file.fileId,
+          opOrigin: 'migration',
+          explicitPrivacy: PrivacyLevel.private,
+          explicitPrivacySource: FilePrivacySource.tag,
+          knownBytes: newBytes,
+        );
+      }
       return (
         item: ConvertedLegacyOp(
           legacyClientOpId: op.clientOpId,
@@ -517,16 +649,19 @@ final class LegacyOutboxConverter {
           outcome: 'noop_unchanged',
           targetFileId: match.file.fileId,
           targetRelPath: match.file.relPath,
+          emittedOp: privacyOp,
         ),
-        filePuts: extraBlobPuts,
+        filePuts: (privacyOp != null ? 1 : 0) + extraBlobPuts,
         fileDeletes: 0,
         conflictsCreated: 0,
         skipped: false,
       );
     }
 
-    // Case D: Remote/target file has NOT diverged since migration -> fast-forward update!
-    if (migBaseSha == null || currentSha == migBaseSha) {
+    // Case D: Target file has a known baseline matching its current disk hash ->
+    // fast-forward update without overwriting remote edits!
+    // Never fast-forward when `expectedBaseSha == null` (fall through to Case E).
+    if (expectedBaseSha != null && currentSha == expectedBaseSha) {
       final written = await targetSyncEngine.writeAndRecordFile(
         osRelPath: match.file.osRelPath,
         bytes: newBytes,
@@ -537,8 +672,9 @@ final class LegacyOutboxConverter {
             : null,
         origin: RevisionOrigin.migration,
         legacyEntryId: entryId,
-        migrationBaseSha256: migBaseSha,
+        migrationBaseSha256: match.migrationBaseSha256,
       );
+      sessionExpectedShaByLegacyId[entryId] = newSha;
       return (
         item: ConvertedLegacyOp(
           legacyClientOpId: op.clientOpId,
@@ -557,45 +693,153 @@ final class LegacyOutboxConverter {
       );
     }
 
-    // Case E: Target file WAS edited after migration -> preserve offline edit as
-    // sibling conflict copy + open `sync_conflicts` record (`SPK-FV-05` §6.6).
-    final conflictRel = MigrationMapper.allocateConflictCopyPath(
-      mainRelPath: match.file.relPath,
-      remoteDeviceName: offlineDeviceName,
-      conflictCreatedAtUtc: op.createdAtUtc,
-      tzOffsetMinutes: tzOffsetMinutes,
-      takenCanonicalKeys: takenKeys,
-    ).relPath;
+    // Case E: Target file WAS edited after migration (or baseline is unknown) ->
+    // preserve offline edit as sibling conflict copy with deterministic
+    // `conflictCopyFileId` + open `sync_conflicts` record (`SPK-FV-05` §6.6,
+    // `docs/design/file-vault.md` §9).
     final conflictCopyFileId = FileSyncPathMapper.deriveConflictCopyFileId(
       op.clientOpId,
     );
-
-    // Pre-insert the deterministic conflict copy `file_id` via writer + index.
-    final writtenCopy = await targetVault.writer.writeBytes(
-      conflictRel,
-      newBytes,
-      origin: RevisionOrigin.migration,
-      createdAt: createdAtOffset,
-    );
-    final actualCopyFileId = writtenCopy.fileId!;
-    final copyOp = await targetSyncEngine.recordFilePut(
-      actualCopyFileId,
-      opOrigin: 'migration',
-      explicitPrivacy: effectivePrivacy,
-      explicitPrivacySource: effectivePrivacy == PrivacyLevel.private
-          ? FilePrivacySource.tag
-          : null,
-      knownBytes: newBytes,
-    );
-
-    final mainBody = await diskFile.exists()
-        ? await diskFile.readAsString()
-        : '';
     final conflictId = FileSyncPathMapper.deriveConflictRecordId(
       match.file.fileId,
       conflictCopyFileId,
     );
-    targetVault.writeTransaction<void>((db) {
+
+    final existingCopy = targetVault.index.byId(conflictCopyFileId);
+    if (existingCopy != null && existingCopy.isDeleted) {
+      // Deterministic conflict copy for this `clientOpId` was already created
+      // and subsequently resolved/deleted -> idempotent no-op.
+      return (
+        item: ConvertedLegacyOp(
+          legacyClientOpId: op.clientOpId,
+          legacyEntityType: op.entityType,
+          legacyEntityId: entryId,
+          legacyOpType: opType,
+          outcome: 'noop_unchanged',
+          targetFileId: match.file.fileId,
+          targetRelPath: match.file.relPath,
+          conflictCopyFileId: conflictCopyFileId,
+          conflictCopyRelPath: existingCopy.relPath,
+        ),
+        filePuts: extraBlobPuts,
+        fileDeletes: 0,
+        conflictsCreated: 0,
+        skipped: true,
+      );
+    }
+
+    final String conflictRel;
+    SyncOpEnvelope? copyOp;
+    if (existingCopy != null) {
+      conflictRel = existingCopy.relPath;
+      final copyDiskFile = targetVault.layout.fileOf(existingCopy.osRelPath);
+      final existingCopySha = await copyDiskFile.exists()
+          ? sha256OfFileSync(copyDiskFile)
+          : existingCopy.contentSha256;
+      final existingCopyPrivacy = targetSyncEngine
+          .getFilePrivacy(conflictCopyFileId)
+          .level;
+      if (existingCopySha != newSha) {
+        final writtenCopyDisk = await _writeBytesWithEcho(
+          targetVault,
+          osRelPath: existingCopy.osRelPath,
+          bytes: newBytes,
+          sha256: newSha,
+        );
+        final mtimeMs = writtenCopyDisk
+            .statSync()
+            .modified
+            .toUtc()
+            .millisecondsSinceEpoch;
+        targetVault.index.updateContent(
+          conflictCopyFileId,
+          byteSize: newBytes.length,
+          mtimeMs: mtimeMs,
+          contentSha256: newSha,
+        );
+        await targetVault.history.recordTextVersion(
+          fileId: conflictCopyFileId,
+          bytes: newBytes,
+          origin: RevisionOrigin.migration,
+          sha256: newSha,
+        );
+        copyOp = await targetSyncEngine.recordFilePut(
+          conflictCopyFileId,
+          opOrigin: 'migration',
+          explicitPrivacy: effectivePrivacy,
+          explicitPrivacySource: effectivePrivacy == PrivacyLevel.private
+              ? FilePrivacySource.tag
+              : null,
+          knownBytes: newBytes,
+        );
+      } else if (effectivePrivacy == PrivacyLevel.private &&
+          existingCopyPrivacy != PrivacyLevel.private) {
+        copyOp = await targetSyncEngine.recordFilePut(
+          conflictCopyFileId,
+          opOrigin: 'migration',
+          explicitPrivacy: PrivacyLevel.private,
+          explicitPrivacySource: FilePrivacySource.tag,
+          knownBytes: newBytes,
+        );
+      }
+    } else {
+      conflictRel = MigrationMapper.allocateConflictCopyPath(
+        mainRelPath: match.file.relPath,
+        remoteDeviceName: offlineDeviceName,
+        conflictCreatedAtUtc: op.createdAtUtc,
+        tzOffsetMinutes: tzOffsetMinutes,
+        takenCanonicalKeys: takenKeys,
+      ).relPath;
+      final copyDiskFile = await _writeBytesWithEcho(
+        targetVault,
+        osRelPath: conflictRel,
+        bytes: newBytes,
+        sha256: newSha,
+      );
+      final mtimeMs = copyDiskFile
+          .statSync()
+          .modified
+          .toUtc()
+          .millisecondsSinceEpoch;
+      final copyRecord = targetVault.index.insert(
+        NewVaultFile(
+          fileId: conflictCopyFileId,
+          osRelPath: conflictRel,
+          byteSize: newBytes.length,
+          mtimeMs: mtimeMs,
+          contentSha256: newSha,
+          createdAt: createdAtOffset,
+        ),
+      );
+      takenKeys.add(copyRecord.canonicalKey);
+      await targetVault.history.recordTextVersion(
+        fileId: conflictCopyFileId,
+        bytes: newBytes,
+        origin: RevisionOrigin.migration,
+        sha256: newSha,
+      );
+      copyOp = await targetSyncEngine.recordFilePut(
+        conflictCopyFileId,
+        opOrigin: 'migration',
+        explicitPrivacy: effectivePrivacy,
+        explicitPrivacySource: effectivePrivacy == PrivacyLevel.private
+            ? FilePrivacySource.tag
+            : null,
+        knownBytes: newBytes,
+      );
+    }
+
+    final mainBody = await diskFile.exists()
+        ? await diskFile.readAsString()
+        : '';
+    final insertedConflict = targetVault.writeTransaction<bool>((db) {
+      final before = db.select(
+        'SELECT 1 FROM sync_conflicts WHERE id = ? LIMIT 1',
+        <Object?>[conflictId],
+      );
+      if (before.isNotEmpty) {
+        return false;
+      }
       db.execute(
         'INSERT OR IGNORE INTO sync_conflicts '
         '(id, entity_type, entity_id, local_copy_id, remote_device_id, '
@@ -606,7 +850,7 @@ final class LegacyOutboxConverter {
           conflictId,
           FileSyncEntityTypes.vaultFile,
           match.file.fileId,
-          actualCopyFileId,
+          conflictCopyFileId,
           op.deviceId,
           offlineDeviceName,
           op.hlcTs,
@@ -615,6 +859,7 @@ final class LegacyOutboxConverter {
           op.createdAtUtc.toUtc().toIso8601String(),
         ],
       );
+      return true;
     });
 
     return (
@@ -626,15 +871,38 @@ final class LegacyOutboxConverter {
         outcome: 'conflict_copy_created',
         targetFileId: match.file.fileId,
         targetRelPath: match.file.relPath,
-        conflictCopyFileId: actualCopyFileId,
+        conflictCopyFileId: conflictCopyFileId,
         conflictCopyRelPath: conflictRel,
         emittedOp: copyOp,
       ),
-      filePuts: 1 + extraBlobPuts,
+      filePuts: (copyOp != null ? 1 : 0) + extraBlobPuts,
       fileDeletes: 0,
-      conflictsCreated: 1,
+      conflictsCreated: insertedConflict ? 1 : 0,
       skipped: false,
     );
+  }
+
+  Future<File> _writeBytesWithEcho(
+    FileVault targetVault, {
+    required String osRelPath,
+    required Uint8List bytes,
+    required String sha256,
+  }) async {
+    final targetFile = targetVault.layout.fileOf(osRelPath);
+    final ticket = targetVault.echo.beginSelfWrite(
+      osRelPath,
+      sha256,
+      expectedByteSize: bytes.length,
+    );
+    try {
+      await targetFile.parent.create(recursive: true);
+      await writeBytesAtomically(targetFile, bytes);
+      targetVault.echo.commitSelfWrite(ticket);
+      return targetFile;
+    } catch (_) {
+      targetVault.echo.abortSelfWrite(ticket);
+      rethrow;
+    }
   }
 
   Future<({ConvertedLegacyOp item, bool emittedTaskPlan})> _convertRawTaskOp({

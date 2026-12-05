@@ -290,38 +290,32 @@ final class VaultMigrationService {
       layout,
       expectedChannel: config.expectedChannel,
     );
-    if (await _hasNestedVaultAncestor(layout)) {
+
+    // Unconditional read-only preflight before opening or mutating source DB
+    // (`INV-06` nested vault check, Blob SHA-256 verification, and optional
+    // disk-space check): any blocking error exits with zero disk writes.
+    final preview = await dryRun(config);
+    if (!preview.canProceed) {
+      final blocking = preview.blockingIssues;
+      final firstBlocker = blocking.first;
+      final errorCode = switch (firstBlocker.code) {
+        MigrationDiagnosticCodes.storageFull => BlinkErrorCode.storageFull,
+        MigrationDiagnosticCodes.nestedVaultConflict =>
+          BlinkErrorCode.invalidArgument,
+        _ => BlinkErrorCode.ioError,
+      };
       throw BlinkException(
-        code: BlinkErrorCode.invalidArgument,
-        message: 'Vault folder lies inside another BLINK vault',
-        diagnostics: const <BlinkDiagnostic>[
-          BlinkDiagnostic(
-            code: MigrationDiagnosticCodes.nestedVaultConflict,
-            message: 'ancestor folder contains vault.json',
-          ),
+        code: errorCode,
+        message: firstBlocker.message,
+        diagnostics: <BlinkDiagnostic>[
+          for (final blocker in blocking)
+            BlinkDiagnostic(
+              code: blocker.code,
+              message: blocker.message,
+              path: blocker.subjectPath,
+            ),
         ],
       );
-    }
-
-    // Preflight disk-space check (using dry-run read-only estimate when provider exists).
-    if (config.availableDiskBytesProvider != null) {
-      final preview = await dryRun(config);
-      if (!preview.canProceed) {
-        final firstBlocker = preview.blockingIssues.first;
-        throw BlinkException(
-          code: firstBlocker.code == MigrationDiagnosticCodes.storageFull
-              ? BlinkErrorCode.storageFull
-              : BlinkErrorCode.ioError,
-          message: firstBlocker.message,
-          diagnostics: <BlinkDiagnostic>[
-            BlinkDiagnostic(
-              code: firstBlocker.code,
-              message: firstBlocker.message,
-              path: firstBlocker.subjectPath,
-            ),
-          ],
-        );
-      }
     }
 
     // -------------------------------------------------------------------------
@@ -361,7 +355,14 @@ final class VaultMigrationService {
         sourceDb,
         nowUtc: startUtc,
         deviceId: deviceId,
+        recordSyncOps: true,
       );
+      if (draftSummary.flushedCount > 0) {
+        // Keep format 1 `index/fts.db` strictly in sync with flushed drafts
+        // (`INV-03`) in case `building` aborts (`C-01`) or a zero-delta 30-day
+        // rollback restores format 1 directly.
+        await _rebuildFormat1FtsIndex(layout.root, sourceDb);
+      }
 
       latestOplogSeq = _readMaxOplogSeq(sourceDb);
 
@@ -1950,11 +1951,15 @@ final class VaultMigrationService {
     }
 
     // 4. Restore format 1 directories from `.blink/legacy/` (and Android settings/run).
+    //    `restore_db` is marked `optional: true` so a vault missing `.blink/legacy/db`
+    //    but holding a SHA-256-verified `VACUUM INTO` snapshot falls through cleanly
+    //    to `_ensureRestoredFormat1DbHealthy()` instead of stalling `rolling_back`.
     push(
       'restore_db',
       RollbackOpKind.restoreDir,
       src: '.blink/legacy/db',
       dst: 'db',
+      optional: true,
     );
     push(
       'restore_index',
@@ -2118,7 +2123,7 @@ final class VaultMigrationService {
         case RollbackOpKind.pruneEmptyDir:
           final dir = _resolveVaultDir(vaultDir, op.src!);
           if (await dir.exists()) {
-            final entries = dir.listSync(followLinks: false);
+            final entries = _listDirSyncSafe(dir);
             if (entries.isEmpty) {
               await dir.delete();
             }
@@ -2341,37 +2346,79 @@ final class VaultMigrationService {
     MigrationLog log,
   ) async {
     final dbFile = File(p.join(vaultDir.path, 'db', 'blink.db'));
-    if (await dbFile.exists() && _isSqliteIntegrityOk(dbFile)) {
-      return;
-    }
-    // Fallback to verified `VACUUM INTO` snapshot.
-    final candidates = <File>[
-      _resolveVaultFile(vaultDir, log.backup.snapshotDbRelPath),
-      File(
-        p.join(
-          vaultDir.path,
-          'db',
-          'backups',
-          p.posix.basename(log.backup.snapshotDbRelPath),
+    var restoredFromSnapshot = false;
+    if (!(await dbFile.exists() && _isSqliteIntegrityOk(dbFile))) {
+      // Fallback to verified `VACUUM INTO` snapshot.
+      final candidates = <File>[
+        _resolveVaultFile(vaultDir, log.backup.snapshotDbRelPath),
+        File(
+          p.join(
+            vaultDir.path,
+            'db',
+            'backups',
+            p.posix.basename(log.backup.snapshotDbRelPath),
+          ),
         ),
-      ),
-    ];
-    for (final candidate in candidates) {
-      if (await candidate.exists() &&
-          sha256OfFileSync(candidate) == log.backup.snapshotDbSha256) {
-        await dbFile.parent.create(recursive: true);
-        await writeBytesAtomically(dbFile, await candidate.readAsBytes());
-        // Remove stale WAL/SHM sidecars if any.
-        await _bestEffortDeleteFile(File('${dbFile.path}-wal'));
-        await _bestEffortDeleteFile(File('${dbFile.path}-shm'));
-        return;
+      ];
+      for (final candidate in candidates) {
+        if (await candidate.exists() &&
+            sha256OfFileSync(candidate) == log.backup.snapshotDbSha256 &&
+            await _isSqliteIntegrityOkReadOnlyCopy(candidate)) {
+          await dbFile.parent.create(recursive: true);
+          await writeBytesAtomically(dbFile, await candidate.readAsBytes());
+          // Remove stale WAL/SHM sidecars if any.
+          await _bestEffortDeleteFile(File('${dbFile.path}-wal'));
+          await _bestEffortDeleteFile(File('${dbFile.path}-shm'));
+          restoredFromSnapshot = true;
+          break;
+        }
+      }
+      if (!restoredFromSnapshot || !_isSqliteIntegrityOk(dbFile)) {
+        throw BlinkException(
+          code: BlinkErrorCode.ioError,
+          message: 'Restored format 1 database is corrupt and snapshot backup missing',
+        );
       }
     }
-    throw BlinkException(
-      code: BlinkErrorCode.ioError,
-      message:
-          'Restored format 1 database is corrupt and snapshot backup missing',
-    );
+
+    // If we recovered `db/blink.db` from the hot snapshot or `index/fts.db` is
+    // absent, rebuild format 1 FTS5 so search and `fts_normal`/`fts_private`
+    // isolation remain consistent even when there are zero delta Markdown notes.
+    final ftsFile = File(p.join(vaultDir.path, 'index', 'fts.db'));
+    if (restoredFromSnapshot || !await ftsFile.exists()) {
+      final db = sqlite3.open(
+        rules.toExtendedLengthPath(dbFile.path),
+        mode: OpenMode.readOnly,
+      );
+      try {
+        await _rebuildFormat1FtsIndex(vaultDir, db);
+      } finally {
+        db.close();
+      }
+    }
+  }
+
+  Future<void> _rebuildFormat1FtsIndex(
+    Directory vaultDir,
+    Database mainDb,
+  ) async {
+    final ftsDir = Directory(p.join(vaultDir.path, 'index'));
+    await ftsDir.create(recursive: true);
+    final ftsFile = File(p.join(ftsDir.path, 'fts.db'));
+    final ftsDb = sqlite3.open(rules.toExtendedLengthPath(ftsFile.path));
+    try {
+      applyBlinkSqlitePragmas(ftsDb);
+      initializeFtsDatabaseSchema(ftsDb);
+      final ftsService = SqliteFtsSearchService(
+        mainDbProvider: () => mainDb,
+        ftsDbProvider: () => ftsDb,
+        bfm: _bfm,
+      );
+      await ftsService.rebuildFromDatabase();
+      checkpointSqliteTruncate(ftsDb);
+    } finally {
+      ftsDb.close();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2543,7 +2590,10 @@ final class VaultMigrationService {
         );
       }
     }
-    for (final blob in plan.activeBlobs) {
+    for (final blob in <_PlannedBlob>[
+      ...plan.activeBlobs,
+      ...plan.trashedBlobs,
+    ]) {
       if (!blob.isPrivateReferenced) {
         continue;
       }
@@ -3240,6 +3290,7 @@ final class VaultMigrationService {
     Database db, {
     required DateTime nowUtc,
     required String deviceId,
+    bool recordSyncOps = false,
   }) {
     final tables = _listTableNames(db);
     if (!tables.contains('editor_drafts')) {
@@ -3263,10 +3314,312 @@ final class VaultMigrationService {
       );
     }
 
+    final hasRawTasks = tables.contains('raw_tasks');
+    final hasBfmLinks = tables.contains('ai_bfm_links');
+    final hasSyncOplog = tables.contains('sync_oplog');
+    final hasOutboxOps = tables.contains('outbox_ops');
+    final oplogCols = hasSyncOplog
+        ? _listColumnNames(db, 'sync_oplog')
+        : const <String>{};
+    final outboxCols = hasOutboxOps
+        ? _listColumnNames(db, 'outbox_ops')
+        : const <String>{};
+
     final hlc = HlcClock(nodeId: deviceId);
     final warnings = <MigrationWarning>[];
     var flushedCount = 0;
     var staleCount = 0;
+
+    void syncLinksForEntry(
+      String entryId,
+      List<BfmParsedLink> links,
+      PrivacyLevel privacyLevel,
+    ) {
+      if (!hasBfmLinks) {
+        return;
+      }
+      db.execute(
+        "DELETE FROM ai_bfm_links WHERE src_type = 'entry' AND src_id = ?",
+        <Object?>[entryId],
+      );
+      for (final link in links) {
+        db.execute(
+          'INSERT INTO ai_bfm_links '
+          '(id, src_type, src_id, target_kind, target_id, anchor, privacy_level) '
+          "VALUES (?, 'entry', ?, ?, ?, ?, ?)",
+          <Object?>[
+            generateUuidV7(),
+            entryId,
+            link.targetKind.wireValue,
+            link.targetId,
+            link.anchor,
+            privacyLevel.wireValue,
+          ],
+        );
+      }
+    }
+
+    void insertTasksForNewEntry(
+      String entryId,
+      List<BfmTaskItem> parsedTasks,
+      PrivacyLevel privacyLevel,
+      DateTime atUtc,
+    ) {
+      if (!hasRawTasks || parsedTasks.isEmpty) {
+        return;
+      }
+      final iso = atUtc.toIso8601String();
+      for (final item in parsedTasks) {
+        final taskId = generateUuidV7(timestamp: atUtc);
+        final taskHlc = hlc.next(nowUtc: atUtc);
+        final completedAt = item.status == TaskStatus.done ? iso : null;
+        db.execute(
+          'INSERT INTO raw_tasks '
+          '(id, title, status, origin_entry_id, origin_annotation_id, origin_line_index, '
+          'focus_date, completed_at, privacy_level, revision, hlc_ts, created_at, updated_at, deleted_at) '
+          'VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, 1, ?, ?, ?, NULL)',
+          <Object?>[
+            taskId,
+            item.title,
+            item.status.wireValue,
+            entryId,
+            item.lineIndex,
+            completedAt,
+            privacyLevel.wireValue,
+            taskHlc,
+            iso,
+            iso,
+          ],
+        );
+      }
+    }
+
+    void reconcileTasksForUpdatedEntry(
+      String entryId,
+      List<BfmTaskItem> parsedTasks,
+      PrivacyLevel privacyLevel,
+      DateTime atUtc,
+    ) {
+      if (!hasRawTasks) {
+        return;
+      }
+      final iso = atUtc.toIso8601String();
+      final existingRows = db.select(
+        'SELECT id, title, status, origin_line_index, completed_at, revision '
+        'FROM raw_tasks WHERE origin_entry_id = ? AND deleted_at IS NULL '
+        'ORDER BY origin_line_index ASC, created_at ASC, id ASC',
+        <Object?>[entryId],
+      );
+      final remaining = List<Row>.of(existingRows);
+
+      for (final item in parsedTasks) {
+        int matchIdx = remaining.indexWhere(
+          (r) => (r['origin_line_index'] as int?) == item.lineIndex,
+        );
+        if (matchIdx < 0) {
+          matchIdx = remaining.indexWhere(
+            (r) => (r['title'] as String) == item.title,
+          );
+        }
+        if (matchIdx >= 0) {
+          final prev = remaining.removeAt(matchIdx);
+          final prevId = prev['id'] as String;
+          final prevRev = (prev['revision'] as int?) ?? 1;
+          final prevCompleted = prev['completed_at'] as String?;
+          final completedAt = item.status == TaskStatus.done
+              ? (prevCompleted ?? iso)
+              : null;
+          final taskHlc = hlc.next(nowUtc: atUtc);
+          db.execute(
+            'UPDATE raw_tasks SET title = ?, status = ?, origin_line_index = ?, '
+            'completed_at = ?, privacy_level = ?, revision = ?, hlc_ts = ?, '
+            'updated_at = ? WHERE id = ?',
+            <Object?>[
+              item.title,
+              item.status.wireValue,
+              item.lineIndex,
+              completedAt,
+              privacyLevel.wireValue,
+              prevRev + 1,
+              taskHlc,
+              iso,
+              prevId,
+            ],
+          );
+        } else {
+          final taskId = generateUuidV7(timestamp: atUtc);
+          final taskHlc = hlc.next(nowUtc: atUtc);
+          final completedAt = item.status == TaskStatus.done ? iso : null;
+          db.execute(
+            'INSERT INTO raw_tasks '
+            '(id, title, status, origin_entry_id, origin_annotation_id, origin_line_index, '
+            'focus_date, completed_at, privacy_level, revision, hlc_ts, created_at, updated_at, deleted_at) '
+            'VALUES (?, ?, ?, ?, NULL, ?, NULL, ?, ?, 1, ?, ?, ?, NULL)',
+            <Object?>[
+              taskId,
+              item.title,
+              item.status.wireValue,
+              entryId,
+              item.lineIndex,
+              completedAt,
+              privacyLevel.wireValue,
+              taskHlc,
+              iso,
+              iso,
+            ],
+          );
+        }
+      }
+
+      for (final orphan in remaining) {
+        db.execute(
+          'UPDATE raw_tasks SET deleted_at = ?, updated_at = ?, privacy_level = ? '
+          'WHERE id = ?',
+          <Object?>[iso, iso, privacyLevel.wireValue, orphan['id']],
+        );
+      }
+
+      if (privacyLevel == PrivacyLevel.private) {
+        db.execute(
+          "UPDATE raw_tasks SET privacy_level = 'private' "
+          'WHERE origin_entry_id = ?',
+          <Object?>[entryId],
+        );
+      }
+    }
+
+    void cascadePrivacyToLegacySyncLogs(String entryId) {
+      if (hasSyncOplog) {
+        if (hasRawTasks) {
+          db.execute(
+            "UPDATE sync_oplog SET privacy_level = 'private' "
+            'WHERE entity_id = ? '
+            "   OR (entity_type = 'raw_task' AND entity_id IN ("
+            '        SELECT id FROM raw_tasks WHERE origin_entry_id = ?'
+            '      ))',
+            <Object?>[entryId, entryId],
+          );
+        } else {
+          db.execute(
+            "UPDATE sync_oplog SET privacy_level = 'private' WHERE entity_id = ?",
+            <Object?>[entryId],
+          );
+        }
+      }
+      if (hasOutboxOps) {
+        if (hasRawTasks) {
+          db.execute(
+            "UPDATE outbox_ops SET privacy_level = 'private' "
+            'WHERE entity_id = ? '
+            "   OR (entity_type = 'raw_task' AND entity_id IN ("
+            '        SELECT id FROM raw_tasks WHERE origin_entry_id = ?'
+            '      ))',
+            <Object?>[entryId, entryId],
+          );
+        } else {
+          db.execute(
+            "UPDATE outbox_ops SET privacy_level = 'private' WHERE entity_id = ?",
+            <Object?>[entryId],
+          );
+        }
+      }
+    }
+
+    void appendLegacySyncOp({
+      required String entryId,
+      required String opType,
+      required int baseRevision,
+      required String hlcTs,
+      required PrivacyLevel privacyLevel,
+      required Map<String, Object?> payload,
+      required String createdAtIso,
+    }) {
+      if (!recordSyncOps) {
+        return;
+      }
+      final clientOpId = generateUuidV7();
+      final payloadJson = jsonEncode(payload);
+      if (hasSyncOplog) {
+        final hasBase = oplogCols.contains('base_revision');
+        final hasOrigin = oplogCols.contains('op_origin');
+        if (hasBase && hasOrigin) {
+          db.execute(
+            'INSERT INTO sync_oplog '
+            '(device_id, client_op_id, hlc_ts, base_revision, entity_layer, entity_type, '
+            'entity_id, op_type, op_origin, privacy_level, payload_json, created_at) '
+            "VALUES (?, ?, ?, ?, 'raw', 'raw_entry', ?, ?, 'app_ui', ?, ?, ?)",
+            <Object?>[
+              deviceId,
+              clientOpId,
+              hlcTs,
+              baseRevision,
+              entryId,
+              opType,
+              privacyLevel.wireValue,
+              payloadJson,
+              createdAtIso,
+            ],
+          );
+        } else {
+          db.execute(
+            'INSERT INTO sync_oplog '
+            '(device_id, client_op_id, hlc_ts, entity_layer, entity_type, '
+            'entity_id, op_type, privacy_level, payload_json, created_at) '
+            "VALUES (?, ?, ?, 'raw', 'raw_entry', ?, ?, ?, ?, ?)",
+            <Object?>[
+              deviceId,
+              clientOpId,
+              hlcTs,
+              entryId,
+              opType,
+              privacyLevel.wireValue,
+              payloadJson,
+              createdAtIso,
+            ],
+          );
+        }
+      }
+      if (hasOutboxOps) {
+        final hasBase = outboxCols.contains('base_revision');
+        final hasOrigin = outboxCols.contains('op_origin');
+        if (hasBase && hasOrigin) {
+          db.execute(
+            'INSERT INTO outbox_ops '
+            '(client_op_id, device_id, hlc_ts, base_revision, entity_layer, entity_type, '
+            'entity_id, op_type, op_origin, privacy_level, payload_json, status, created_at) '
+            "VALUES (?, ?, ?, ?, 'raw', 'raw_entry', ?, ?, 'app_ui', ?, ?, 'pending', ?)",
+            <Object?>[
+              clientOpId,
+              deviceId,
+              hlcTs,
+              baseRevision,
+              entryId,
+              opType,
+              privacyLevel.wireValue,
+              payloadJson,
+              createdAtIso,
+            ],
+          );
+        } else {
+          db.execute(
+            'INSERT INTO outbox_ops '
+            '(client_op_id, device_id, hlc_ts, entity_layer, entity_type, '
+            'entity_id, op_type, privacy_level, payload_json, status, created_at) '
+            "VALUES (?, ?, ?, 'raw', 'raw_entry', ?, ?, ?, ?, 'pending', ?)",
+            <Object?>[
+              clientOpId,
+              deviceId,
+              hlcTs,
+              entryId,
+              opType,
+              privacyLevel.wireValue,
+              payloadJson,
+              createdAtIso,
+            ],
+          );
+        }
+      }
+    }
 
     db.execute('BEGIN IMMEDIATE;');
     try {
@@ -3289,7 +3642,9 @@ final class VaultMigrationService {
         if (draftKey.startsWith('entry:')) {
           final targetId = draftKey.substring('entry:'.length);
           final existingRows = db.select(
-            'SELECT id, privacy_level, revision, updated_at, image_blob_sha256s '
+            'SELECT id, privacy_level, revision, created_at, updated_at, '
+            'audio_blob_sha256, image_blob_sha256s, source_ref_id, '
+            'capture_origin, deleted_at '
             'FROM raw_entries WHERE id = ? LIMIT 1',
             <Object?>[targetId],
           );
@@ -3324,26 +3679,68 @@ final class VaultMigrationService {
                 (existingPrivacy == PrivacyLevel.private || draftWantsPrivate)
                 ? PrivacyLevel.private
                 : PrivacyLevel.normal;
-            final nextRevision = ((existing['revision'] as int?) ?? 1) + 1;
+            final prevRevision = (existing['revision'] as int?) ?? 1;
+            final nextRevision = prevRevision + 1;
             final nextHlc = hlc.next(nowUtc: draftUpdatedUtc);
-            final effectiveImagesJson = images.isNotEmpty
-                ? jsonEncode(images)
-                : (existing['image_blob_sha256s'] as String? ?? '[]');
+            final effectiveImages = images.isNotEmpty
+                ? images
+                : _decodeStringList(
+                    existing['image_blob_sha256s'] as String? ?? '[]',
+                  );
+            final effectiveImagesJson = jsonEncode(effectiveImages);
+            final effectiveSourceRef =
+                parsed.sourceRefId ?? existing['source_ref_id'] as String?;
+            final updatedIso = draftUpdatedUtc.toIso8601String();
 
             db.execute(
               'UPDATE raw_entries SET entry_kind = ?, body_md = ?, '
-              'image_blob_sha256s = ?, privacy_level = ?, revision = ?, '
-              'hlc_ts = ?, updated_at = ? WHERE id = ?',
+              'image_blob_sha256s = ?, source_ref_id = ?, privacy_level = ?, '
+              'revision = ?, hlc_ts = ?, updated_at = ? WHERE id = ?',
               <Object?>[
                 entryKind.wireValue,
                 bodyMd,
                 effectiveImagesJson,
+                effectiveSourceRef,
                 nextPrivacy.wireValue,
                 nextRevision,
                 nextHlc,
-                draftUpdatedUtc.toIso8601String(),
+                updatedIso,
                 targetId,
               ],
+            );
+            reconcileTasksForUpdatedEntry(
+              targetId,
+              parsed.tasks,
+              nextPrivacy,
+              draftUpdatedUtc,
+            );
+            syncLinksForEntry(targetId, parsed.links, nextPrivacy);
+            if (nextPrivacy == PrivacyLevel.private) {
+              cascadePrivacyToLegacySyncLogs(targetId);
+            }
+            appendLegacySyncOp(
+              entryId: targetId,
+              opType: 'update',
+              baseRevision: prevRevision,
+              hlcTs: nextHlc,
+              privacyLevel: nextPrivacy,
+              createdAtIso: updatedIso,
+              payload: <String, Object?>{
+                'id': targetId,
+                'entry_kind': entryKind.wireValue,
+                'body_md': bodyMd,
+                'audio_blob_sha256': existing['audio_blob_sha256'] as String?,
+                'image_blob_sha256s': effectiveImages,
+                'source_ref_id': effectiveSourceRef,
+                'capture_origin':
+                    (existing['capture_origin'] as String?) ?? 'app_ui',
+                'privacy_level': nextPrivacy.wireValue,
+                'revision': nextRevision,
+                'hlc_ts': nextHlc,
+                'created_at': existing['created_at'] as String,
+                'updated_at': updatedIso,
+                'deleted_at': existing['deleted_at'] as String?,
+              },
             );
             db.execute(
               'DELETE FROM editor_drafts WHERE draft_key = ?',
@@ -3358,23 +3755,56 @@ final class VaultMigrationService {
             final newId = generateUuidV7(timestamp: draftUpdatedUtc);
             final nextHlc = hlc.next(nowUtc: draftUpdatedUtc);
             final iso = draftUpdatedUtc.toIso8601String();
+            final newPrivacy = draftWantsPrivate
+                ? PrivacyLevel.private
+                : PrivacyLevel.normal;
             db.execute(
               'INSERT INTO raw_entries '
               '(id, entry_kind, body_md, audio_blob_sha256, image_blob_sha256s, '
               'source_ref_id, capture_origin, privacy_level, revision, hlc_ts, '
               'created_at, updated_at, deleted_at) '
-              "VALUES (?, ?, ?, NULL, ?, NULL, 'app_ui', ?, 1, ?, ?, ?, NULL)",
+              "VALUES (?, ?, ?, NULL, ?, ?, 'app_ui', ?, 1, ?, ?, ?, NULL)",
               <Object?>[
                 newId,
                 entryKind.wireValue,
                 bodyMd,
                 jsonEncode(images),
-                (draftWantsPrivate ? PrivacyLevel.private : PrivacyLevel.normal)
-                    .wireValue,
+                parsed.sourceRefId,
+                newPrivacy.wireValue,
                 nextHlc,
                 iso,
                 iso,
               ],
+            );
+            insertTasksForNewEntry(
+              newId,
+              parsed.tasks,
+              newPrivacy,
+              draftUpdatedUtc,
+            );
+            syncLinksForEntry(newId, parsed.links, newPrivacy);
+            appendLegacySyncOp(
+              entryId: newId,
+              opType: 'create',
+              baseRevision: 0,
+              hlcTs: nextHlc,
+              privacyLevel: newPrivacy,
+              createdAtIso: iso,
+              payload: <String, Object?>{
+                'id': newId,
+                'entry_kind': entryKind.wireValue,
+                'body_md': bodyMd,
+                'audio_blob_sha256': null,
+                'image_blob_sha256s': images,
+                'source_ref_id': parsed.sourceRefId,
+                'capture_origin': 'app_ui',
+                'privacy_level': newPrivacy.wireValue,
+                'revision': 1,
+                'hlc_ts': nextHlc,
+                'created_at': iso,
+                'updated_at': iso,
+                'deleted_at': null,
+              },
             );
             flushedCount++;
             warnings.add(
@@ -3394,23 +3824,56 @@ final class VaultMigrationService {
             final newId = generateUuidV7(timestamp: draftUpdatedUtc);
             final nextHlc = hlc.next(nowUtc: draftUpdatedUtc);
             final iso = draftUpdatedUtc.toIso8601String();
+            final newPrivacy = draftWantsPrivate
+                ? PrivacyLevel.private
+                : PrivacyLevel.normal;
             db.execute(
               'INSERT INTO raw_entries '
               '(id, entry_kind, body_md, audio_blob_sha256, image_blob_sha256s, '
               'source_ref_id, capture_origin, privacy_level, revision, hlc_ts, '
               'created_at, updated_at, deleted_at) '
-              "VALUES (?, ?, ?, NULL, ?, NULL, 'app_ui', ?, 1, ?, ?, ?, NULL)",
+              "VALUES (?, ?, ?, NULL, ?, ?, 'app_ui', ?, 1, ?, ?, ?, NULL)",
               <Object?>[
                 newId,
                 entryKind.wireValue,
                 bodyMd,
                 jsonEncode(images),
-                (draftWantsPrivate ? PrivacyLevel.private : PrivacyLevel.normal)
-                    .wireValue,
+                parsed.sourceRefId,
+                newPrivacy.wireValue,
                 nextHlc,
                 iso,
                 iso,
               ],
+            );
+            insertTasksForNewEntry(
+              newId,
+              parsed.tasks,
+              newPrivacy,
+              draftUpdatedUtc,
+            );
+            syncLinksForEntry(newId, parsed.links, newPrivacy);
+            appendLegacySyncOp(
+              entryId: newId,
+              opType: 'create',
+              baseRevision: 0,
+              hlcTs: nextHlc,
+              privacyLevel: newPrivacy,
+              createdAtIso: iso,
+              payload: <String, Object?>{
+                'id': newId,
+                'entry_kind': entryKind.wireValue,
+                'body_md': bodyMd,
+                'audio_blob_sha256': null,
+                'image_blob_sha256s': images,
+                'source_ref_id': parsed.sourceRefId,
+                'capture_origin': 'app_ui',
+                'privacy_level': newPrivacy.wireValue,
+                'revision': 1,
+                'hlc_ts': nextHlc,
+                'created_at': iso,
+                'updated_at': iso,
+                'deleted_at': null,
+              },
             );
             flushedCount++;
           }
@@ -3811,7 +4274,10 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
     FileVaultLayout layout,
   ) async {
     if (!await layout.mainDbFile.exists()) {
-      return (passed: true, reason: '未发生 format 2 同步。');
+      return (
+        passed: false,
+        reason: '缺少 format 2 主库（.blink/db/blink.db），无法核验同步状态，拒绝回滚。',
+      );
     }
     final scratch = await Directory.systemTemp.createTemp('blink_rb_sync_');
     Database? db;
@@ -3906,12 +4372,16 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
       layout.root,
       log.backup.snapshotDbRelPath,
     );
-    final hasValidLegacyDb = await legacyDb.exists();
     final hasValidSnapshot =
         await snapshotBackup.exists() &&
-        sha256OfFileSync(snapshotBackup) == log.backup.snapshotDbSha256;
+        sha256OfFileSync(snapshotBackup) == log.backup.snapshotDbSha256 &&
+        await _isSqliteIntegrityOkReadOnlyCopy(snapshotBackup);
+    final hasValidLegacyDb =
+        !hasValidSnapshot &&
+        await legacyDb.exists() &&
+        await _isSqliteIntegrityOkReadOnlyCopy(legacyDb);
     if (!hasValidLegacyDb && !hasValidSnapshot) {
-      return (passed: false, reason: '迁移旧库与热备份快照均缺失或校验失败。');
+      return (passed: false, reason: '迁移旧库与热备份快照均缺失、损坏或校验失败。');
     }
 
     final f1VaultBackup = _resolveVaultFile(
@@ -3937,7 +4407,10 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
     FileVaultLayout layout,
   ) async {
     if (!await layout.mainDbFile.exists()) {
-      return (passed: true, reason: '无未落盘草稿。');
+      return (
+        passed: false,
+        reason: '缺少 format 2 主库（.blink/db/blink.db），无法核验未落盘草稿，拒绝回滚。',
+      );
     }
     final scratch = await Directory.systemTemp.createTemp('blink_rb_drafts_');
     Database? db;
@@ -4047,24 +4520,42 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
       folders.normalizedNotesDir.split('/').first,
       folders.normalizedAttachmentsDir.split('/').first,
     };
-    for (final folder in rootsToCheck) {
-      final dir = Directory(p.join(layout.root.path, folder));
+    final cleanRoot = rules.stripExtendedLengthPrefix(
+      p.absolute(layout.root.path),
+    );
+    void scanDir(Directory dir) {
       if (!dir.existsSync()) {
-        continue;
+        return;
       }
+      final cleanDir = rules.stripExtendedLengthPrefix(p.absolute(dir.path));
+      final rel = p.split(p.relative(cleanDir, from: cleanRoot)).join('/');
       final probe = FileVaultMetaStore.probeSync(
-        File(p.join(dir.path, FileVaultLayout.vaultJsonFileName)),
+        File(p.join(cleanDir, FileVaultLayout.vaultJsonFileName)),
       );
       if (probe.marksVaultRoot) {
         warnings.add(
           MigrationWarning(
             code: MigrationDiagnosticCodes.nestedVaultConflict,
-            message: '目标目录 "$folder" 包含另一个 BLINK 数据文件夹的 vault.json。',
+            message: '目标目录 "$rel" 包含另一个 BLINK 数据文件夹的 vault.json。',
             blocking: true,
-            subjectPath: folder,
+            subjectPath: rel,
           ),
         );
+        return;
       }
+      for (final entity in _listDirSyncSafe(dir)) {
+        if (entity is Directory && entity is! Link) {
+          final childClean = rules.stripExtendedLengthPrefix(entity.path);
+          final name = p.basename(childClean);
+          if (!FileVaultLayout.isHiddenName(name)) {
+            scanDir(Directory(childClean));
+          }
+        }
+      }
+    }
+
+    for (final folder in rootsToCheck) {
+      scanDir(Directory(p.join(layout.root.path, folder)));
     }
   }
 
@@ -4108,15 +4599,16 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
 
   Future<void> _copyDirectoryRecursive(Directory src, Directory dst) async {
     await dst.create(recursive: true);
-    for (final entity in src.listSync(followLinks: false)) {
-      final base = p.basename(entity.path);
+    for (final entity in _listDirSyncSafe(src)) {
+      final cleanPath = rules.stripExtendedLengthPrefix(entity.path);
+      final base = p.basename(cleanPath);
       if (entity is Directory) {
         await _copyDirectoryRecursive(
-          entity,
+          Directory(cleanPath),
           Directory(p.join(dst.path, base)),
         );
       } else if (entity is File) {
-        await entity.copy(p.join(dst.path, base));
+        await File(cleanPath).copy(p.join(dst.path, base));
       }
     }
   }
@@ -4236,15 +4728,19 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
     // Both `src` and `dst` exist (partial crash recovery) or rename fell back:
     // recursively merge-move contents and delete `src`.
     await dst.create(recursive: true);
-    for (final entity in src.listSync(followLinks: false)) {
-      final name = p.basename(entity.path);
+    for (final entity in _listDirSyncSafe(src)) {
+      final cleanPath = rules.stripExtendedLengthPrefix(entity.path);
+      final name = p.basename(cleanPath);
       if (entity is Directory) {
         await _moveDirectoryIdempotent(
-          entity,
+          Directory(cleanPath),
           Directory(p.join(dst.path, name)),
         );
       } else if (entity is File) {
-        await _moveFileIdempotent(entity, File(p.join(dst.path, name)));
+        await _moveFileIdempotent(
+          File(cleanPath),
+          File(p.join(dst.path, name)),
+        );
       }
     }
     await _bestEffortDeleteDir(src);
@@ -4258,8 +4754,9 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
     if (!vaultDir.existsSync()) {
       return paths;
     }
-    for (final entity in vaultDir.listSync(followLinks: false)) {
-      final name = p.basename(entity.path);
+    for (final entity in _listDirSyncSafe(vaultDir)) {
+      final cleanPath = rules.stripExtendedLengthPrefix(entity.path);
+      final name = p.basename(cleanPath);
       if (name == FileVaultLayout.vaultJsonFileName ||
           name == FileVaultLayout.internalDirName ||
           _format1InternalTopDirs.contains(name) ||
@@ -4270,7 +4767,7 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
         paths.add(name);
       } else if (entity is Directory) {
         final probe = FileVaultMetaStore.probeSync(
-          File(p.join(entity.path, FileVaultLayout.vaultJsonFileName)),
+          File(p.join(cleanPath, FileVaultLayout.vaultJsonFileName)),
         );
         if (probe.marksVaultRoot) {
           continue;
@@ -4278,7 +4775,7 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
         final nestedFiles = <String>[];
         _collectUserFilesRecursive(
           vaultDir,
-          entity,
+          Directory(cleanPath),
           currentFiles: nestedFiles,
           privateMarkerPaths: <String>[],
         );
@@ -4298,9 +4795,16 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
     if (!currentDir.existsSync()) {
       return;
     }
-    final isRoot = p.equals(vaultRoot.path, currentDir.path);
-    for (final entity in currentDir.listSync(followLinks: false)) {
-      final name = p.basename(entity.path);
+    final cleanRoot = rules.stripExtendedLengthPrefix(
+      p.absolute(vaultRoot.path),
+    );
+    final cleanCurrent = rules.stripExtendedLengthPrefix(
+      p.absolute(currentDir.path),
+    );
+    final isRoot = p.equals(cleanRoot, cleanCurrent);
+    for (final entity in _listDirSyncSafe(currentDir)) {
+      final cleanPath = rules.stripExtendedLengthPrefix(entity.path);
+      final name = p.basename(cleanPath);
       if (isRoot &&
           (name == FileVaultLayout.vaultJsonFileName ||
               name == FileVaultLayout.internalDirName)) {
@@ -4312,22 +4816,20 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
       if (entity is Link) {
         continue;
       }
-      final rel = p
-          .split(p.relative(entity.path, from: vaultRoot.path))
-          .join('/');
+      final rel = p.split(p.relative(cleanPath, from: cleanRoot)).join('/');
       if (entity is Directory) {
         if (FileVaultLayout.isHiddenName(name)) {
           continue;
         }
         final probe = FileVaultMetaStore.probeSync(
-          File(p.join(entity.path, FileVaultLayout.vaultJsonFileName)),
+          File(p.join(cleanPath, FileVaultLayout.vaultJsonFileName)),
         );
         if (probe.marksVaultRoot) {
           continue;
         }
         _collectUserFilesRecursive(
           vaultRoot,
-          entity,
+          Directory(cleanPath),
           currentFiles: currentFiles,
           privateMarkerPaths: privateMarkerPaths,
         );
@@ -4575,12 +5077,37 @@ CREATE TABLE IF NOT EXISTS ai_user_principles (
     }
   }
 
+  Future<bool> _isSqliteIntegrityOkReadOnlyCopy(File dbFile) async {
+    if (!await dbFile.exists()) {
+      return false;
+    }
+    final scratch = await Directory.systemTemp.createTemp('blink_sqlite_chk_');
+    try {
+      final copy = await _copyDbFiles(dbFile, scratch);
+      return _isSqliteIntegrityOk(copy);
+    } catch (_) {
+      return false;
+    } finally {
+      await _bestEffortDeleteDir(scratch);
+    }
+  }
+
+  static List<FileSystemEntity> _listDirSyncSafe(
+    Directory dir, {
+    bool recursive = false,
+  }) {
+    final extended = Directory(
+      rules.toExtendedLengthPath(p.absolute(dir.path)),
+    );
+    return extended.listSync(recursive: recursive, followLinks: false);
+  }
+
   static int _computeDirectorySizeSync(Directory dir) {
     if (!dir.existsSync()) {
       return 0;
     }
     var total = 0;
-    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
+    for (final entity in _listDirSyncSafe(dir, recursive: true)) {
       if (entity is File) {
         try {
           total += entity.lengthSync();

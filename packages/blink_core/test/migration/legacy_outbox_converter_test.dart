@@ -323,4 +323,517 @@ CREATE TABLE outbox_ops (
     );
     expect(plans.single['focus_date'], '2026-12-10');
   });
+
+  group('Independent review regression coverage (P0/P1 findings #2, #3, #5)', () {
+    test('Finding #2A & #5A: null migration_base_sha256 creates deterministic conflict copy without overwriting, and retry is idempotent', () async {
+      final vaultDir = await Directory.systemTemp.createTemp(
+        'blink_outbox_null_base_',
+      );
+      addTearDown(() async {
+        if (await vaultDir.exists()) await vaultDir.delete(recursive: true);
+      });
+
+      final fixture = await SynF1StdFixture.createStandard(vaultDir);
+      await migrationService.migrate(
+        MigrationConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          localDeviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc,
+          tzOffsetMinutes: 480,
+        ),
+      );
+
+      final vault = await FileVault.open(
+        FileVaultConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          deviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc.add(const Duration(minutes: 5)),
+        ),
+      );
+      addTearDown(vault.close);
+      final sync = FileSyncEngine(vault: vault);
+      addTearDown(sync.dispose);
+
+      final target = sync.findByLegacyEntryId(fixture.ids.diaryCaseA)!.file;
+      // Clear `migration_base_sha256` to simulate unknown migration baseline.
+      vault.writeTransaction<void>((db) {
+        db.execute(
+          'UPDATE file_sync_meta SET migration_base_sha256 = NULL WHERE file_id = ?',
+          <Object?>[target.fileId],
+        );
+      });
+      final beforeBody = vault.layout
+          .fileOf(target.osRelPath)
+          .readAsStringSync();
+
+      const clientOpId = '019392a0-aaaa-7000-8000-000000000001';
+      final expectedCopyFileId = FileSyncPathMapper.deriveConflictCopyFileId(
+        clientOpId,
+      );
+      final op = SyncOpEnvelope(
+        deviceId: '019392a0-0000-7000-8000-000000000088',
+        clientOpId: clientOpId,
+        hlcTs: '2026-12-04T17:10:00.000Z-0001-019392a0-0000-7000-8000-000000000088',
+        baseRevision: 1,
+        entityLayer: SyncEntityLayer.raw,
+        entityType: 'raw_entry',
+        entityId: fixture.ids.diaryCaseA,
+        opType: 'update',
+        opOrigin: 'app_ui',
+        privacyLevel: PrivacyLevel.normal,
+        payload: <String, Object?>{
+          'id': fixture.ids.diaryCaseA,
+          'entry_kind': 'diary',
+          'body_md': '# Project Alpha\n离线修改（未知基线绝不可静默覆写）',
+          'privacy_level': 'normal',
+          'created_at': '2026-12-01T10:00:00.000Z',
+        },
+        createdAtUtc: DateTime.utc(2026, 12, 4, 17, 10),
+      );
+
+      final res1 = await converter.convertOps(
+        pendingLegacyOps: <SyncOpEnvelope>[op],
+        targetVault: vault,
+        targetSyncEngine: sync,
+        tzOffsetMinutes: 480,
+        offlineDeviceName: 'Pixel-NullBase',
+      );
+      expect(res1.conflictsCreated, 1);
+      expect(res1.convertedOps.single.outcome, 'conflict_copy_created');
+      expect(res1.convertedOps.single.conflictCopyFileId, expectedCopyFileId);
+      // Main format 2 file MUST NOT be overwritten!
+      expect(
+        vault.layout.fileOf(target.osRelPath).readAsStringSync(),
+        beforeBody,
+      );
+      // `vault_files` & `sync_conflicts` both use deterministic `expectedCopyFileId`!
+      expect(vault.index.byId(expectedCopyFileId), isNotNull);
+      final expectedConflictId = FileSyncPathMapper.deriveConflictRecordId(
+        target.fileId,
+        expectedCopyFileId,
+      );
+      final conflictRows = vault.mainDatabase.select(
+        'SELECT local_copy_id FROM sync_conflicts WHERE id = ?',
+        <Object?>[expectedConflictId],
+      );
+      expect(conflictRows.single['local_copy_id'], expectedCopyFileId);
+
+      // Retry with the exact same `op` MUST be idempotent (zero duplicate copies/rows)!
+      final activeBeforeRetry = vault.index.activeCount();
+      final conflictsBeforeRetry = vault.mainDatabase.select(
+        'SELECT COUNT(*) AS c FROM sync_conflicts WHERE entity_id = ?',
+        <Object?>[target.fileId],
+      ).single['c'];
+      final res2 = await converter.convertOps(
+        pendingLegacyOps: <SyncOpEnvelope>[op],
+        targetVault: vault,
+        targetSyncEngine: sync,
+        tzOffsetMinutes: 480,
+        offlineDeviceName: 'Pixel-NullBase',
+      );
+      expect(res2.conflictsCreated, 0);
+      expect(res2.emittedFilePutCount, 0);
+      expect(res2.convertedOps.single.conflictCopyFileId, expectedCopyFileId);
+      expect(vault.index.activeCount(), activeBeforeRetry);
+      expect(
+        vault.mainDatabase.select(
+          'SELECT COUNT(*) AS c FROM sync_conflicts WHERE entity_id = ?',
+          <Object?>[target.fileId],
+        ).single['c'],
+        conflictsBeforeRetry,
+      );
+    });
+
+    test('Finding #2B: sequential same-device offline ops (update->update, update->soft_delete, create->update->update) never self-conflict or drop deletes', () async {
+      final vaultDir = await Directory.systemTemp.createTemp(
+        'blink_outbox_seq_',
+      );
+      addTearDown(() async {
+        if (await vaultDir.exists()) await vaultDir.delete(recursive: true);
+      });
+
+      final fixture = await SynF1StdFixture.createStandard(vaultDir);
+      await migrationService.migrate(
+        MigrationConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          localDeviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc,
+          tzOffsetMinutes: 480,
+        ),
+      );
+
+      final vault = await FileVault.open(
+        FileVaultConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          deviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc.add(const Duration(minutes: 5)),
+        ),
+      );
+      addTearDown(vault.close);
+      final sync = FileSyncEngine(vault: vault);
+      addTearDown(sync.dispose);
+
+      final originalDupAMigBase = sync
+          .findByLegacyEntryId(fixture.ids.diaryDupA)!
+          .migrationBaseSha256;
+      const dev = '019392a0-0000-7000-8000-000000000077';
+      const brandNewId = '019392a0-7777-7000-8000-000000000001';
+
+      SyncOpEnvelope mkOp(
+        int seq,
+        String entityId,
+        String opType,
+        String bodyMd,
+      ) => SyncOpEnvelope(
+        deviceId: dev,
+        clientOpId:
+            '019392a0-bbbb-7000-8000-${seq.toString().padLeft(12, '0')}',
+        hlcTs:
+            '2026-12-04T17:20:00.000Z-${seq.toString().padLeft(4, '0')}-$dev',
+        baseRevision: seq,
+        entityLayer: SyncEntityLayer.raw,
+        entityType: 'raw_entry',
+        entityId: entityId,
+        opType: opType,
+        opOrigin: 'app_ui',
+        privacyLevel: PrivacyLevel.normal,
+        payload: <String, Object?>{
+          'id': entityId,
+          'entry_kind': 'diary',
+          'body_md': bodyMd,
+          'privacy_level': 'normal',
+          'created_at': '2026-12-04T17:20:00.000Z',
+        },
+        createdAtUtc: DateTime.utc(2026, 12, 4, 17, 20, seq),
+      );
+
+      final ops = <SyncOpEnvelope>[
+        // Chain 1: update V1 -> update V2 on unmodified `diaryDupA`
+        mkOp(1, fixture.ids.diaryDupA, 'update', '# 同名笔记\n离线版本 V1'),
+        mkOp(2, fixture.ids.diaryDupA, 'update', '# 同名笔记\n离线版本 V2'),
+        // Chain 2: update V1 -> soft_delete on unmodified `memoSameSecA`
+        mkOp(3, fixture.ids.memoSameSecA, 'update', '小记先编辑一下'),
+        mkOp(4, fixture.ids.memoSameSecA, 'soft_delete', ''),
+        // Chain 3: create -> update V2 -> update V3 on new entry
+        mkOp(5, brandNewId, 'create', '# 离线新建\nV1'),
+        mkOp(6, brandNewId, 'update', '# 离线新建\nV2'),
+        mkOp(7, brandNewId, 'update', '# 离线新建\nV3'),
+      ];
+
+      final res = await converter.convertOps(
+        pendingLegacyOps: ops,
+        targetVault: vault,
+        targetSyncEngine: sync,
+        tzOffsetMinutes: 480,
+        offlineDeviceName: 'Pixel-Seq',
+      );
+
+      expect(res.conflictsCreated, 0);
+      expect(
+        res.convertedOps.map((c) => c.outcome).toList(),
+        equals(<String>[
+          'fast_forward_updated',
+          'fast_forward_updated',
+          'fast_forward_updated',
+          'deleted',
+          'created',
+          'fast_forward_updated',
+          'fast_forward_updated',
+        ]),
+      );
+
+      final dupAMatch = sync.findByLegacyEntryId(fixture.ids.diaryDupA)!;
+      expect(
+        vault.layout.fileOf(dupAMatch.file.osRelPath).readAsStringSync(),
+        contains('离线版本 V2'),
+      );
+      // Persisted `migration_base_sha256` kept intact!
+      expect(dupAMatch.migrationBaseSha256, originalDupAMigBase);
+
+      // Chain 2 deleted cleanly!
+      expect(
+        sync.findByLegacyEntryId(fixture.ids.memoSameSecA)!.file.isDeleted,
+        isTrue,
+      );
+
+      // Chain 3 ended on V3 with zero conflicts!
+      final createdMatch = sync.findByLegacyEntryId(brandNewId)!;
+      expect(
+        vault.layout.fileOf(createdMatch.file.osRelPath).readAsStringSync(),
+        contains('V3'),
+      );
+    });
+
+    test('Finding #3: offline private entry referencing existing normal blob upgrades attachment privacy to private (referenced)', () async {
+      final vaultDir = await Directory.systemTemp.createTemp(
+        'blink_outbox_priv_blob_',
+      );
+      final offlineDir = await Directory.systemTemp.createTemp(
+        'blink_offline_priv_blob_',
+      );
+      addTearDown(() async {
+        if (await vaultDir.exists()) await vaultDir.delete(recursive: true);
+        if (await offlineDir.exists()) {
+          await offlineDir.delete(recursive: true);
+        }
+      });
+
+      final fixture = await SynF1StdFixture.createStandard(vaultDir);
+      await migrationService.migrate(
+        MigrationConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          localDeviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc,
+          tzOffsetMinutes: 480,
+        ),
+      );
+
+      final vault = await FileVault.open(
+        FileVaultConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          deviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc.add(const Duration(minutes: 5)),
+        ),
+      );
+      addTearDown(vault.close);
+      final sync = FileSyncEngine(vault: vault);
+      addTearDown(sync.dispose);
+
+      // Locate an already-migrated `normal` attachment in targetVault.
+      final sharedBlobRec = vault.index
+          .activeUnder('')
+          .firstWhere(
+            (r) =>
+                !r.kind.isTextual &&
+                r.contentSha256 != null &&
+                sync.getFilePrivacy(r.fileId).level == PrivacyLevel.normal,
+          );
+      final existingNormalBlobSha = sharedBlobRec.contentSha256!;
+      expect(
+        sync.getFilePrivacy(sharedBlobRec.fileId).level,
+        PrivacyLevel.normal,
+      );
+
+      // Also test same-batch ordering: Op 1 (normal) materializes a new offline blob,
+      // then Op 2 (private) references BOTH that batch blob and `sharedBlobRec`!
+      final offlineBlobsDir = Directory(p.join(offlineDir.path, 'blobs'));
+      final batchImgBytes = Uint8List.fromList(<int>[
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        ...utf8.encode('BATCH_UPGRADE_PNG'),
+      ]);
+      final batchImgSha = crypto.sha256.convert(batchImgBytes).toString();
+      final batchBlobFile = File(
+        p.join(
+          offlineBlobsDir.path,
+          batchImgSha.substring(0, 2),
+          batchImgSha.substring(2, 4),
+          batchImgSha,
+        ),
+      );
+      await batchBlobFile.parent.create(recursive: true);
+      await batchBlobFile.writeAsBytes(batchImgBytes);
+
+      const dev = '019392a0-0000-7000-8000-000000000066';
+      final ops = <SyncOpEnvelope>[
+        SyncOpEnvelope(
+          deviceId: dev,
+          clientOpId: '019392a0-cccc-7000-8000-000000000001',
+          hlcTs: '2026-12-04T17:30:00.000Z-0001-$dev',
+          baseRevision: 0,
+          entityLayer: SyncEntityLayer.raw,
+          entityType: 'raw_entry',
+          entityId: '019392a0-6666-7000-8000-000000000001',
+          opType: 'create',
+          opOrigin: 'app_ui',
+          privacyLevel: PrivacyLevel.normal,
+          payload: <String, Object?>{
+            'entry_kind': 'photo_note',
+            'body_md': '普通笔记先引用新图片',
+            'image_blob_sha256s': <String>[batchImgSha],
+            'privacy_level': 'normal',
+            'created_at': '2026-12-04T17:30:00.000Z',
+          },
+          createdAtUtc: DateTime.utc(2026, 12, 4, 17, 30, 1),
+        ),
+        SyncOpEnvelope(
+          deviceId: dev,
+          clientOpId: '019392a0-cccc-7000-8000-000000000002',
+          hlcTs: '2026-12-04T17:30:00.000Z-0002-$dev',
+          baseRevision: 0,
+          entityLayer: SyncEntityLayer.raw,
+          entityType: 'raw_entry',
+          entityId: '019392a0-6666-7000-8000-000000000002',
+          opType: 'create',
+          opOrigin: 'app_ui',
+          privacyLevel: PrivacyLevel.private,
+          payload: <String, Object?>{
+            'entry_kind': 'photo_note',
+            'body_md': '私密笔记引用已有普通图片与同批图片 #private',
+            'image_blob_sha256s': <String>[existingNormalBlobSha, batchImgSha],
+            'privacy_level': 'private',
+            'created_at': '2026-12-04T17:30:00.000Z',
+          },
+          createdAtUtc: DateTime.utc(2026, 12, 4, 17, 30, 2),
+        ),
+      ];
+
+      await converter.convertOps(
+        pendingLegacyOps: ops,
+        legacyBlobsDir: offlineBlobsDir,
+        legacyBlobMimeBySha: <String, String>{batchImgSha: 'image/png'},
+        targetVault: vault,
+        targetSyncEngine: sync,
+        tzOffsetMinutes: 480,
+        offlineDeviceName: 'Pixel-Priv',
+      );
+
+      // Both the pre-existing migrated blob AND the same-batch blob MUST be private (referenced)!
+      final sharedPriv = sync.getFilePrivacy(sharedBlobRec.fileId);
+      expect(sharedPriv.level, PrivacyLevel.private);
+      expect(sharedPriv.source, FilePrivacySource.referenced);
+
+      final batchBlobRec = vault.index
+          .activeUnder('')
+          .firstWhere((r) => r.contentSha256 == batchImgSha);
+      final batchPriv = sync.getFilePrivacy(batchBlobRec.fileId);
+      expect(batchPriv.level, PrivacyLevel.private);
+      expect(batchPriv.source, FilePrivacySource.referenced);
+
+      // Zero pending `normal` outbox ops remain for either upgraded attachment (`INV-03`)!
+      for (final blobId in <String>[
+        sharedBlobRec.fileId,
+        batchBlobRec.fileId,
+      ]) {
+        final normalOutbox = vault.mainDatabase.select(
+          "SELECT COUNT(*) AS c FROM outbox_ops "
+          "WHERE entity_id = ? AND status = 'pending' AND privacy_level != 'private'",
+          <Object?>[blobId],
+        );
+        expect(normalOutbox.single['c'], 0);
+        final privOutbox = vault.mainDatabase.select(
+          "SELECT COUNT(*) AS c FROM outbox_ops "
+          "WHERE entity_id = ? AND status = 'pending' AND privacy_level = 'private'",
+          <Object?>[blobId],
+        );
+        expect(privOutbox.single['c'], greaterThanOrEqualTo(1));
+      }
+    });
+
+    test('Finding #5B: Case B resurrect preserves original file_id, updates trash_items.restored_at, and avoids overwriting occupied path', () async {
+      final vaultDir = await Directory.systemTemp.createTemp(
+        'blink_outbox_resurrect_',
+      );
+      addTearDown(() async {
+        if (await vaultDir.exists()) await vaultDir.delete(recursive: true);
+      });
+
+      final fixture = await SynF1StdFixture.createStandard(vaultDir);
+      await migrationService.migrate(
+        MigrationConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          localDeviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc,
+          tzOffsetMinutes: 480,
+        ),
+      );
+
+      final vault = await FileVault.open(
+        FileVaultConfig(
+          vaultDir: vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          deviceId: fixture.deviceId,
+          clock: () => SynF1StdFixture.t0Utc.add(const Duration(minutes: 5)),
+        ),
+      );
+      addTearDown(vault.close);
+      final sync = FileSyncEngine(vault: vault);
+      addTearDown(sync.dispose);
+
+      final origMatch = sync.findByLegacyEntryId(fixture.ids.diaryDupB)!;
+      final origFileId = origMatch.file.fileId;
+      final origPath = origMatch.file.osRelPath;
+
+      // 1. Delete `diaryDupB` into trash on format 2.
+      await sync.deleteAndRecordFile(origFileId);
+
+      // 2. Create a brand-new unrelated active file at the EXACT same `origPath`!
+      await sync.writeAndRecordString(
+        osRelPath: origPath,
+        content: '# 全新无关笔记\n绝不可被复活的旧笔记覆盖',
+      );
+
+      // 3. Offline old device sends an `update` for `diaryDupB` -> Case B resurrect!
+      const dev = '019392a0-0000-7000-8000-000000000055';
+      final op = SyncOpEnvelope(
+        deviceId: dev,
+        clientOpId: '019392a0-dddd-7000-8000-000000000001',
+        hlcTs: '2026-12-04T17:40:00.000Z-0001-$dev',
+        baseRevision: 1,
+        entityLayer: SyncEntityLayer.raw,
+        entityType: 'raw_entry',
+        entityId: fixture.ids.diaryDupB,
+        opType: 'update',
+        opOrigin: 'app_ui',
+        privacyLevel: PrivacyLevel.normal,
+        payload: <String, Object?>{
+          'id': fixture.ids.diaryDupB,
+          'entry_kind': 'diary',
+          'body_md': '# 同名笔记\n复活回来的离线编辑内容',
+          'privacy_level': 'normal',
+          'created_at': '2026-12-01T09:00:00.000Z',
+        },
+        createdAtUtc: DateTime.utc(2026, 12, 4, 17, 40),
+      );
+
+      final res = await converter.convertOps(
+        pendingLegacyOps: <SyncOpEnvelope>[op],
+        targetVault: vault,
+        targetSyncEngine: sync,
+        tzOffsetMinutes: 480,
+        offlineDeviceName: 'Pixel-Resurrect',
+      );
+
+      final item = res.convertedOps.single;
+      expect(item.outcome, 'resurrected');
+      // Original `file_id` preserved!
+      expect(item.targetFileId, origFileId);
+      // Zero duplicate `legacy_entry_id` rows in `vault_files`!
+      final legacyRows = vault.mainDatabase.select(
+        'SELECT file_id, deleted_at FROM vault_files WHERE legacy_entry_id = ?',
+        <Object?>[fixture.ids.diaryDupB],
+      );
+      expect(legacyRows.length, 1);
+      expect(legacyRows.single['file_id'], origFileId);
+      expect(legacyRows.single['deleted_at'], isNull);
+
+      // Unrelated new file at `origPath` untouched; resurrected file deduped to sibling!
+      expect(item.targetRelPath, isNot(equals(origPath)));
+      expect(
+        vault.layout.fileOf(origPath).readAsStringSync(),
+        contains('绝不可被复活的旧笔记覆盖'),
+      );
+      expect(
+        vault.layout.fileOf(item.targetRelPath!).readAsStringSync(),
+        contains('复活回来的离线编辑内容'),
+      );
+
+      // `trash_items.restored_at` populated for the revived `file_id`!
+      final liveTrashForFile = vault.mainDatabase.select(
+        'SELECT COUNT(*) AS c FROM trash_items '
+        'WHERE file_id = ? AND restored_at IS NULL AND purged_at IS NULL',
+        <Object?>[origFileId],
+      );
+      expect(liveTrashForFile.single['c'], 0);
+    });
+  });
 }
