@@ -5,6 +5,80 @@ import 'package:flutter/foundation.dart';
 
 import 'package:blink_client/application/path_utils.dart';
 
+/// Resolves the actual on-disk `os_rel_path` of [folderOsRelPath]'s same-name
+/// folder note (`X/X.md`), honoring `vault.config.caseInsensitive` and Unicode
+/// NFC without fabricating mismatched path casing or duplicating `vault_files`
+/// rows.
+String? resolveFolderNoteOsRelPath(FileVault vault, String folderOsRelPath) {
+  if (!vault.isOpen) {
+    return null;
+  }
+  final indexed = vault.repository.findFolderNote(folderOsRelPath);
+  if (indexed != null) {
+    return indexed.osRelPath;
+  }
+  final expectedRel = folderNotePathForFolder(folderOsRelPath);
+  if (expectedRel == null) {
+    return null;
+  }
+  // If `vault_files` already contains an active canonical-key match (for
+  // example `Docs/docs.md` under `caseInsensitive: false`), `findFolderNote`
+  // has already rejected it under the vault's case-sensitivity rule.
+  if (vault.index.activeByCanonicalKeyOf(expectedRel).isNotEmpty) {
+    return null;
+  }
+  final normDir = folderOsRelPath
+      .replaceAll(r'\', '/')
+      .split('/')
+      .where((s) => s.isNotEmpty)
+      .join('/');
+  final dir = vault.layout.directoryOf(normDir);
+  if (!dir.existsSync()) {
+    return null;
+  }
+  List<FileSystemEntity> entities;
+  try {
+    entities = dir.listSync(followLinks: false);
+  } on FileSystemException {
+    return null;
+  }
+  final caseInsensitive = vault.config.caseInsensitive;
+  final expectedNameNfc = toNfc('${pathBasename(normDir)}.md');
+  final matches = <String>[];
+  for (final entity in entities) {
+    if (entity is Link || entity is! File) {
+      continue;
+    }
+    final name = pathBasename(entity.path);
+    if (FileVaultLayout.isBlinkTempName(name) ||
+        name == FileVaultLayout.privateFolderMarker) {
+      continue;
+    }
+    final actualRel = '$normDir/$name';
+    if (FileVaultLayout.isReservedRootEntry(actualRel)) {
+      continue;
+    }
+    if (isFolderNoteOf(normDir, actualRel, caseInsensitive: caseInsensitive)) {
+      matches.add(actualRel);
+    }
+  }
+  if (matches.isEmpty) {
+    return null;
+  }
+  if (matches.length == 1) {
+    return matches.single;
+  }
+  matches.sort((a, b) {
+    final aExact = toNfc(pathBasename(a)) == expectedNameNfc ? 0 : 1;
+    final bExact = toNfc(pathBasename(b)) == expectedNameNfc ? 0 : 1;
+    if (aExact != bExact) {
+      return aExact.compareTo(bExact);
+    }
+    return a.compareTo(b);
+  });
+  return matches.first;
+}
+
 /// Node classification inside BLINK's disk-isomorphic File Explorer tree.
 enum FileTreeNodeKind { folder, file, nestedVault }
 
@@ -746,23 +820,9 @@ class FileExplorerController extends ChangeNotifier {
                   item.osRelPath,
                   privatePrefixes: prefixes,
                 ));
-        String? folderNoteRel;
-        if (!isNested) {
-          folderNoteRel = active.repository
-              .findFolderNote(item.osRelPath)
-              ?.osRelPath;
-          if (folderNoteRel == null) {
-            final expectedRel = folderNotePathForFolder(item.osRelPath);
-            if (expectedRel != null &&
-                FileSystemEntity.typeSync(
-                      active.layout.absolutePathOf(expectedRel),
-                      followLinks: false,
-                    ) ==
-                    FileSystemEntityType.file) {
-              folderNoteRel = expectedRel;
-            }
-          }
-        }
+        final folderNoteRel = isNested
+            ? null
+            : resolveFolderNoteOsRelPath(active, item.osRelPath);
         entries.add(
           _RawNodeEntry(
             osRelPath: item.osRelPath,

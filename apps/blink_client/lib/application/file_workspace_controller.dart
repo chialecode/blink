@@ -1022,25 +1022,30 @@ class FileWorkspaceController extends ChangeNotifier {
     try {
       var record = active.repository.findFolderNote(norm);
       if (record == null) {
-        final expectedRel = folderNotePathForFolder(norm);
-        if (expectedRel != null &&
-            FileSystemEntity.typeSync(
-                  active.layout.absolutePathOf(expectedRel),
-                  followLinks: false,
-                ) ==
-                FileSystemEntityType.file) {
-          final opened = await openFileByPath(
-            expectedRel,
-            activate: openInTab,
-            revealInTree: false,
-          );
-          if (opened != null) {
-            explorer.expandFolder(norm);
-            return opened.record;
+        final diskFolderNoteRel = resolveFolderNoteOsRelPath(active, norm);
+        if (diskFolderNoteRel != null) {
+          record = active.index.activeByOsRelPath(diskFolderNoteRel);
+          if (record == null) {
+            final diskFile = active.layout.fileOf(diskFolderNoteRel);
+            if (diskFile.existsSync()) {
+              final stat = diskFile.statSync();
+              record = active.index.insert(
+                NewVaultFile(
+                  osRelPath: diskFolderNoteRel,
+                  byteSize: stat.size,
+                  mtimeMs: stat.modified.millisecondsSinceEpoch,
+                  contentSha256: sha256OfFileSync(diskFile),
+                ),
+              );
+              await active.derivations.deriveFile(record.fileId);
+              record = active.index.byId(record.fileId) ?? record;
+            }
           }
         }
-        record = await active.repository.createFolderNote(norm);
-        _checkWindowsPathBudget(active, record.osRelPath);
+        if (record == null) {
+          record = await active.repository.createFolderNote(norm);
+          _checkWindowsPathBudget(active, record.osRelPath);
+        }
       }
       explorer.expandFolder(norm);
       await refreshAll();
@@ -1237,7 +1242,10 @@ class FileWorkspaceController extends ChangeNotifier {
 
   /// Syncs explorer state and clean open editor tabs after a move batch
   /// executed by an auxiliary panel (such as External Changes folder-note sync).
-  void recordExternalMoveBatchResult(MoveBatchUndoHandle handle) {
+  void recordExternalMoveBatchResult(
+    MoveBatchUndoHandle handle, {
+    String? toastMessage,
+  }) {
     _lastMoveUndoHandle = handle;
     explorer.remapMovedPrefix(
       handle.fromOsRelPath,
@@ -1245,6 +1253,9 @@ class FileWorkspaceController extends ChangeNotifier {
       movedFiles: handle.movedFiles,
     );
     _bumpReloadVersionForRewrittenTabs(handle.rewrittenFiles);
+    if (toastMessage != null) {
+      showToast(toastMessage, actionLabel: '撤销', onAction: undoLastMove);
+    }
   }
 
   /// Duplicates a file or folder as a deduplicated sibling (` (2)`).

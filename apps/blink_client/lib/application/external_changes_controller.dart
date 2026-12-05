@@ -1170,14 +1170,18 @@ class BlinkExternalChangesController extends ChangeNotifier {
       for (final m in handle.movedFiles) {
         _knownInAppMovedTargets[m.fileId] = m.newOsRelPath;
       }
-      _fileWorkspace?.recordExternalMoveBatchResult(handle);
-      _snapshotVaultBaseline(active);
-      _refreshPersistentQueues(active);
-      await _refreshHostWorkspace();
       final linkMsg = handle.rewrittenFiles.isNotEmpty
           ? '，已同步更新 ${handle.rewrittenFiles.length} 篇笔记里的链接'
           : '';
-      onBanner?.call('已同步改名文件夹笔记：${mismatch.suggestedOsRelPath}$linkMsg');
+      final bannerMessage = '已同步改名文件夹笔记：${mismatch.suggestedOsRelPath}$linkMsg';
+      _fileWorkspace?.recordExternalMoveBatchResult(
+        handle,
+        toastMessage: bannerMessage,
+      );
+      _snapshotVaultBaseline(active);
+      _refreshPersistentQueues(active);
+      await _refreshHostWorkspace();
+      onBanner?.call(bannerMessage);
       return true;
     } on BlinkException catch (error) {
       onBanner?.call('同步改名文件夹笔记失败：${error.message}', isError: true);

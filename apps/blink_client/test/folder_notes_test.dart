@@ -7,6 +7,9 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_app.dart';
 import 'package:blink_client/app/blink_theme.dart';
+import 'package:blink_client/application/file_explorer_controller.dart';
+import 'package:blink_client/application/file_opener_registry.dart';
+import 'package:blink_client/application/file_workspace_controller.dart';
 import 'package:blink_client/application/vault_agents_doc_generator.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/build_info.dart';
@@ -697,6 +700,7 @@ void main() {
           fixture.fileVault.layout.fileOf('主页.md').readAsStringSync(),
           '入口：[[书单]]、[[书单/书单]]、[导读](书单/书单.md)',
         );
+        expect(fixture.workspace.fileWorkspace.activeToast?.actionLabel, '撤销');
       },
     );
 
@@ -796,5 +800,153 @@ void main() {
         );
       },
     );
+
+    test('resolveFolderNoteOsRelPath respects caseInsensitive: false without duplicating vault_files and preserves real disk casing for unindexed case variants', () async {
+      final tempRoot = Directory.systemTemp.createTempSync(
+        'blink_folder_note_fallback_',
+      );
+      addTearDown(() {
+        if (tempRoot.existsSync()) {
+          tempRoot.deleteSync(recursive: true);
+        }
+      });
+
+      final dataRoot = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}data',
+      )..createSync(recursive: true);
+      final paths = BlinkPaths(dataRoot: dataRoot);
+      final lifecycle = DesktopLifecycleController(
+        buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
+        paths: paths,
+        settingsStore: DesktopSettingsStore(file: paths.desktopSettingsFile),
+        windowAdapter: _NoopWindowAdapter(),
+        trayAdapter: _NoopTrayAdapter(),
+      );
+      await lifecycle.initializeStartup(
+        const LaunchOptions(mode: LaunchMode.normal, quiet: true),
+      );
+
+      // 1. Strict case-sensitive vault (`caseInsensitive: false`) with indexed `Docs/docs.md`.
+      final strictDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}strict_vault',
+      );
+      final strictVault = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: strictDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          caseInsensitive: false,
+        ),
+      );
+      addTearDown(strictVault.close);
+
+      await strictVault.layout.directoryOf('Docs').create(recursive: true);
+      final lowerNote = await strictVault.repository.createNote(
+        folderOsRelPath: 'Docs',
+        title: 'docs',
+        bodyMd: '# lowercase docs',
+      );
+
+      expect(resolveFolderNoteOsRelPath(strictVault, 'Docs'), isNull);
+
+      final strictExplorer = FileExplorerController(vault: strictVault);
+      addTearDown(strictExplorer.dispose);
+      final docsNode = strictExplorer.nodeByPath('Docs');
+      expect(docsNode, isNotNull);
+      expect(docsNode!.hasFolderNote, isFalse);
+      expect(docsNode.folderNoteOsRelPath, isNull);
+
+      strictExplorer.expandFolder('Docs');
+      final childNode = strictExplorer.nodeByPath('Docs/docs.md');
+      expect(childNode, isNotNull);
+      expect(childNode!.isFolderNote, isFalse);
+
+      // Attempting `createOrOpenFolderNote('Docs')` must NOT fabricate `Docs/Docs.md`
+      // or insert a duplicate `vault_files` row pointing to `Docs/docs.md`.
+      final strictWorkspace = FileWorkspaceController(
+        lifecycle: lifecycle,
+        filePicker: _FakeFilePicker(),
+        shellLauncher: RecordingOsShellLauncher(),
+        openerRegistry: FileOpenerRegistry(),
+      );
+      addTearDown(strictWorkspace.dispose);
+      await strictWorkspace.attachVault(strictVault, startWatcher: false);
+      await strictWorkspace.createOrOpenFolderNote('Docs');
+
+      final docsRowsAfter = strictVault.index.activeUnder('Docs');
+      expect(
+        docsRowsAfter.where((r) => r.osRelPath == 'Docs/docs.md'),
+        hasLength(1),
+      );
+      expect(
+        strictVault.index.byId(lowerNote.fileId)?.osRelPath,
+        'Docs/docs.md',
+      );
+      expect(
+        strictVault.layout.fileOf('Docs/docs.md').readAsStringSync(),
+        '# lowercase docs',
+      );
+      // On case-insensitive host OSes (Windows/macOS), Docs/Docs.md cannot coexist
+      // with Docs/docs.md so strictly 1 row must remain (no duplicate row inserted).
+      if (Platform.isWindows || Platform.isMacOS) {
+        expect(docsRowsAfter, hasLength(1));
+      }
+
+      // 2. Case-insensitive vault (`caseInsensitive: true`) with UNINDEXED `Docs/docs.md`.
+      final insensitiveDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}ci_vault',
+      );
+      final ciVault = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: insensitiveDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          caseInsensitive: true,
+        ),
+      );
+      addTearDown(ciVault.close);
+
+      await ciVault.layout.directoryOf('Docs').create(recursive: true);
+      // Write directly to disk without scanning/indexing!
+      await ciVault.layout
+          .fileOf('Docs/docs.md')
+          .writeAsString('# unindexed docs');
+      expect(ciVault.index.activeUnder('Docs'), isEmpty);
+
+      expect(resolveFolderNoteOsRelPath(ciVault, 'Docs'), 'Docs/docs.md');
+
+      final ciExplorer = FileExplorerController(vault: ciVault);
+      addTearDown(ciExplorer.dispose);
+      expect(
+        ciExplorer.nodeByPath('Docs')?.folderNoteOsRelPath,
+        'Docs/docs.md',
+      );
+
+      final ciWorkspace = FileWorkspaceController(
+        lifecycle: lifecycle,
+        filePicker: _FakeFilePicker(),
+        shellLauncher: RecordingOsShellLauncher(),
+        openerRegistry: FileOpenerRegistry(),
+      );
+      addTearDown(ciWorkspace.dispose);
+      // Bind vault without scanning away the unindexed file first.
+      await ciWorkspace.attachVault(ciVault, startWatcher: false);
+      // Verify another freshly dropped unindexed case-variant folder note opens with real disk casing.
+      await ciVault.layout.directoryOf('Guides').create(recursive: true);
+      await ciVault.layout
+          .fileOf('Guides/guides.md')
+          .writeAsString('# unindexed guides');
+      expect(ciVault.index.activeUnder('Guides'), isEmpty);
+
+      final openedRecord = await ciWorkspace.createOrOpenFolderNote(
+        'Guides',
+        openInTab: false,
+      );
+      expect(openedRecord, isNotNull);
+      expect(openedRecord!.osRelPath, 'Guides/guides.md');
+      expect(ciVault.index.activeUnder('Guides'), hasLength(1));
+
+      final scanResult = await ciVault.scanAndDerive();
+      expect(scanResult.scan.movedFiles, isEmpty);
+      expect(ciVault.index.activeUnder('Guides'), hasLength(1));
+    });
   });
 }

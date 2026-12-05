@@ -749,23 +749,9 @@ class MobileFilesController extends ChangeNotifier {
                     childRel,
                     privatePrefixes: privatePrefixes,
                   ));
-          String? folderNoteRel;
-          if (!isNested) {
-            folderNoteRel = vault.repository
-                .findFolderNote(childRel)
-                ?.osRelPath;
-            if (folderNoteRel == null) {
-              final expectedRel = folderNotePathForFolder(childRel);
-              if (expectedRel != null &&
-                  FileSystemEntity.typeSync(
-                        vault.layout.absolutePathOf(expectedRel),
-                        followLinks: false,
-                      ) ==
-                      FileSystemEntityType.file) {
-                folderNoteRel = expectedRel;
-              }
-            }
-          }
+          final folderNoteRel = isNested
+              ? null
+              : resolveFolderNoteOsRelPath(vault, childRel);
           foldersByKey[key] = MobileFileItem(
             osRelPath: childRel,
             parentOsRelPath: folderOsRelPath,
