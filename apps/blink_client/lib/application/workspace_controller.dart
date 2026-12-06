@@ -986,6 +986,9 @@ class BlinkWorkspaceController extends ChangeNotifier {
     _lastObservedFileTasks = null;
     _fileVault = null;
     _vault = vault;
+    if (_isMobilePlatform && _destination == BlinkNavDestination.explorer) {
+      _destination = BlinkNavDestination.notes;
+    }
     _mirrorStatus = vault.mirror.currentStatus;
     _statsSub = vault.watchStats().listen((nextStats) {
       _stats = nextStats;
@@ -3101,7 +3104,19 @@ class BlinkWorkspaceController extends ChangeNotifier {
       final previousFileVault = _fileVault;
       final previousFileVaultOwned = _ownsFileVault;
 
-      await _runDraftFlushHooks();
+      final flushError = await _runDraftFlushHooks();
+      if (flushError != null) {
+        final msg = flushError is BlinkException
+            ? '切库前保存当前草稿失败：${flushError.message}，已取消切换以保留未保存内容。'
+            : '切库前保存当前草稿失败，已取消切换以保留未保存内容。';
+        _setVaultError(
+          flushError is BlinkException
+              ? flushError.code
+              : BlinkErrorCode.ioError,
+          msg,
+        );
+        return false;
+      }
       if (previousLegacy != null && previousLegacy.isOpen) {
         try {
           await previousLegacy.mirror.flushNow();
@@ -3411,9 +3426,14 @@ class BlinkWorkspaceController extends ChangeNotifier {
       );
     }
 
-    try {
-      await _runDraftFlushHooks();
-    } catch (_) {}
+    final flushError = await _runDraftFlushHooks();
+    if (flushError != null) {
+      final msg = flushError is BlinkException
+          ? '跳转前保存当前草稿失败：${flushError.message}，已取消跳转以保留未保存内容。'
+          : '跳转前保存当前草稿失败，已取消跳转以保留未保存内容。';
+      showBanner(msg, isError: true);
+      return TaskSourceJumpResult(success: false, errorMessage: msg);
+    }
 
     final currentOpenPath = _currentOpenVaultPath;
     final alreadyActive =

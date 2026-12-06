@@ -7,6 +7,8 @@ import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/mobile_fullscreen_opener_page.dart';
+import 'package:blink_client/ui/vault_switcher_dialog.dart'
+    show describeVaultUnavailableReason;
 
 /// Resolves the ordered list of vaults to present in Tasks filter controls.
 ///
@@ -69,29 +71,6 @@ class _VaultFilterItem {
   final VaultTaskReport? report;
 
   bool get isUnavailable => report != null && !report!.isAvailable;
-}
-
-/// Maps [VaultTaskReport.state] to plain, non-technical Chinese copy (`DEC-033`,
-/// `INV-11`) without exposing raw stack traces or internal engine identifiers.
-String _describeVaultUnavailableReason(VaultTaskReport report) {
-  switch (report.state) {
-    case VaultTaskLoadState.ok:
-      return '正常';
-    case VaultTaskLoadState.unavailable:
-      return '路径不存在或磁盘未挂载';
-    case VaultTaskLoadState.channelMismatch:
-      return '通道不匹配，已按通道隔离规则跳过';
-    case VaultTaskLoadState.formatUnsupported:
-      return '版本过新，请升级应用后查看';
-    case VaultTaskLoadState.migrationInProgress:
-      return '正在迁移或存在未完成的升级恢复';
-    case VaultTaskLoadState.indexNotBuilt:
-      return '索引尚未建立，切换到该数据文件夹即可自动建立';
-    case VaultTaskLoadState.dbIdentityMismatch:
-      return '目录标识与已登记信息不一致，请检查目录';
-    case VaultTaskLoadState.ioError:
-      return '读取异常，请检查目录访问权限后重试';
-  }
 }
 
 /// Cleans a controller error string to a concise, single-line Chinese message
@@ -425,7 +404,7 @@ class BlinkGlobalTasksSidebar extends StatelessWidget {
                       isActive: vault.isActive,
                       isUnavailable: vault.isUnavailable,
                       unavailableReason: vault.isUnavailable
-                          ? _describeVaultUnavailableReason(vault.report!)
+                          ? describeVaultUnavailableReason(vault.report)
                           : null,
                       unavailableDotKey: Key(
                         'global_tasks_vault_unavailable_${vault.id}',
@@ -745,9 +724,6 @@ class _BlinkGlobalTasksPageState extends State<BlinkGlobalTasksPage> {
           );
           return;
         }
-        try {
-          await widget.workspace.flushPendingDrafts();
-        } catch (_) {}
         final switched = await widget.workspace.switchToRegisteredVault(
           task.vaultTargetId,
         );
@@ -1118,7 +1094,7 @@ class _BlinkGlobalTasksPageState extends State<BlinkGlobalTasksPage> {
                     selected: selectedVaultId == vault.id,
                     showWarningDot: vault.isUnavailable,
                     tooltip: vault.isUnavailable
-                        ? '不可用：${_describeVaultUnavailableReason(vault.report!)}'
+                        ? '不可用：${describeVaultUnavailableReason(vault.report)}'
                         : null,
                     onTap: () => globalTasks.setVaultFilter(vault.id),
                   ),
@@ -1212,7 +1188,7 @@ class _BlinkGlobalTasksPageState extends State<BlinkGlobalTasksPage> {
       iconColor = tokens.statusWarn;
       title = '数据文件夹「${selectedVaultItem.displayName}」当前不可用';
       subtitle =
-          '${_describeVaultUnavailableReason(selectedVaultItem.report!)}。你可以切换查看全部数据文件夹，或前往设置检查该目录。';
+          '${describeVaultUnavailableReason(selectedVaultItem.report)}。你可以切换查看全部数据文件夹，或前往设置检查该目录。';
       actions.addAll(<Widget>[
         FilledButton(
           onPressed: () => globalTasks.setVaultFilter(null),
@@ -1383,7 +1359,7 @@ class _UnavailableVaultsBanner extends StatelessWidget {
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(
-                          '• ${report.displayName}：${_describeVaultUnavailableReason(report)}',
+                          '• ${report.displayName}：${describeVaultUnavailableReason(report)}',
                           style: BlinkTypography.metaLabel(
                             tokens,
                             color: tokens.textSecondary,
@@ -1420,8 +1396,16 @@ class _UnavailableVaultsBanner extends StatelessWidget {
                         OutlinedButton.icon(
                           key: const Key('tasks_unavailable_refresh_button'),
                           style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            minimumSize: Size(0, isMobile ? 36 : 30),
+                            visualDensity: isMobile
+                                ? VisualDensity.standard
+                                : VisualDensity.compact,
+                            minimumSize: Size(
+                              isMobile ? 44 : 0,
+                              isMobile ? 44 : 30,
+                            ),
+                            tapTargetSize: isMobile
+                                ? MaterialTapTargetSize.padded
+                                : MaterialTapTargetSize.shrinkWrap,
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
                               vertical: 4,
@@ -1438,8 +1422,16 @@ class _UnavailableVaultsBanner extends StatelessWidget {
                         TextButton.icon(
                           key: const Key('tasks_unavailable_settings_button'),
                           style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            minimumSize: Size(0, isMobile ? 36 : 30),
+                            visualDensity: isMobile
+                                ? VisualDensity.standard
+                                : VisualDensity.compact,
+                            minimumSize: Size(
+                              isMobile ? 44 : 0,
+                              isMobile ? 44 : 30,
+                            ),
+                            tapTargetSize: isMobile
+                                ? MaterialTapTargetSize.padded
+                                : MaterialTapTargetSize.shrinkWrap,
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
                               vertical: 4,
@@ -1507,64 +1499,72 @@ class _MobileFilterChip extends StatelessWidget {
           key: chipKey,
           borderRadius: BorderRadius.circular(999),
           onTap: onTap,
-          child: Container(
-            constraints: const BoxConstraints(minHeight: 34),
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-            decoration: BoxDecoration(
-              color: selected ? selectedFill : tokens.sidebar,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(
-                color: selected ? accent : tokens.borderHairline,
-                width: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+            child: Center(
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 34),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: selected ? selectedFill : tokens.sidebar,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: selected ? accent : tokens.borderHairline,
+                    width: 1,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (icon != null) ...<Widget>[
+                      Icon(
+                        icon,
+                        size: 13,
+                        color: selected
+                            ? accent
+                            : showWarningDot
+                            ? tokens.statusWarn
+                            : tokens.textSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 140),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: BlinkTypography.metaLabel(
+                          tokens,
+                          color: selected ? accent : tokens.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (showWarningDot) ...<Widget>[
+                      const SizedBox(width: 5),
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: tokens.statusWarn,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 5),
+                    Text(
+                      '$count',
+                      style: BlinkTypography.metaLabel(
+                        tokens,
+                        color: selected ? accent : tokens.textMuted,
+                      ).copyWith(fontFeatures: BlinkTypography.tabularFigures),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                if (icon != null) ...<Widget>[
-                  Icon(
-                    icon,
-                    size: 13,
-                    color: selected
-                        ? accent
-                        : showWarningDot
-                        ? tokens.statusWarn
-                        : tokens.textSecondary,
-                  ),
-                  const SizedBox(width: 4),
-                ],
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 140),
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: BlinkTypography.metaLabel(
-                      tokens,
-                      color: selected ? accent : tokens.textPrimary,
-                    ),
-                  ),
-                ),
-                if (showWarningDot) ...<Widget>[
-                  const SizedBox(width: 5),
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: tokens.statusWarn,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                ],
-                const SizedBox(width: 5),
-                Text(
-                  '$count',
-                  style: BlinkTypography.metaLabel(
-                    tokens,
-                    color: selected ? accent : tokens.textMuted,
-                  ).copyWith(fontFeatures: BlinkTypography.tabularFigures),
-                ),
-              ],
             ),
           ),
         ),

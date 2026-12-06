@@ -665,6 +665,15 @@ void main() {
           findsOneWidget,
         );
         expect(find.textContaining('已卸载目录'), findsWidgets);
+        // Verify mobile filter chips and banner actions meet >= 44dp touch targets.
+        final allChipSize = tester.getSize(
+          find.byKey(const Key('global_tasks_mobile_vault_all')),
+        );
+        expect(allChipSize.height, greaterThanOrEqualTo(44.0));
+        final bannerRefreshSize = tester.getSize(
+          find.byKey(const Key('tasks_unavailable_refresh_button')),
+        );
+        expect(bannerRefreshSize.height, greaterThanOrEqualTo(44.0));
         _expectNoForbiddenJargon(tester, 'mobile_global_tasks');
 
         // Filter to Vault B via mobile horizontal chip.

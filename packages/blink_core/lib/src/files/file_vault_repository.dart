@@ -1269,15 +1269,6 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       return requestedLineIndex;
     }
 
-    // 4. Unique normalized text match elsewhere in the file when only one
-    //    instance of that task exists.
-    final uniqueTextMatches = liveTasks
-        .where((e) => e.norm == expectedFingerprint.normalizedText)
-        .toList(growable: false);
-    if (uniqueTextMatches.length == 1) {
-      return uniqueTextMatches.single.item.lineIndex;
-    }
-
     throw BlinkException(
       code: BlinkErrorCode.conflictPreserved,
       message:

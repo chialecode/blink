@@ -1331,5 +1331,201 @@ void main() {
         isTrue,
       );
     });
+
+    test('bounded detach timeout isolates late Vault A sync, queued follow-up, and on-demand download from polluting Vault B (P1-2, INV-03/INV-08)', () async {
+      final paths = BlinkPaths(
+        dataRoot: Directory('${rootTemp.path}/p1_2_app'),
+      );
+      final secretStore = InMemoryBlinkSecretStore(channel: 'blink-dev');
+      final firstCycleEntered = Completer<void>();
+      final releaseFirstCycle = Completer<void>();
+      final factoryEndpoints = <String>[];
+
+      var onVaultB = false;
+      var vaultBOnChangedCalls = 0;
+      final syncCtrl = BlinkSyncController(
+        paths: paths,
+        expectedChannel: BlinkChannel.blinkDev,
+        secretStore: secretStore,
+        lanDiscovery: LanDiscovery(enabled: false),
+        isQuiet: true,
+        enableSseWakeup: false,
+        detachWaitTimeout: const Duration(milliseconds: 40),
+        onVaultDataChanged: () {
+          if (onVaultB) {
+            vaultBOnChangedCalls++;
+          }
+        },
+        relayStoreFactory: (config, _) {
+          factoryEndpoints.add(config.relayEndpoint ?? '');
+          return _BlockingRelayObjectStore(
+            firstCycleEntered: firstCycleEntered,
+            releaseFirstCycle: releaseFirstCycle,
+          );
+        },
+      );
+      final vaultA = await VaultManager.open(
+        VaultConfig(
+          vaultDir: Directory('${rootTemp.path}/p1_2_f1_a'),
+          expectedChannel: BlinkChannel.blinkDev,
+          enableMirrorExporter: false,
+        ),
+      );
+      final vaultB = await VaultManager.open(
+        VaultConfig(
+          vaultDir: Directory('${rootTemp.path}/p1_2_f1_b'),
+          expectedChannel: BlinkChannel.blinkDev,
+          enableMirrorExporter: false,
+        ),
+      );
+      addTearDown(() async {
+        if (!releaseFirstCycle.isCompleted) {
+          releaseFirstCycle.complete();
+        }
+        await syncCtrl.stopForShutdown();
+        syncCtrl.dispose();
+        if (vaultA.isOpen) {
+          await vaultA.checkpointAndClose();
+        }
+        if (vaultB.isOpen) {
+          await vaultB.checkpointAndClose();
+        }
+      });
+
+      await syncCtrl.attachVault(vaultA, vaultDisplayName: '库 A');
+      await syncCtrl.generateAndStoreRelayMasterKey();
+      await syncCtrl.saveRelayConfiguration(
+        enabled: true,
+        protocol: RelayProtocol.webdav,
+        endpoint: 'https://dav.example.test/vault-a/',
+        username: 'user_a',
+        password: 'secret_a',
+      );
+
+      // Start a slow sync on Vault A and queue a follow-up cycle while in flight.
+      final syncAFuture = syncCtrl.syncNow(manual: true);
+      await firstCycleEntered.future;
+      final followUpAFuture = syncCtrl.syncNow(manual: true);
+
+      // Switch to Vault B while Vault A's transport is still hung -> bounded wait lets switch proceed.
+      onVaultB = true;
+      await syncCtrl.attachVault(vaultB, vaultDisplayName: '库 B');
+      expect(syncCtrl.activeVaultId, vaultB.metadata.vaultId);
+      expect(syncCtrl.isSyncing, isFalse);
+      expect(syncCtrl.uiStatus, BlinkSyncUiStatus.unconfigured);
+      expect(syncCtrl.lastErrorCode, isNull);
+
+      // Vault B's syncNow MUST NOT be blocked behind Vault A's hung Future.
+      final syncBResult = await syncCtrl
+          .syncNow(manual: true)
+          .timeout(const Duration(seconds: 2));
+      expect(syncBResult, isNull);
+
+      // Release Vault A's hung cycle with an error after Vault B is attached.
+      releaseFirstCycle.completeError(
+        BlinkException(
+          code: BlinkErrorCode.ioError,
+          message: 'late-vault-a-failure',
+        ),
+      );
+      await syncAFuture;
+      await followUpAFuture;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Vault B state MUST remain completely unpolluted and follow-up must not have fired.
+      expect(syncCtrl.activeVaultId, vaultB.metadata.vaultId);
+      expect(syncCtrl.isSyncing, isFalse);
+      expect(syncCtrl.uiStatus, BlinkSyncUiStatus.unconfigured);
+      expect(syncCtrl.lastErrorCode, isNull);
+      expect(syncCtrl.lastErrorMessage, isNull);
+      expect(vaultBOnChangedCalls, 0);
+      expect(factoryEndpoints, <String>['https://dav.example.test/vault-a/']);
+
+      // Also verify format 2 on-demand download generation isolation across detach timeout.
+      final f2VaultA = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: Directory('${rootTemp.path}/p1_2_f2_a'),
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      final f2VaultB = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: Directory('${rootTemp.path}/p1_2_f2_b'),
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      addTearDown(() async {
+        if (f2VaultA.isOpen) {
+          await f2VaultA.close();
+        }
+        if (f2VaultB.isOpen) {
+          await f2VaultB.close();
+        }
+      });
+
+      final dlStarted = Completer<void>();
+      final dlRelease = Completer<void>();
+      final gatedSecrets = _GatedSecretStore(secretStore);
+      final f2SyncCtrl = BlinkSyncController(
+        paths: BlinkPaths(dataRoot: Directory('${rootTemp.path}/p1_2_f2_app')),
+        expectedChannel: BlinkChannel.blinkDev,
+        secretStore: gatedSecrets,
+        lanDiscovery: LanDiscovery(enabled: false),
+        isQuiet: true,
+        isMobilePlatform: true,
+        enableSseWakeup: false,
+        detachWaitTimeout: const Duration(milliseconds: 40),
+      );
+      addTearDown(() async {
+        if (!dlRelease.isCompleted) {
+          dlRelease.complete();
+        }
+        await f2SyncCtrl.stopForShutdown();
+        f2SyncCtrl.dispose();
+      });
+
+      f2SyncCtrl.settingsStore.saveForVaultSync(
+        f2VaultA.meta.vaultId,
+        const SyncClientConfig(
+          directEnabled: true,
+          directPeerUrl: 'http://127.0.0.1:1',
+        ),
+      );
+      await gatedSecrets.write(
+        BlinkSecretKeys.forVault(
+          f2VaultA.meta.vaultId,
+          BlinkSecretKeys.directDeviceToken,
+        ),
+        'token-a',
+      );
+      await f2SyncCtrl.attachFileVault(f2VaultA, vaultDisplayName: 'F2 A');
+
+      gatedSecrets
+        ..readStarted = dlStarted
+        ..allowReadCompletion = dlRelease;
+      const targetFileId = '01950000-0000-7000-8000-000000000099';
+      final downloadFuture = f2SyncCtrl.downloadFileContent(targetFileId);
+      await dlStarted.future;
+
+      gatedSecrets
+        ..readStarted = null
+        ..allowReadCompletion = null;
+
+      // Switch to F2 Vault B while Vault A download is blocked.
+      await f2SyncCtrl.attachFileVault(f2VaultB, vaultDisplayName: 'F2 B');
+      expect(f2SyncCtrl.activeVaultId, f2VaultB.meta.vaultId);
+      expect(f2SyncCtrl.isFileDownloading(targetFileId), isFalse);
+
+      // Release Vault A download to fail -> must NOT pollute Vault B's transfer state.
+      dlRelease.completeError(
+        const BlinkSecretStoreException('late_error', 'late'),
+      );
+      await downloadFuture;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      final stateOnB = f2SyncCtrl.fileTransferState(targetFileId);
+      expect(stateOnB.hasError, isFalse);
+      expect(f2SyncCtrl.isFileDownloading(targetFileId), isFalse);
+    });
   });
 }

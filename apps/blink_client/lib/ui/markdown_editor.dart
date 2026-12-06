@@ -1119,37 +1119,56 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     final body = _currentSerializedMarkdown();
     final allowDowngrade = _pendingPrivacyDowngrade;
     final hadConflict = _externalConflictDiskBody != null;
-    _isDirty = false;
-    _pendingPrivacyDowngrade = false;
     if (_isFileMode) {
       final ctx = widget.fileOpenerContext;
       final osRelPath = _loadedFileOsRelPath ?? ctx?.file.osRelPath;
-      if (osRelPath != null) {
-        final result = await _persistFileOnLeaveOrShutdown(
-          fileId: entryId,
-          osRelPath: osRelPath,
-          bodyMd: body,
-          baseSha256: _loadedFileBaseSha256,
-          hadExternalConflict: hadConflict,
-          isPrivate: _privacyLocked,
-          originalWasPrivate: ctx?.isPrivate ?? false,
-          allowPrivacyDowngrade: allowDowngrade,
-          workspace: widget.workspace,
+      if (osRelPath == null) {
+        throw BlinkException(
+          code: BlinkErrorCode.ioError,
+          message: '无法定位当前编辑的文件路径，已保留未保存内容。',
         );
-        if (mounted && _loadedEntryId == entryId) {
-          if (result.wroteConflictCopy) {
-            _externalConflictDiskBody = null;
-            _externalConflictDiskSha = null;
-            widget.workspace.fileWorkspace.setTabDirty(entryId, false);
-          } else if (result.record != null) {
-            _lastPersistedBodyMd = body;
-            _loadedFileBaseSha256 = result.record!.contentSha256;
-            _loadedFileMtimeMs = result.record!.mtimeMs;
-            widget.workspace.fileWorkspace.setTabDirty(entryId, false);
-          }
-        }
       }
-      return;
+      final result = await _persistFileOnLeaveOrShutdown(
+        fileId: entryId,
+        osRelPath: osRelPath,
+        bodyMd: body,
+        baseSha256: _loadedFileBaseSha256,
+        hadExternalConflict: hadConflict,
+        isPrivate: _privacyLocked,
+        originalWasPrivate: ctx?.isPrivate ?? false,
+        allowPrivacyDowngrade: allowDowngrade,
+        workspace: widget.workspace,
+      );
+      if (result.wroteConflictCopy) {
+        if (mounted && _loadedEntryId == entryId) {
+          _isDirty = false;
+          _pendingPrivacyDowngrade = false;
+          _externalConflictDiskBody = null;
+          _externalConflictDiskSha = null;
+          widget.workspace.fileWorkspace.setTabDirty(entryId, false);
+        }
+        return;
+      }
+      if (result.record != null) {
+        if (mounted && _loadedEntryId == entryId) {
+          _isDirty = false;
+          _pendingPrivacyDowngrade = false;
+          _lastPersistedBodyMd = body;
+          _loadedFileBaseSha256 = result.record!.contentSha256;
+          _loadedFileMtimeMs = result.record!.mtimeMs;
+          widget.workspace.fileWorkspace.setTabDirty(entryId, false);
+        }
+        return;
+      }
+      if (mounted && _loadedEntryId == entryId) {
+        _isDirty = true;
+        _pendingPrivacyDowngrade = allowDowngrade;
+        widget.workspace.fileWorkspace.setTabDirty(entryId, true);
+      }
+      throw BlinkException(
+        code: BlinkErrorCode.ioError,
+        message: '保存当前编辑的文件失败，已保留未保存内容。',
+      );
     }
     final updated = await _persistNoteSnapshot(
       entryId: entryId,
@@ -1159,13 +1178,26 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       workspace: widget.workspace,
       allowPrivacyDowngrade: allowDowngrade,
     );
-    if (updated != null && mounted && _loadedEntryId == entryId) {
-      _lastPersistedBodyMd = updated.bodyMd;
-      _privacyLocked = updated.isPrivate;
-      _attachedBlobSha256s = List<String>.unmodifiable(
-        updated.imageBlobSha256s,
-      );
+    if (updated != null) {
+      if (mounted && _loadedEntryId == entryId) {
+        _isDirty = false;
+        _pendingPrivacyDowngrade = false;
+        _lastPersistedBodyMd = updated.bodyMd;
+        _privacyLocked = updated.isPrivate;
+        _attachedBlobSha256s = List<String>.unmodifiable(
+          updated.imageBlobSha256s,
+        );
+      }
+      return;
     }
+    if (mounted && _loadedEntryId == entryId) {
+      _isDirty = true;
+      _pendingPrivacyDowngrade = allowDowngrade;
+    }
+    throw BlinkException(
+      code: BlinkErrorCode.ioError,
+      message: '保存当前编辑的笔记失败，已保留未保存内容。',
+    );
   }
 
   Future<bool> _saveNoteNow({

@@ -1823,7 +1823,13 @@ class _VaultManagementCard extends StatelessWidget {
                 FilledButton.tonal(
                   key: Key('${prefix}_switch_${entry.id}'),
                   style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
+                    visualDensity: isMobile
+                        ? VisualDensity.standard
+                        : VisualDensity.compact,
+                    minimumSize: isMobile ? const Size(44, 44) : null,
+                    tapTargetSize: isMobile
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: isLocked ? null : onSwitch,
                   child: const Text('切换'),
@@ -1831,7 +1837,13 @@ class _VaultManagementCard extends StatelessWidget {
               OutlinedButton(
                 key: Key('${prefix}_rename_${entry.id}'),
                 style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
+                  visualDensity: isMobile
+                      ? VisualDensity.standard
+                      : VisualDensity.compact,
+                  minimumSize: isMobile ? const Size(44, 44) : null,
+                  tapTargetSize: isMobile
+                      ? MaterialTapTargetSize.padded
+                      : MaterialTapTargetSize.shrinkWrap,
                 ),
                 onPressed: onRename,
                 child: const Text('重命名'),
@@ -1840,7 +1852,13 @@ class _VaultManagementCard extends StatelessWidget {
                 OutlinedButton(
                   key: Key('${prefix}_set_default_${entry.id}'),
                   style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
+                    visualDensity: isMobile
+                        ? VisualDensity.standard
+                        : VisualDensity.compact,
+                    minimumSize: isMobile ? const Size(44, 44) : null,
+                    tapTargetSize: isMobile
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: isLocked ? null : onSetDefault,
                   child: const Text('设为默认'),
@@ -1854,7 +1872,13 @@ class _VaultManagementCard extends StatelessWidget {
                 child: TextButton(
                   key: Key('${prefix}_remove_${entry.id}'),
                   style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
+                    visualDensity: isMobile
+                        ? VisualDensity.standard
+                        : VisualDensity.compact,
+                    minimumSize: isMobile ? const Size(44, 44) : null,
+                    tapTargetSize: isMobile
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
                     foregroundColor: canRemove
                         ? tokens.statusErr
                         : tokens.textMuted,

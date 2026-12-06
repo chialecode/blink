@@ -1425,11 +1425,13 @@ class BlinkSyncController extends ChangeNotifier {
     FileSyncEngine engine,
     String fileId, {
     SyncTransport? transport,
+    SyncClientConfig? configOverride,
   }) {
     if (!_isFilePrivateForSync(vault, engine, fileId)) {
       return false;
     }
-    return _config.excludePrivateFromRelay ||
+    final activeConfig = configOverride ?? _config;
+    return activeConfig.excludePrivateFromRelay ||
         engine.config.blockPrivateRelay ||
         (transport?.excludesPrivateOps ?? false);
   }
@@ -1470,20 +1472,25 @@ class BlinkSyncController extends ChangeNotifier {
     String fileId, {
     SyncTransport? transport,
   }) async {
+    final generation = _attachGeneration;
+    final configSnapshot = _config;
+    final directConfiguredSnapshot = isDirectConfigured;
+    final relayConfiguredSnapshot = isRelayConfigured;
+    bool isStale() =>
+        _isDisposed || _isStopping || generation != _attachGeneration;
+
     final vault = _fileVault;
     final engine = _fileSyncEngine;
-    if (_isDisposed ||
-        _isStopping ||
-        vault == null ||
-        !vault.isOpen ||
-        engine == null) {
-      _fileTransferStates[fileId] = FileContentTransferState(
-        fileId: fileId,
-        downloadState: FileDownloadState.placeholder,
-        errorCode: BlinkErrorCode.ioError,
-        errorMessage: '数据文件夹或同步引擎尚未就绪，请稍后重试。',
-      );
-      _safeNotify();
+    if (isStale() || vault == null || !vault.isOpen || engine == null) {
+      if (!isStale()) {
+        _fileTransferStates[fileId] = FileContentTransferState(
+          fileId: fileId,
+          downloadState: FileDownloadState.placeholder,
+          errorCode: BlinkErrorCode.ioError,
+          errorMessage: '数据文件夹或同步引擎尚未就绪，请稍后重试。',
+        );
+        _safeNotify();
+      }
       return null;
     }
 
@@ -1508,6 +1515,7 @@ class BlinkSyncController extends ChangeNotifier {
               engine,
               fileId,
               transport: injected,
+              configOverride: configSnapshot,
             )) {
           throw BlinkException(
             code: BlinkErrorCode.privacyBlocked,
@@ -1518,15 +1526,21 @@ class BlinkSyncController extends ChangeNotifier {
           fileId,
           transport: injected,
         );
+        if (isStale()) {
+          return null;
+        }
       } else {
-        if (isDirectConfigured) {
+        if (directConfiguredSnapshot) {
           final token = await secretStore.read(
             _scopedSecretKeyFor(
               vault.meta.vaultId,
               BlinkSecretKeys.directDeviceToken,
             ),
           );
-          final uri = _parseSyncUri(_config.directPeerUrl ?? '');
+          if (isStale()) {
+            return null;
+          }
+          final uri = _parseSyncUri(configSnapshot.directPeerUrl ?? '');
           if (token == null || token.isEmpty || uri == null) {
             directError = BlinkException(
               code: BlinkErrorCode.authRequired,
@@ -1549,16 +1563,27 @@ class BlinkSyncController extends ChangeNotifier {
             } finally {
               directTransport.close();
             }
+            if (isStale()) {
+              return null;
+            }
           }
         }
 
         final shouldTryRelay =
             downloaded == null &&
-            isRelayConfigured &&
+            relayConfiguredSnapshot &&
             (directError == null ||
                 directError.code == BlinkErrorCode.peerAsleep);
         if (shouldTryRelay) {
-          if (_shouldBlockPrivateRelayDownload(vault, engine, fileId)) {
+          if (isStale()) {
+            return null;
+          }
+          if (_shouldBlockPrivateRelayDownload(
+            vault,
+            engine,
+            fileId,
+            configOverride: configSnapshot,
+          )) {
             relayError = BlinkException(
               code: BlinkErrorCode.privacyBlocked,
               message: '该文件为私密内容，已按隐私策略拦截经云端中继下载，请连接局域网直连节点后重试。',
@@ -1567,6 +1592,9 @@ class BlinkSyncController extends ChangeNotifier {
             final secrets = await _loadRelaySecrets(
               vaultId: vault.meta.vaultId,
             );
+            if (isStale()) {
+              return null;
+            }
             if (secrets.masterKey == null) {
               relayError = BlinkException(
                 code: BlinkErrorCode.authRequired,
@@ -1575,14 +1603,15 @@ class BlinkSyncController extends ChangeNotifier {
             } else {
               RelayObjectStore? store;
               try {
-                store = _relayStoreFactory(_config, secrets);
+                store = _relayStoreFactory(configSnapshot, secrets);
                 final relayTransport = EncryptedRelayTransport.forFileSync(
                   store: store,
                   masterKey: secrets.masterKey!,
                   localVaultId: vault.meta.vaultId,
                   expectedChannel: expectedChannel,
                   localDeviceId: vault.deviceId,
-                  excludePrivateFromRelay: _config.excludePrivateFromRelay,
+                  excludePrivateFromRelay:
+                      configSnapshot.excludePrivateFromRelay,
                   stateStore: engine,
                 );
                 downloaded = await engine.downloadFileContent(
@@ -1593,6 +1622,9 @@ class BlinkSyncController extends ChangeNotifier {
                 relayError = error;
               } finally {
                 store?.close();
+              }
+              if (isStale()) {
+                return null;
               }
             }
           }
@@ -1610,6 +1642,9 @@ class BlinkSyncController extends ChangeNotifier {
         }
       }
 
+      if (isStale()) {
+        return null;
+      }
       _activeDownloadFileIds.remove(fileId);
       _onDemandDownloadedFileIds.add(fileId);
       _fileTransferStates[fileId] = FileContentTransferState(
@@ -1621,6 +1656,9 @@ class BlinkSyncController extends ChangeNotifier {
       _safeNotify();
       return downloaded;
     } on BlinkException catch (error) {
+      if (isStale()) {
+        return null;
+      }
       _activeDownloadFileIds.remove(fileId);
       _fileTransferStates[fileId] = FileContentTransferState(
         fileId: fileId,
@@ -1631,6 +1669,9 @@ class BlinkSyncController extends ChangeNotifier {
       _safeNotify();
       return null;
     } on BlinkSecretStoreException catch (error) {
+      if (isStale()) {
+        return null;
+      }
       _activeDownloadFileIds.remove(fileId);
       _fileTransferStates[fileId] = FileContentTransferState(
         fileId: fileId,
@@ -1641,6 +1682,9 @@ class BlinkSyncController extends ChangeNotifier {
       _safeNotify();
       return null;
     } catch (error) {
+      if (isStale()) {
+        return null;
+      }
       _activeDownloadFileIds.remove(fileId);
       _fileTransferStates[fileId] = FileContentTransferState(
         fileId: fileId,
@@ -1994,6 +2038,10 @@ class BlinkSyncController extends ChangeNotifier {
         await followUp.timeout(const Duration(seconds: 2));
       } catch (_) {}
     }
+    _syncInFlight = null;
+    _followUpSyncFuture = null;
+    _followUpManual = false;
+    _isSyncing = false;
     if (_inFlightFileDownloads.isNotEmpty) {
       try {
         await Future.wait<void>(
@@ -2577,6 +2625,7 @@ class BlinkSyncController extends ChangeNotifier {
     if (_isDisposed || _isStopping) {
       return Future<SyncRunResult?>.value(null);
     }
+    final generation = _attachGeneration;
     if (_syncInFlight != null) {
       if (manual) {
         _followUpManual = true;
@@ -2594,17 +2643,27 @@ class BlinkSyncController extends ChangeNotifier {
           if (identical(_followUpSyncFuture, followUpFuture)) {
             _followUpSyncFuture = null;
           }
+          if (_isDisposed || _isStopping || generation != _attachGeneration) {
+            if (!completer.isCompleted) {
+              completer.complete(null);
+            }
+            return;
+          }
           final runManual = _followUpManual;
           _followUpManual = false;
           try {
             if (_isDisposed ||
                 _isStopping ||
+                generation != _attachGeneration ||
                 !isConfigured ||
                 (!runManual && _uiStatus == BlinkSyncUiStatus.deviceRevoked)) {
               completer.complete(null);
               return;
             }
-            final result = await _startSyncFuture(manual: runManual);
+            final result = await _startSyncFuture(
+              manual: runManual,
+              generation: generation,
+            );
             completer.complete(result);
           } catch (error, stack) {
             if (!completer.isCompleted) {
@@ -2615,25 +2674,36 @@ class BlinkSyncController extends ChangeNotifier {
       );
       return followUpFuture;
     }
-    return _startSyncFuture(manual: manual);
+    return _startSyncFuture(manual: manual, generation: generation);
   }
 
-  Future<SyncRunResult?> _startSyncFuture({required bool manual}) {
+  Future<SyncRunResult?> _startSyncFuture({
+    required bool manual,
+    int? generation,
+  }) {
+    final expectedGeneration = generation ?? _attachGeneration;
     final completer = Completer<SyncRunResult?>();
     final future = completer.future;
     _syncInFlight = future;
     unawaited(() async {
       try {
-        final result = await _runSyncCycle(manual: manual);
+        final result = await _runSyncCycle(
+          manual: manual,
+          generation: expectedGeneration,
+        );
         if (identical(_syncInFlight, future)) {
           _syncInFlight = null;
         }
-        completer.complete(result);
+        if (!completer.isCompleted) {
+          completer.complete(result);
+        }
       } catch (error, stack) {
         if (identical(_syncInFlight, future)) {
           _syncInFlight = null;
         }
-        completer.completeError(error, stack);
+        if (!completer.isCompleted) {
+          completer.completeError(error, stack);
+        }
       }
     }());
     return future;
@@ -2725,12 +2795,22 @@ class BlinkSyncController extends ChangeNotifier {
     }
   }
 
-  Future<SyncRunResult?> _runSyncCycle({required bool manual}) async {
+  Future<SyncRunResult?> _runSyncCycle({
+    required bool manual,
+    int? generation,
+  }) async {
+    final expectedGeneration = generation ?? _attachGeneration;
+    final configSnapshot = _config;
+    final directConfiguredSnapshot = isDirectConfigured;
+    final relayConfiguredSnapshot = isRelayConfigured;
+    bool isStale() =>
+        _isDisposed || _isStopping || expectedGeneration != _attachGeneration;
+
     final vault = _vault;
-    if (_isDisposed || _isStopping || vault == null || !vault.isOpen) {
+    if (isStale() || vault == null || !vault.isOpen) {
       return null;
     }
-    if (!isConfigured) {
+    if (!directConfiguredSnapshot && !relayConfiguredSnapshot) {
       _recomputeBaselineStatus();
       _safeNotify();
       return null;
@@ -2751,13 +2831,19 @@ class BlinkSyncController extends ChangeNotifier {
     try {
       // 1. Channel A: Direct LAN/Tailscale sync first (full `#private` support).
       final syncVaultId = vault.metadata.vaultId;
-      if (isDirectConfigured) {
+      if (directConfiguredSnapshot) {
+        if (isStale()) {
+          return null;
+        }
         _activeChannelLabel = '局域网/Tailscale 直连';
         _safeNotify();
         final token = await secretStore.read(
           _scopedSecretKeyFor(syncVaultId, BlinkSecretKeys.directDeviceToken),
         );
-        final uri = _parseSyncUri(_config.directPeerUrl ?? '');
+        if (isStale()) {
+          return null;
+        }
+        final uri = _parseSyncUri(configSnapshot.directPeerUrl ?? '');
         if (token == null || token.isEmpty || uri == null) {
           directError = BlinkException(
             code: BlinkErrorCode.authRequired,
@@ -2779,19 +2865,28 @@ class BlinkSyncController extends ChangeNotifier {
           } finally {
             transport.close();
           }
+          if (isStale()) {
+            return null;
+          }
         }
       }
 
       // 2. Channel B: E2EE WebDAV/S3 async relay (runs when enabled, including
       //    graceful async fallback while desktop peer is asleep).
       final shouldTryRelay =
-          isRelayConfigured &&
+          relayConfiguredSnapshot &&
           (directError == null ||
               directError.code == BlinkErrorCode.peerAsleep);
       if (shouldTryRelay) {
-        _activeChannelLabel = 'E2EE ${_config.relayProtocol.label} 异步中继';
+        if (isStale()) {
+          return null;
+        }
+        _activeChannelLabel = 'E2EE ${configSnapshot.relayProtocol.label} 异步中继';
         _safeNotify();
         final secrets = await _loadRelaySecrets(vaultId: syncVaultId);
+        if (isStale()) {
+          return null;
+        }
         if (secrets.masterKey == null) {
           relayError = BlinkException(
             code: BlinkErrorCode.authRequired,
@@ -2800,19 +2895,19 @@ class BlinkSyncController extends ChangeNotifier {
         } else {
           RelayObjectStore? store;
           try {
-            store = _relayStoreFactory(_config, secrets);
+            store = _relayStoreFactory(configSnapshot, secrets);
             final relayTransport = EncryptedRelayTransport(
               store: store,
               masterKey: secrets.masterKey!,
               localVaultId: vault.metadata.vaultId,
               expectedChannel: expectedChannel,
               localDeviceId: vault.localDeviceId,
-              excludePrivateFromRelay: _config.excludePrivateFromRelay,
+              excludePrivateFromRelay: configSnapshot.excludePrivateFromRelay,
               stateStore: vault.syncEngine,
             );
             final res = await vault.syncEngine.syncWithTransport(
               relayTransport,
-              excludePrivate: _config.excludePrivateFromRelay,
+              excludePrivate: configSnapshot.excludePrivateFromRelay,
             );
             combinedResult = combinedResult == null
                 ? res
@@ -2823,17 +2918,32 @@ class BlinkSyncController extends ChangeNotifier {
           } finally {
             store?.close();
           }
+          if (isStale()) {
+            return null;
+          }
         }
+      }
+
+      if (isStale()) {
+        return null;
       }
 
       // Refresh live vault sync counters before finalizing status.
       if (vault.isOpen) {
         final snap = vault.syncEngine.getSyncStatus();
+        final nextConflicts = await vault.syncEngine.listOpenConflicts();
+        if (isStale()) {
+          return null;
+        }
         _pendingOutboxCount = snap.pendingOutboxCount;
         _openConflictCount = snap.openConflictCount;
         _lastObservedSeqId = snap.latestSeqId;
         _lastSyncedAtUtc = snap.lastSyncedAtUtc;
-        _openConflicts = await vault.syncEngine.listOpenConflicts();
+        _openConflicts = nextConflicts;
+      }
+
+      if (isStale()) {
+        return null;
       }
 
       _isSyncing = false;
@@ -2847,6 +2957,9 @@ class BlinkSyncController extends ChangeNotifier {
         _applyBlinkException(directError);
         if (directError.code == BlinkErrorCode.deviceRevoked) {
           await _stopSseWakeupLoop();
+          if (isStale()) {
+            return null;
+          }
         }
       } else if (relayError != null && !anySucceeded) {
         _applyBlinkException(relayError);
@@ -2856,7 +2969,7 @@ class BlinkSyncController extends ChangeNotifier {
         if (_openConflictCount > 0) {
           _uiStatus = BlinkSyncUiStatus.conflictPending;
         } else if (_lastSkippedPrivateCount > 0 &&
-            !isDirectConfigured &&
+            !directConfiguredSnapshot &&
             _pendingOutboxCount > 0) {
           _uiStatus = BlinkSyncUiStatus.privacyBlocked;
           _lastErrorCode = BlinkErrorCode.privacyBlocked;
@@ -2875,6 +2988,9 @@ class BlinkSyncController extends ChangeNotifier {
         }
       }
 
+      if (isStale()) {
+        return null;
+      }
       if (combinedResult != null &&
           (combinedResult.appliedOps > 0 ||
               combinedResult.conflictsCreated > 0)) {
@@ -2883,6 +2999,9 @@ class BlinkSyncController extends ChangeNotifier {
       _safeNotify();
       return combinedResult;
     } on BlinkSecretStoreException catch (error) {
+      if (isStale()) {
+        return null;
+      }
       _isSyncing = false;
       _setError(
         BlinkErrorCode.authRequired,
@@ -2890,6 +3009,9 @@ class BlinkSyncController extends ChangeNotifier {
       );
       return null;
     } catch (_) {
+      if (isStale()) {
+        return null;
+      }
       _isSyncing = false;
       _setError(BlinkErrorCode.ioError, '同步过程中发生异常，本地变更已安全保留。');
       return null;
@@ -3442,6 +3564,10 @@ class BlinkSyncController extends ChangeNotifier {
         await Future.wait<void>(pendingDownloads).timeout(waitBudget);
       } catch (_) {}
     }
+    _syncInFlight = null;
+    _followUpSyncFuture = null;
+    _followUpManual = false;
+    _isSyncing = false;
     await _stopDesktopHostInternal();
     await _detachFileSyncEngine();
     _vault = null;

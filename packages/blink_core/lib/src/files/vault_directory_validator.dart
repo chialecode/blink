@@ -297,10 +297,13 @@ abstract final class VaultDirectoryValidator {
   }
 
   /// Searches subdirectories below [candidateDir] (never following symlinks or
-  /// junctions, `INV-12`) in a background isolate and returns the absolute path
-  /// of the first nested directory containing a `vault.json` with
-  /// [VaultJsonProbe.marksVaultRoot], or `null` when none is found (`INV-06`).
+  /// junctions on descendants, `INV-12`) in a background isolate and returns
+  /// the absolute path of the first nested directory containing a `vault.json`
+  /// with [VaultJsonProbe.marksVaultRoot], or `null` when none is found
+  /// (`INV-06`).
   ///
+  /// Resolves symlinks and Windows directory junctions on [candidateDir] itself
+  /// first so a symlinked root cannot bypass the descendant nested-vault guard.
   /// Does NOT inspect [candidateDir] itself; only strict descendants.
   static Future<String?> findDescendantVaultRoot(
     Directory candidateDir, {
@@ -311,15 +314,17 @@ abstract final class VaultDirectoryValidator {
     if (raw.trim().isEmpty) {
       return null;
     }
-    final rootAbs = _trimTrailingSeparators(p.normalize(p.absolute(raw)));
-    final rootIo = path_rules.toExtendedLengthPath(rootAbs);
-    final type = _safeEntityTypeSync(rootIo);
+    final resolvedAbs = _trimTrailingSeparators(
+      _resolveAbsoluteWithBestEffortSymlinks(raw),
+    );
+    final resolvedIo = path_rules.toExtendedLengthPath(resolvedAbs);
+    final type = _safeEntityTypeSync(resolvedIo, followLinks: true);
     if (type != FileSystemEntityType.directory) {
       return null;
     }
     return Isolate.run<String?>(
       () => _findDescendantVaultRootSync(
-        rootAbs,
+        resolvedAbs,
         maxDepth: maxDepth,
         maxDirsVisited: maxDirsVisited,
       ),

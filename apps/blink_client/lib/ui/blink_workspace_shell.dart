@@ -324,6 +324,18 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       _searchController.clear();
       unawaited(_tasksController.bindVault(current));
       unawaited(_memoEditorController.loadInboxDraft(resetIfMissing: true));
+      if (current != null &&
+          _lastLayoutIsMobile &&
+          widget.workspace.destination == BlinkNavDestination.explorer) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              _lastLayoutIsMobile &&
+              widget.workspace.isLegacyFormat1 &&
+              widget.workspace.destination == BlinkNavDestination.explorer) {
+            widget.workspace.setDestination(BlinkNavDestination.notes);
+          }
+        });
+      }
     }
     final currentFileVault = widget.workspace.fileVault;
     if (!identical(currentFileVault, _lastBoundFileVault)) {
@@ -1361,6 +1373,9 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
                 destination: BlinkNavDestination.notes,
                 icon: Icons.description_outlined,
                 label: '笔记',
+                selectedOverride:
+                    active == BlinkNavDestination.notes ||
+                    active == BlinkNavDestination.explorer,
               ),
             tab(
               itemKey: const Key('nav_tasks'),

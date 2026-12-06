@@ -8,24 +8,22 @@ import 'package:blink_client/application/path_utils.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 
 /// Concise, anti-jargon Chinese description for an unavailable vault report
-/// (`INV-11`).
+/// (`DEC-033`, `INV-11`), mapped strictly from [VaultTaskReport.state] so raw
+/// English engineering messages, internal `.blink/db/blink.db` paths, and
+/// SQLite exception strings never leak into user-facing UI.
 String describeVaultUnavailableReason(VaultTaskReport? report) {
   if (report == null || report.isAvailable) {
     return '';
   }
-  final customMessage = report.errorMessage?.trim();
-  if (customMessage != null && customMessage.isNotEmpty) {
-    return customMessage;
-  }
   return switch (report.state) {
     VaultTaskLoadState.ok => '',
-    VaultTaskLoadState.unavailable => '目录缺失或磁盘未挂载',
-    VaultTaskLoadState.channelMismatch => '通道不匹配',
-    VaultTaskLoadState.formatUnsupported => '需要更新版本客户端',
-    VaultTaskLoadState.migrationInProgress => '格式迁移未完成',
-    VaultTaskLoadState.indexNotBuilt => '索引尚未建立',
-    VaultTaskLoadState.dbIdentityMismatch => '目录身份不一致',
-    VaultTaskLoadState.ioError => '读取目录失败',
+    VaultTaskLoadState.unavailable => '路径不存在或磁盘未挂载',
+    VaultTaskLoadState.channelMismatch => '通道不匹配，已按通道隔离规则跳过',
+    VaultTaskLoadState.formatUnsupported => '版本过新，请升级应用后查看',
+    VaultTaskLoadState.migrationInProgress => '正在迁移或存在未完成的升级恢复',
+    VaultTaskLoadState.indexNotBuilt => '索引尚未建立，切换到该数据文件夹即可自动建立',
+    VaultTaskLoadState.dbIdentityMismatch => '目录标识与已登记信息不一致，请检查目录',
+    VaultTaskLoadState.ioError => '读取异常，请检查目录访问权限后重试',
   };
 }
 

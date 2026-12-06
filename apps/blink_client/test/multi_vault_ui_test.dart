@@ -440,6 +440,11 @@ void main() {
           ),
           findsOneWidget,
         );
+        // P2-1: unavailable vault must display anti-jargon Chinese copy, never raw English / internal DB paths.
+        expect(find.textContaining('路径不存在或磁盘未挂载'), findsWidgets);
+        expect(find.textContaining('Vault folder is missing'), findsNothing);
+        expect(find.textContaining('.blink/db/blink.db'), findsNothing);
+        expect(find.textContaining('SqliteException'), findsNothing);
         _expectNoForbiddenJargon(tester, 'vault_switcher_dialog');
 
         // Clicking unavailable vault shows inline error and keeps dialog open + original vault intact.
@@ -481,6 +486,26 @@ void main() {
         );
         expect(searchField.controller?.text ?? '', isEmpty);
         expect(find.textContaining('探索日记'), findsNothing);
+
+        // Close search modal and verify Settings -> Storage card for unavailable vault also uses Chinese copy.
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        fixture.workspace.openSettingsCategory(SettingsCategory.storage);
+        await tester.pumpAndSettle();
+        final missingCard = find.byKey(
+          Key('desktop_vault_card_${missingEntry.id}'),
+        );
+        expect(missingCard, findsOneWidget);
+        expect(
+          find.descendant(
+            of: missingCard,
+            matching: find.textContaining('路径不存在或磁盘未挂载'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('Vault folder is missing'), findsNothing);
+        expect(find.textContaining('.blink/db/blink.db'), findsNothing);
+        expect(find.textContaining('SqliteException'), findsNothing);
       },
     );
 
@@ -863,6 +888,13 @@ void main() {
         expect(find.byKey(const Key('vault_switch_button')), findsNothing);
         expect(find.byKey(const Key('vault_reset_button')), findsNothing);
         expect(find.byKey(const Key('desktop_vault_list')), findsNothing);
+        // Verify mobile vault card action buttons meet >= 44dp touch targets.
+        final mobileRenameBtn = find.byKey(
+          Key('mobile_vault_action_rename_${primaryEntry.id}'),
+        );
+        final mobileRenameSize = tester.getSize(mobileRenameBtn);
+        expect(mobileRenameSize.height, greaterThanOrEqualTo(44.0));
+        expect(mobileRenameSize.width, greaterThanOrEqualTo(44.0));
         _expectNoForbiddenJargon(tester, 'mobile_settings_storage');
 
         // Verify narrow 360px viewport also has zero horizontal overflow.

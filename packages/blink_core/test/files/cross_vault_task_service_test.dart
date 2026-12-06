@@ -829,5 +829,57 @@ void main() {
         ),
       );
     });
+
+    test('deleting the second of two duplicate-text tasks rejects stale toggle with conflictPreserved without mutating the first task (INV-01)', () async {
+      final dir = Directory(p.join(tempRoot.path, 'dup_task_conflict'));
+      final vault = await FileVault.create(f2Config(dir));
+      final note = await vault.repository.createNote(
+        title: '账单核对',
+        bodyMd: '# 账单\n- [x] 核对账单\n- [ ] 核对账单\n',
+      );
+      await vault.scanAndDerive();
+      final vaultId = vault.meta.vaultId;
+      await vault.close();
+
+      final target = CrossVaultTarget(
+        id: 'dup-target',
+        displayName: '账单库',
+        directory: dir,
+        expectedVaultId: vaultId,
+      );
+      final snap = await service.queryTasks(
+        targets: <CrossVaultTarget>[target],
+        expectedChannel: BlinkChannel.blinkDev,
+      );
+      expect(snap.tasks, hasLength(2));
+      final secondTask = snap.tasks.firstWhere(
+        (t) => t.occurrenceIndex == 1 && t.status == TaskStatus.open,
+      );
+
+      // Externally delete the second duplicate task, leaving only the first done task.
+      final diskFile = File(p.join(dir.path, note.osRelPath));
+      await diskFile.writeAsString('# 账单\n- [x] 核对账单\n');
+
+      await expectLater(
+        () => service.updateTaskStatus(
+          task: secondTask,
+          target: target,
+          newStatus: TaskStatus.done,
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+        throwsA(
+          isA<BlinkException>()
+              .having((e) => e.code, 'code', BlinkErrorCode.conflictPreserved)
+              .having(
+                (e) => e.diagnostics.single.code,
+                'diagnostic',
+                FileVaultDiagnosticCodes.taskLineChanged,
+              ),
+        ),
+      );
+
+      // First task MUST remain untouched (`- [x] 核对账单`).
+      expect(await diskFile.readAsString(), '# 账单\n- [x] 核对账单\n');
+    });
   });
 }

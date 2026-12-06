@@ -574,5 +574,70 @@ void main() {
         expect(addPlainOptIn.isValid, isTrue);
       },
     );
+
+    test('symlink or junction root pointing to a parent with a nested vault is rejected by findDescendantVaultRoot, validateForRegistration, and FileVault.create (INV-06)', () async {
+      final realParent = Directory(p.join(tempRoot.path, 'real_outer'))
+        ..createSync(recursive: true);
+      final nestedChild = Directory(p.join(realParent.path, 'nested_prod'));
+      final childVault = await FileVault.create(
+        f2Config(nestedChild, channel: BlinkChannel.blink),
+      );
+      await childVault.close();
+
+      final linkPath = p.join(tempRoot.path, 'outer_link');
+      var linkCreated = false;
+      try {
+        Link(linkPath).createSync(realParent.path);
+        linkCreated = true;
+      } on FileSystemException {
+        if (Platform.isWindows) {
+          final res = Process.runSync('cmd', <String>[
+            '/c',
+            'mklink',
+            '/J',
+            linkPath,
+            realParent.path,
+          ]);
+          linkCreated = res.exitCode == 0;
+        }
+      }
+      expect(
+        linkCreated,
+        isTrue,
+        reason: 'Expected directory link/junction creation to succeed',
+      );
+
+      final linkedDir = Directory(linkPath);
+      final descendant = await VaultDirectoryValidator.findDescendantVaultRoot(
+        linkedDir,
+      );
+      expect(descendant, isNotNull);
+
+      final validation = await VaultDirectoryValidator.validateForRegistration(
+        candidateDir: linkedDir,
+        expectedChannel: BlinkChannel.blinkDev,
+        existingVaults: const <RegisteredVaultRef>[],
+        allowCreateNew: true,
+      );
+      expect(validation.isValid, isFalse);
+      expect(
+        validation.diagnosticCode,
+        FileVaultDiagnosticCodes.vaultContainsNestedVault,
+      );
+
+      await expectLater(
+        () => FileVault.create(f2Config(linkedDir)),
+        throwsA(
+          isA<BlinkException>()
+              .having((e) => e.code, 'code', BlinkErrorCode.invalidArgument)
+              .having(
+                (e) => e.diagnostics.single.code,
+                'diagnostic',
+                FileVaultDiagnosticCodes.vaultContainsNestedVault,
+              ),
+        ),
+      );
+      expect(File(p.join(realParent.path, 'vault.json')).existsSync(), isFalse);
+    });
   });
 }

@@ -646,111 +646,166 @@ void main() {
     });
   });
 
-  group(
-    'Safe vault switch lifecycle & real per-vault sync/secret isolation',
-    () {
-      test('flushes drafts BEFORE switch, preserves old vault on failed switch, and isolates sync & secrets per vault', () async {
-        final h = await _Harness.create();
-        addTearDown(h.dispose);
+  group('Safe vault switch lifecycle & real per-vault sync/secret isolation', () {
+    test('flushes drafts BEFORE switch, preserves old vault on failed switch, and isolates sync & secrets per vault', () async {
+      final h = await _Harness.create();
+      addTearDown(h.dispose);
 
-        final vaultAEntry = h.workspace.activeRegisteredVault!;
-        final vaultAId = h.workspace.fileVault!.meta.vaultId;
-        final vaultBDir = Directory(pathJoin(h.tempRoot.path, 'vault_b'));
-        final vaultBEntry = await h.workspace.createAndRegisterVault(
-          path: vaultBDir.path,
-          displayName: 'Vault B',
-          switchImmediately: false,
-        );
-        expect(vaultBEntry, isNotNull);
+      final vaultAEntry = h.workspace.activeRegisteredVault!;
+      final vaultAId = h.workspace.fileVault!.meta.vaultId;
+      final vaultBDir = Directory(pathJoin(h.tempRoot.path, 'vault_b'));
+      final vaultBEntry = await h.workspace.createAndRegisterVault(
+        path: vaultBDir.path,
+        displayName: 'Vault B',
+        switchImmediately: false,
+      );
+      expect(vaultBEntry, isNotNull);
 
-        // Configure relay sync + master key on Vault A.
-        await h.sync.generateAndStoreRelayMasterKey();
-        await h.sync.saveRelayConfiguration(
-          enabled: true,
-          protocol: RelayProtocol.webdav,
-          endpoint: 'https://dav.example.test/vault-a',
-          username: 'alice',
-          password: 'secret-password-a',
-        );
-        expect(h.sync.config.relayEnabled, isTrue);
-        expect(h.sync.hasRelayMasterKey, isTrue);
-        expect(h.sync.isSyncEnabledForVault(vaultAId), isTrue);
-        expect(h.sync.isSyncEnabledForVault(vaultBEntry!.vaultId), isFalse);
+      // Configure relay sync + master key on Vault A.
+      await h.sync.generateAndStoreRelayMasterKey();
+      await h.sync.saveRelayConfiguration(
+        enabled: true,
+        protocol: RelayProtocol.webdav,
+        endpoint: 'https://dav.example.test/vault-a',
+        username: 'alice',
+        password: 'secret-password-a',
+      );
+      expect(h.sync.config.relayEnabled, isTrue);
+      expect(h.sync.hasRelayMasterKey, isTrue);
+      expect(h.sync.isSyncEnabledForVault(vaultAId), isTrue);
+      expect(h.sync.isSyncEnabledForVault(vaultBEntry!.vaultId), isFalse);
 
-        // Register draft flush hook verifying Vault A is STILL open when hook fires.
-        String? flushedIntoVaultId;
-        Future<void> flushHook() async {
-          final current = h.workspace.fileVault;
-          flushedIntoVaultId = current?.meta.vaultId;
-          if (current != null && current.isOpen) {
-            await current.writer.writeString(
-              'draft_saved.md',
-              '# 切库前自动刷盘的草稿\n',
-            );
-          }
+      // Register draft flush hook verifying Vault A is STILL open when hook fires.
+      String? flushedIntoVaultId;
+      Future<void> flushHook() async {
+        final current = h.workspace.fileVault;
+        flushedIntoVaultId = current?.meta.vaultId;
+        if (current != null && current.isOpen) {
+          await current.writer.writeString('draft_saved.md', '# 切库前自动刷盘的草稿\n');
         }
+      }
 
-        h.workspace.addDraftFlushHook(flushHook);
-        addTearDown(() => h.workspace.removeDraftFlushHook(flushHook));
+      h.workspace.addDraftFlushHook(flushHook);
+      addTearDown(() => h.workspace.removeDraftFlushHook(flushHook));
 
-        // Attempt failed switch to a production-channel vault -> MUST keep Vault A open!
-        final prodDir = Directory(pathJoin(h.tempRoot.path, 'wrong_channel'));
-        final prodVault = await FileVault.create(
-          FileVaultConfig(
-            vaultDir: prodDir,
-            expectedChannel: BlinkChannel.blink,
-          ),
-        );
-        await prodVault.close();
+      // Attempt failed switch to a production-channel vault -> MUST keep Vault A open!
+      final prodDir = Directory(pathJoin(h.tempRoot.path, 'wrong_channel'));
+      final prodVault = await FileVault.create(
+        FileVaultConfig(vaultDir: prodDir, expectedChannel: BlinkChannel.blink),
+      );
+      await prodVault.close();
 
-        final failedSwitch = await h.workspace.switchVaultDirectory(
-          prodDir.path,
-        );
-        expect(failedSwitch, isFalse);
-        expect(h.workspace.vaultErrorCode, BlinkErrorCode.channelMismatch);
-        expect(h.workspace.fileVault?.isOpen, isTrue);
-        expect(h.workspace.fileVault?.meta.vaultId, vaultAId);
-        // Draft was still safely flushed to Vault A!
-        expect(flushedIntoVaultId, vaultAId);
-        expect(
-          File(pathJoin(vaultAEntry.path, 'draft_saved.md')).existsSync(),
-          isTrue,
-        );
+      final failedSwitch = await h.workspace.switchVaultDirectory(prodDir.path);
+      expect(failedSwitch, isFalse);
+      expect(h.workspace.vaultErrorCode, BlinkErrorCode.channelMismatch);
+      expect(h.workspace.fileVault?.isOpen, isTrue);
+      expect(h.workspace.fileVault?.meta.vaultId, vaultAId);
+      // Draft was still safely flushed to Vault A!
+      expect(flushedIntoVaultId, vaultAId);
+      expect(
+        File(pathJoin(vaultAEntry.path, 'draft_saved.md')).existsSync(),
+        isTrue,
+      );
 
-        // Now perform real switch to Vault B.
-        flushedIntoVaultId = null;
-        final switchedToB = await h.workspace.switchToRegisteredVault(
-          vaultBEntry.id,
-        );
-        expect(switchedToB, isTrue);
-        expect(flushedIntoVaultId, vaultAId);
-        expect(h.workspace.fileVault?.meta.vaultId, vaultBEntry.vaultId);
-        expect(h.workspace.activeVaultDisplayName, 'Vault B');
-        expect(h.lifecycle.settings.customVaultPath, vaultBEntry.path);
+      // Now perform real switch to Vault B.
+      flushedIntoVaultId = null;
+      final switchedToB = await h.workspace.switchToRegisteredVault(
+        vaultBEntry.id,
+      );
+      expect(switchedToB, isTrue);
+      expect(flushedIntoVaultId, vaultAId);
+      expect(h.workspace.fileVault?.meta.vaultId, vaultBEntry.vaultId);
+      expect(h.workspace.activeVaultDisplayName, 'Vault B');
+      expect(h.lifecycle.settings.customVaultPath, vaultBEntry.path);
 
-        // Vault B MUST have completely isolated sync config & secrets (zero Vault A leak!).
-        expect(h.sync.activeVaultId, vaultBEntry.vaultId);
-        expect(h.sync.activeVaultDisplayName, 'Vault B');
-        expect(h.sync.config.relayEnabled, isFalse);
-        expect(h.sync.config.relayEndpoint, isNull);
-        expect(h.sync.hasRelayMasterKey, isFalse);
-        expect(h.sync.hasWebDavCredentials, isFalse);
-        expect(
-          File(pathJoin(vaultBEntry.path, 'draft_saved.md')).existsSync(),
-          isFalse,
-        );
+      // Vault B MUST have completely isolated sync config & secrets (zero Vault A leak!).
+      expect(h.sync.activeVaultId, vaultBEntry.vaultId);
+      expect(h.sync.activeVaultDisplayName, 'Vault B');
+      expect(h.sync.config.relayEnabled, isFalse);
+      expect(h.sync.config.relayEndpoint, isNull);
+      expect(h.sync.hasRelayMasterKey, isFalse);
+      expect(h.sync.hasWebDavCredentials, isFalse);
+      expect(
+        File(pathJoin(vaultBEntry.path, 'draft_saved.md')).existsSync(),
+        isFalse,
+      );
 
-        // Switch back to Vault A via legacy resetVaultToDefault -> customVaultPath == null & Vault A sync restored!
-        final resetOk = await h.workspace.resetVaultToDefault();
-        expect(resetOk, isTrue);
-        expect(h.workspace.fileVault?.meta.vaultId, vaultAId);
-        expect(h.lifecycle.settings.customVaultPath, isNull);
-        expect(h.sync.activeVaultId, vaultAId);
-        expect(h.sync.config.relayEnabled, isTrue);
-        expect(h.sync.config.relayEndpoint, 'https://dav.example.test/vault-a');
-        expect(h.sync.hasRelayMasterKey, isTrue);
-        expect(h.sync.hasWebDavCredentials, isTrue);
-      });
-    },
-  );
+      // Switch back to Vault A via legacy resetVaultToDefault -> customVaultPath == null & Vault A sync restored!
+      final resetOk = await h.workspace.resetVaultToDefault();
+      expect(resetOk, isTrue);
+      expect(h.workspace.fileVault?.meta.vaultId, vaultAId);
+      expect(h.lifecycle.settings.customVaultPath, isNull);
+      expect(h.sync.activeVaultId, vaultAId);
+      expect(h.sync.config.relayEnabled, isTrue);
+      expect(h.sync.config.relayEndpoint, 'https://dav.example.test/vault-a');
+      expect(h.sync.hasRelayMasterKey, isTrue);
+      expect(h.sync.hasWebDavCredentials, isTrue);
+    });
+
+    test('draft flush failure aborts vault switch and cross-vault jump without detaching active vault (P1-3, INV-01/INV-07)', () async {
+      final h = await _Harness.create();
+      addTearDown(h.dispose);
+
+      final vaultAEntry = h.workspace.activeRegisteredVault!;
+      final vaultAId = h.workspace.fileVault!.meta.vaultId;
+
+      final vaultBDir = Directory(pathJoin(h.tempRoot.path, 'flush_guard_b'));
+      final seedB = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: vaultBDir,
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      final writtenB = await seedB.writer.writeString(
+        'todo_b.md',
+        '# 库 B\n- [ ] 待跳转的库B任务\n',
+      );
+      await seedB.derivations.deriveFile(writtenB.fileId!);
+      await seedB.close();
+
+      final vaultBEntry = await h.workspace.registerExistingVault(
+        path: vaultBDir.path,
+        displayName: 'Vault B',
+        switchImmediately: false,
+      );
+      expect(vaultBEntry, isNotNull);
+      final taskInB = h.workspace.globalTasks.allTasks.firstWhere(
+        (t) => t.title == '待跳转的库B任务',
+      );
+
+      Future<void> failingFlush() async {
+        throw BlinkException(code: BlinkErrorCode.ioError, message: '磁盘空间不足');
+      }
+
+      h.workspace.addDraftFlushHook(failingFlush);
+      final epochBefore = h.workspace.vaultSwitchEpoch;
+
+      // 1. switchToRegisteredVault MUST abort and keep Vault A intact.
+      final switched = await h.workspace.switchToRegisteredVault(
+        vaultBEntry!.id,
+      );
+      expect(switched, isFalse);
+      expect(h.workspace.fileVault?.isOpen, isTrue);
+      expect(h.workspace.fileVault?.meta.vaultId, vaultAId);
+      expect(h.workspace.activeRegisteredVault?.id, vaultAEntry.id);
+      expect(h.workspace.vaultSwitchEpoch, epochBefore);
+      expect(h.workspace.vaultErrorMessage, contains('磁盘空间不足'));
+
+      // 2. jumpToTaskSource MUST abort without switching vault or destination.
+      h.workspace.setDestination(BlinkNavDestination.tasks);
+      final jumpRes = await h.workspace.jumpToTaskSource(taskInB);
+      expect(jumpRes.success, isFalse);
+      expect(jumpRes.errorMessage, contains('磁盘空间不足'));
+      expect(h.workspace.fileVault?.meta.vaultId, vaultAId);
+      expect(h.workspace.destination, BlinkNavDestination.tasks);
+
+      // 3. Once flush succeeds, switch proceeds normally.
+      h.workspace.removeDraftFlushHook(failingFlush);
+      final switchedAfterFix = await h.workspace.switchToRegisteredVault(
+        vaultBEntry.id,
+      );
+      expect(switchedAfterFix, isTrue);
+      expect(h.workspace.fileVault?.meta.vaultId, vaultBEntry.vaultId);
+    });
+  });
 }
