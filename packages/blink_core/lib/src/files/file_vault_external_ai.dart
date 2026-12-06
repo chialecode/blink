@@ -54,6 +54,7 @@ abstract interface class FileVaultExternalAiRepository {
     String query, {
     List<String>? docKinds,
     FileVaultMode? mode,
+    bool includeExcluded = false,
     int limit = 20,
   });
 }
@@ -156,12 +157,14 @@ final class DefaultFileVaultExternalAiRepository
     String query, {
     List<String>? docKinds,
     FileVaultMode? mode,
+    bool includeExcluded = false,
     int limit = 20,
   }) => searchService.search(
     query,
     scope: scope,
     docKinds: docKinds,
     mode: mode,
+    includeExcluded: includeExcluded,
     limit: limit,
   );
 

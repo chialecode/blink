@@ -508,7 +508,9 @@ class MobileFilesController extends ChangeNotifier {
     final visibleIndexed = <VaultFileRecord>[];
     final placeholderFiles = <VaultFileRecord>[];
     for (final rec in allIndexed) {
-      if (_shouldExcludeIndexedFile(rec.osRelPath, showHidden: showHidden)) {
+      if (_shouldExcludeIndexedFile(rec.osRelPath, showHidden: showHidden) ||
+          FileVaultLayout.isRulesFilePath(rec.osRelPath) ||
+          vault.rulesMatcher.isIgnored(rec.osRelPath, isDirectory: false)) {
         continue;
       }
       final state = resolveDownloadState(rec.fileId);
@@ -575,7 +577,8 @@ class MobileFilesController extends ChangeNotifier {
     var mediaCount = 0;
     var booksCount = 0;
     for (final rec in scopedFiles) {
-      if (MobileFileFilter.notes.matchesKind(rec.kind)) {
+      if (MobileFileFilter.notes.matchesKind(rec.kind) &&
+          !vault.rulesMatcher.scopeForPath(rec.relPath).excludeFromNotes) {
         notesCount++;
       } else if (MobileFileFilter.media.matchesKind(rec.kind)) {
         mediaCount++;
@@ -607,7 +610,14 @@ class MobileFilesController extends ChangeNotifier {
     } else if (_activeFilter != MobileFileFilter.all) {
       final matching =
           scopedFiles
-              .where((rec) => _activeFilter.matchesKind(rec.kind))
+              .where(
+                (rec) =>
+                    _activeFilter.matchesKind(rec.kind) &&
+                    (_activeFilter != MobileFileFilter.notes ||
+                        !vault.rulesMatcher
+                            .scopeForPath(rec.relPath)
+                            .excludeFromNotes),
+              )
               .toList(growable: false)
             ..sort((a, b) {
               final cmp = b.mtimeMs.compareTo(a.mtimeMs);
@@ -674,8 +684,15 @@ class MobileFilesController extends ChangeNotifier {
             ? name
             : '$folderOsRelPath/$name';
         if (FileVaultLayout.isReservedRootEntry(childRel) ||
+            FileVaultLayout.isRulesFilePath(childRel) ||
             FileVaultLayout.isBlinkTempName(name) ||
             name == FileVaultLayout.privateFolderMarker) {
+          continue;
+        }
+        if (vault.rulesMatcher.isIgnored(
+          childRel,
+          isDirectory: entity is Directory,
+        )) {
           continue;
         }
         if (!showHidden && FileVaultLayout.isHiddenName(name)) {
@@ -781,7 +798,8 @@ class MobileFilesController extends ChangeNotifier {
         final folderRel = folderOsRelPath.isEmpty
             ? folderName
             : '$folderOsRelPath/$folderName';
-        if (FileVaultLayout.isReservedRootEntry(folderRel)) {
+        if (FileVaultLayout.isReservedRootEntry(folderRel) ||
+            vault.rulesMatcher.isIgnored(folderRel, isDirectory: true)) {
           continue;
         }
         final key = canonicalKey(toLogicalRelPath(folderRel));

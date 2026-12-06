@@ -147,14 +147,52 @@ final class VaultFileIndex {
   }
 
   /// Inserts a new active row and returns it.
+  ///
+  /// When [NewVaultFile.osRelPath] matches a previously Layer-1-ignored file
+  /// recorded in `ignored_file_identities`, reuses its original `file_id` (when
+  /// not already occupied and no explicit `file.fileId` was forced) and
+  /// atomically restores any sticky `file_privacy` row within the same write
+  /// transaction (`INV-03`, issue #96).
   VaultFileRecord insert(NewVaultFile file) {
     final now = _clock();
+    final nowUtcIso = now.toUtc().toIso8601String();
     final osRel = _trim(file.osRelPath);
     final rel = _logicalPath(osRel);
     final key = _pathKey(rel);
     final ext = vaultFileExtension(osRel);
-    final fileId = file.fileId ?? generateUuidV7();
+    late String fileId;
     _runWriteTx<void>((db) {
+      final retainedRows = db.select(
+        'SELECT file_id, privacy_level, privacy_source, created_at, legacy_entry_id '
+        'FROM ignored_file_identities WHERE canonical_key = ? LIMIT 1',
+        <Object?>[key],
+      );
+      String? retainedFileId;
+      String? retainedPrivacyLevel;
+      String? retainedPrivacySource;
+      String? retainedCreatedAt;
+      String? retainedLegacyEntryId;
+      if (retainedRows.isNotEmpty) {
+        final r = retainedRows.first;
+        retainedFileId = r['file_id'] as String;
+        retainedPrivacyLevel = r['privacy_level'] as String;
+        retainedPrivacySource = r['privacy_source'] as String?;
+        retainedCreatedAt = r['created_at'] as String?;
+        retainedLegacyEntryId = r['legacy_entry_id'] as String?;
+      }
+
+      if (file.fileId != null) {
+        fileId = file.fileId!;
+      } else if (retainedFileId != null) {
+        final occupied = db.select(
+          'SELECT 1 FROM vault_files WHERE file_id = ? LIMIT 1',
+          <Object?>[retainedFileId],
+        );
+        fileId = occupied.isEmpty ? retainedFileId : generateUuidV7();
+      } else {
+        fileId = generateUuidV7();
+      }
+
       db.execute(
         'INSERT INTO vault_files ($_columns) '
         'VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)',
@@ -171,11 +209,30 @@ final class VaultFileIndex {
           file.mtimeMs,
           file.contentSha256,
           file.title,
-          file.createdAt ?? formatOffsetTimestamp(now),
-          now.toUtc().toIso8601String(),
-          file.legacyEntryId,
+          file.createdAt ?? retainedCreatedAt ?? formatOffsetTimestamp(now),
+          nowUtcIso,
+          file.legacyEntryId ?? retainedLegacyEntryId,
         ],
       );
+
+      if (retainedPrivacyLevel == 'private') {
+        db.execute(
+          'INSERT INTO file_privacy (file_id, privacy_level, privacy_source, updated_at) '
+          "VALUES (?, 'private', ?, ?) "
+          'ON CONFLICT(file_id) DO UPDATE SET '
+          "privacy_level = 'private', "
+          'privacy_source = excluded.privacy_source, '
+          'updated_at = excluded.updated_at',
+          <Object?>[fileId, retainedPrivacySource ?? 'sticky', nowUtcIso],
+        );
+      }
+
+      if (retainedRows.isNotEmpty) {
+        db.execute(
+          'DELETE FROM ignored_file_identities WHERE canonical_key = ?',
+          <Object?>[key],
+        );
+      }
     });
     return byId(fileId)!;
   }
@@ -231,6 +288,82 @@ final class VaultFileIndex {
         <Object?>[when, fileId],
       );
     });
+  }
+
+  /// Removes an indexed row because its path is now covered by a Layer 1
+  /// complete-ignore rule.
+  ///
+  /// Unlike [markDeleted], this does NOT tombstone `deleted_at` (so file-level
+  /// sync never emits a `file.delete` that would trash the file on peers) and
+  /// NEVER touches user files on disk (`INV-01`). Before deleting `vault_files`,
+  /// snapshots `(canonical_key, file_id, privacy_level, privacy_source, ...)`
+  /// into retained `ignored_file_identities` so un-ignoring the path later
+  /// restores its exact `file_id` and sticky privacy latch atomically (`INV-03`).
+  void deleteForIgnored(String fileId) {
+    final nowUtcIso = _clock().toUtc().toIso8601String();
+    _runWriteTx<void>((db) {
+      final rows = db.select(
+        'SELECT vf.canonical_key, vf.file_id, vf.created_at, vf.legacy_entry_id, '
+        '       fp.privacy_level, fp.privacy_source '
+        'FROM vault_files vf '
+        'LEFT JOIN file_privacy fp ON fp.file_id = vf.file_id '
+        'WHERE vf.file_id = ? LIMIT 1',
+        <Object?>[fileId],
+      );
+      if (rows.isNotEmpty) {
+        final row = rows.first;
+        final key = row['canonical_key'] as String;
+        var privacyLevel = (row['privacy_level'] as String?) ?? 'normal';
+        var privacySource = row['privacy_source'] as String?;
+
+        // Defensive monotonic privacy latch: never downgrade an existing
+        // retained private identity for this canonical path.
+        final prev = db.select(
+          'SELECT privacy_level, privacy_source FROM ignored_file_identities '
+          'WHERE canonical_key = ? LIMIT 1',
+          <Object?>[key],
+        );
+        if (prev.isNotEmpty && prev.first['privacy_level'] == 'private') {
+          privacyLevel = 'private';
+          privacySource ??=
+              (prev.first['privacy_source'] as String?) ?? 'sticky';
+        }
+        if (privacyLevel == 'private') {
+          privacySource ??= 'sticky';
+        } else {
+          privacySource = null;
+        }
+
+        db.execute(
+          'INSERT OR REPLACE INTO ignored_file_identities '
+          '(canonical_key, file_id, privacy_level, privacy_source, '
+          ' created_at, legacy_entry_id, ignored_at) '
+          'VALUES (?, ?, ?, ?, ?, ?, ?)',
+          <Object?>[
+            key,
+            row['file_id'] as String,
+            privacyLevel,
+            privacySource,
+            row['created_at'] as String?,
+            row['legacy_entry_id'] as String?,
+            nowUtcIso,
+          ],
+        );
+      }
+      db.execute('DELETE FROM vault_files WHERE file_id = ?', <Object?>[
+        fileId,
+      ]);
+    });
+  }
+
+  /// Returns `true` if [fileId] is currently parked in `ignored_file_identities`
+  /// because its path was pruned by a Layer 1 ignore rule.
+  bool isFileIdIgnoredIdentity(String fileId) {
+    final rows = _db().select(
+      'SELECT 1 FROM ignored_file_identities WHERE file_id = ? LIMIT 1',
+      <Object?>[fileId],
+    );
+    return rows.isNotEmpty;
   }
 
   /// Revives a tombstoned row at [osRelPath] (trash restore, sync resurrect).

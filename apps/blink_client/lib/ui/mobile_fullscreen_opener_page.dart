@@ -13,6 +13,7 @@ import 'package:blink_client/application/path_utils.dart';
 import 'package:blink_client/application/sync_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/file_info_viewer.dart';
+import 'package:blink_client/ui/workspace_meta_docs_panel.dart';
 
 /// Fullscreen mobile (`< 600px`) file viewer/editor and on-demand download
 /// screen (`docs/ui.md` §4.5, `docs/design/file-vault.md` §9 & §11).
@@ -556,6 +557,11 @@ class _BlinkMobileFullscreenOpenerPageState
                         activeOpenerId: resolvedOpener?.id,
                       ),
                     ),
+                  ),
+                  BlinkReadOnlyScopeBanner(
+                    fileId: record.fileId,
+                    scope: fileVault.rulesMatcher.scopeForPath(record.relPath),
+                    compact: true,
                   ),
                   Expanded(child: body),
                 ],

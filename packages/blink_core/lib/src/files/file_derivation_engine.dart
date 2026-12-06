@@ -13,6 +13,7 @@ import 'file_vault_schema.dart';
 import 'file_vault_search.dart';
 import 'path_rules.dart' as rules;
 import 'vault_file_index.dart';
+import 'vault_rules.dart';
 
 /// Derives headings/title, tags, tasks (joined with `file_task_plans`),
 /// link edges (`file_links`), sticky privacy (`file_privacy`), and isolated
@@ -53,6 +54,14 @@ abstract interface class FileDerivationEngine {
   /// `file_revisions`, `file_task_plans`, `file_drafts`, `trash_items`,
   /// `pending_external_deletes`, or `privacy_review_events`.
   Future<DerivationReport> rebuildAll();
+
+  /// Incrementally reconciles derived tasks and wikilinks after `.blink-rules.json`
+  /// changes from [previous] to [next]. Never mutates user files or
+  /// `file_task_plans`.
+  Future<DerivationReport> reconcileRulesScopeChanges(
+    VaultRulesConfig previous,
+    VaultRulesConfig next,
+  );
 }
 
 /// Default single-pass derivation engine backed by `BfmEngine.extractForIndex`.
@@ -67,6 +76,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     required this.links,
     required this.search,
     required this._resetSearchIndex,
+    this.rulesProvider,
   });
 
   final FileVaultLayout layout;
@@ -78,6 +88,9 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
   final FileLinkService links;
   final FileVaultSearchService search;
   final Future<void> Function() _resetSearchIndex;
+  final VaultRulesMatcher Function()? rulesProvider;
+
+  VaultRulesMatcher? get _rulesMatcher => rulesProvider?.call();
 
   @override
   Future<DerivationReport> deriveFile(
@@ -95,6 +108,13 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     final prefixes = privacy.listPrivateFolderPrefixes();
     final snapshot = links.buildLookupSnapshot();
     final reviewEvents = <PrivacyReviewEvent>[];
+
+    // Root `.blink-rules.json` is declarative config, not a user note/doc.
+    if (FileVaultLayout.isRulesFilePath(record.osRelPath)) {
+      _clearDerivedTablesForFile(fileId);
+      search.removeFileSync(fileId);
+      return DerivationReport();
+    }
 
     // If a `.blink-private` marker was added/updated, reconcile its folder tree too.
     if (privacy.isPrivateMarkerPath(record.osRelPath)) {
@@ -231,6 +251,25 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
       // Also re-resolve any files that used to link to the deleted file (or
       // listed it as an ambiguous candidate).
       rederiveIds.addAll(affectedIncoming);
+    }
+
+    // 3b. Clean FTS for Layer 1 pruned-ignored rows (`vault_files` rows were
+    //     already removed by `deleteForIgnored`, setting incoming
+    //     `file_links.target_file_id` to NULL via ON DELETE SET NULL).
+    if (report.prunedIgnoredFileIds.isNotEmpty) {
+      for (final prunedId in report.prunedIgnoredFileIds) {
+        search.removeFileSync(prunedId);
+        removedCount++;
+        rederiveIds.addAll(_findIncomingLinkSourcesForTarget(prunedId));
+      }
+      final orphanedResolvedSources = db()
+          .select(
+            'SELECT DISTINCT source_file_id FROM file_links '
+            "WHERE (resolution_status = 'resolved' AND target_file_id IS NULL) "
+            "   OR resolution_status IN ('broken', 'ambiguous')",
+          )
+          .map((r) => r['source_file_id'] as String);
+      rederiveIds.addAll(orphanedResolvedSources);
     }
 
     // Also include files with currently broken/ambiguous links whenever new
@@ -462,7 +501,10 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     });
 
     final active = index.activeUnder('');
-    final snapshot = VaultFileLookupSnapshot.fromRecords(active);
+    final snapshot = VaultFileLookupSnapshot.fromRecords(
+      active,
+      rulesMatcher: _rulesMatcher,
+    );
     final prefixes = privacy.listPrivateFolderPrefixes();
     final reviewEvents = <PrivacyReviewEvent>[];
     final ftsBatchItems = <_FtsBatchEntry>[];
@@ -474,6 +516,9 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     // to Pass 2 so `file_links` is complete before checking `referenced` state
     // (avoiding spurious `sticky` transitions & `privacy_review_events`).
     for (final record in active) {
+      if (FileVaultLayout.isRulesFilePath(record.osRelPath)) {
+        continue;
+      }
       if (privacy.isPrivateMarkerPath(record.osRelPath)) {
         privacy.reconcileFilePrivacy(
           file: record,
@@ -581,6 +626,88 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     );
   }
 
+  @override
+  Future<DerivationReport> reconcileRulesScopeChanges(
+    VaultRulesConfig previous,
+    VaultRulesConfig next,
+  ) async {
+    final prevMatcher = VaultRulesMatcher(previous);
+    final nextMatcher = VaultRulesMatcher(next);
+    final active = index.activeUnder('');
+    final snapshot = VaultFileLookupSnapshot.fromRecords(
+      active,
+      rulesMatcher: nextMatcher,
+    );
+    final prefixes = privacy.listPrivateFolderPrefixes();
+
+    final taskRederiveIds = <String>{};
+    final linkAffectedSources = <String>{};
+    var anyWikiShortNameChanged = false;
+
+    for (final rec in active) {
+      if (FileVaultLayout.isRulesFilePath(rec.osRelPath) ||
+          privacy.isPrivateMarkerPath(rec.osRelPath)) {
+        continue;
+      }
+      final prevScope = prevMatcher.scopeForPath(rec.relPath);
+      final nextScope = nextMatcher.scopeForPath(rec.relPath);
+      if (prevScope.excludeFromTasks != nextScope.excludeFromTasks &&
+          rec.kind == VaultFileKind.markdown) {
+        taskRederiveIds.add(rec.fileId);
+      }
+      if (prevScope.excludeFromWikiShortName !=
+          nextScope.excludeFromWikiShortName) {
+        anyWikiShortNameChanged = true;
+        linkAffectedSources.addAll(
+          _findIncomingLinkSourcesForTarget(rec.fileId),
+        );
+        linkAffectedSources.addAll(_findSourcesWithMatchingBasenameLinks(rec));
+      }
+    }
+
+    if (anyWikiShortNameChanged) {
+      for (final row in db().select(
+        'SELECT DISTINCT source_file_id FROM file_links '
+        "WHERE resolution_status IN ('broken', 'ambiguous')",
+      )) {
+        linkAffectedSources.add(row['source_file_id'] as String);
+      }
+    }
+
+    var derived = 0;
+    final reviewEvents = <PrivacyReviewEvent>[];
+    for (final rec in _orderRecordsTextualFirst(taskRederiveIds)) {
+      final res = await _deriveOne(
+        rec,
+        lookup: snapshot,
+        privateFolderPrefixes: prefixes,
+      );
+      if (res.reviewEvent != null) {
+        reviewEvents.add(res.reviewEvent!);
+      }
+      linkAffectedSources.remove(rec.fileId);
+      derived++;
+    }
+
+    if (linkAffectedSources.isNotEmpty) {
+      await _reResolveLinksForSources(linkAffectedSources, snapshot);
+      derived += linkAffectedSources.length;
+    }
+
+    if (derived > 0) {
+      reviewEvents.addAll(
+        privacy.reconcileReferencedMediaPrivacy(
+          privateFolderPrefixes: prefixes,
+        ),
+      );
+    }
+
+    return DerivationReport(
+      derivedFiles: derived,
+      privacyReviewEvents: reviewEvents,
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // Internal helpers
   // ---------------------------------------------------------------------------
@@ -594,6 +721,12 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     bool forcePrivateSticky = false,
     PrivacyReviewReason? externalChangeReason,
   }) async {
+    if (FileVaultLayout.isRulesFilePath(record.osRelPath)) {
+      _clearDerivedTablesForFile(record.fileId);
+      search.removeFileSync(record.fileId);
+      return (reviewEvent: null);
+    }
+
     if (privacy.isPrivateMarkerPath(record.osRelPath)) {
       privacy.reconcileFilePrivacy(
         file: record,
@@ -700,13 +833,19 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     ];
 
     // Precompute deterministic task fingerprints (`normalized_text`, `occurrence_index`).
+    // Layer 2 meta docs and directories configured with `excludeFromTasks` skip
+    // `file_tasks` insertion while keeping `file_task_plans` intact.
+    final excludeTasks =
+        _rulesMatcher?.scopeForPath(record.relPath).excludeFromTasks ?? false;
     final seenTaskTextCounts = <String, int>{};
     final taskRows = <(BfmTaskItem, String, int)>[];
-    for (final task in doc.tasks) {
-      final norm = normalizeTaskText(task.title);
-      final occIdx = seenTaskTextCounts[norm] ?? 0;
-      seenTaskTextCounts[norm] = occIdx + 1;
-      taskRows.add((task, norm, occIdx));
+    if (!excludeTasks) {
+      for (final task in doc.tasks) {
+        final norm = normalizeTaskText(task.title);
+        final occIdx = seenTaskTextCounts[norm] ?? 0;
+        seenTaskTextCounts[norm] = occIdx + 1;
+        taskRows.add((task, norm, occIdx));
+      }
     }
 
     runWriteTx<void>((tx) {

@@ -13,6 +13,7 @@ import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/external_changes_panel.dart';
 import 'package:blink_client/ui/file_info_viewer.dart';
+import 'package:blink_client/ui/workspace_meta_docs_panel.dart';
 
 /// Fixed height of every virtualized directory tree row (`SPK-FV-02`).
 const double kFileTreeRowExtent = 28.0;
@@ -940,6 +941,10 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
                   );
                 },
               ),
+            ),
+            BlinkWorkspaceMetaDocsBar(
+              workspace: widget.workspace,
+              onFileOpened: widget.onItemSelected,
             ),
           ],
         );

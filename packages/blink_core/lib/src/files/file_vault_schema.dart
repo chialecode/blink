@@ -120,6 +120,24 @@ CREATE TABLE IF NOT EXISTS pending_external_deletes (
 CREATE INDEX IF NOT EXISTS idx_pending_external_deletes_batch
   ON pending_external_deletes (batch_id);
 
+-- Retained metadata (#96, INV-03): preserves file identity and sticky privacy
+-- when a previously indexed path is temporarily covered by a Layer 1 ignore
+-- rule so un-ignoring later restores the exact `file_id` and privacy latch
+-- atomically without silent downgrade or sync dual-create duplication.
+CREATE TABLE IF NOT EXISTS ignored_file_identities (
+  canonical_key TEXT PRIMARY KEY,
+  file_id TEXT NOT NULL CHECK(length(file_id) = 36),
+  privacy_level TEXT NOT NULL CHECK(privacy_level IN ('normal', 'private')),
+  privacy_source TEXT NULL CHECK(privacy_source IS NULL OR
+    privacy_source IN ('tag', 'folder', 'referenced', 'sticky')),
+  created_at TEXT NULL,
+  legacy_entry_id TEXT NULL,
+  ignored_at TEXT NOT NULL,
+  CHECK((privacy_level = 'private') = (privacy_source IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_ignored_file_identities_file_id
+  ON ignored_file_identities (file_id);
+
 -- Retained metadata (#70): task focus plans keyed by task fingerprint
 -- (never wiped by index rebuild; text changes naturally orphan old plans).
 CREATE TABLE IF NOT EXISTS file_task_plans (
@@ -303,6 +321,7 @@ const List<String> fileVaultRetainedTables = <String>[
   'file_drafts',
   'trash_items',
   'pending_external_deletes',
+  'ignored_file_identities',
   'file_task_plans',
   'privacy_review_events',
 ];

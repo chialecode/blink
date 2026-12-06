@@ -1884,30 +1884,28 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     }
     if (trigger.kind == AutocompleteTriggerKind.wikiLink) {
       final snapshot = ctx.vault.links.buildLookupSnapshot();
-      final candidates = <AutocompleteCandidate>[];
-      for (final rec in snapshot.byFileId.values) {
-        if (rec.fileId == ctx.file.fileId) {
-          continue;
-        }
-        final title = rec.title ?? rec.relPath;
-        if (query.isEmpty ||
-            title.toLowerCase().contains(query) ||
-            rec.relPath.toLowerCase().contains(query)) {
-          final target = ctx.vault.links.formatShortestWikiTarget(
-            rec.relPath,
-            omitMdExtension: rec.kind == VaultFileKind.markdown,
-            snapshot: snapshot,
-          );
-          candidates.add(
-            AutocompleteCandidate(
+      final matched = ctx.vault.links.listWikiLinkCandidates(
+        query: query,
+        includeExcluded: false,
+        excludeFileId: ctx.file.fileId,
+        limit: 12,
+        snapshot: snapshot,
+      );
+      return matched
+          .map((rec) {
+            final title = rec.title ?? rec.relPath;
+            final target = ctx.vault.links.formatShortestWikiTarget(
+              rec.relPath,
+              omitMdExtension: rec.kind == VaultFileKind.markdown,
+              snapshot: snapshot,
+            );
+            return AutocompleteCandidate(
               label: title,
               subtitle: rec.relPath,
               insertText: '[[$target]]',
-            ),
-          );
-        }
-      }
-      return candidates.take(12).toList(growable: false);
+            );
+          })
+          .toList(growable: false);
     }
     return const <AutocompleteCandidate>[];
   }

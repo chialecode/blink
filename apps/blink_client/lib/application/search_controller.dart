@@ -20,6 +20,7 @@ class BlinkSearchController extends ChangeNotifier {
 
   String _query = '';
   PrivacyScope _scope = PrivacyScope.localWithPrivate;
+  bool _includeExcludedScopes = false;
   List<FtsSearchHit> _hits = const <FtsSearchHit>[];
   List<FileSearchHit> _fileHits = const <FileSearchHit>[];
   bool _isSearching = false;
@@ -30,6 +31,7 @@ class BlinkSearchController extends ChangeNotifier {
 
   String get query => _query;
   PrivacyScope get scope => _scope;
+  bool get includeExcludedScopes => _includeExcludedScopes;
   List<FtsSearchHit> get hits => _hits;
   List<FileSearchHit> get fileHits => _fileHits;
   bool get isSearching => _isSearching;
@@ -69,6 +71,20 @@ class BlinkSearchController extends ChangeNotifier {
     }
   }
 
+  /// Toggles whether Layer 2 workspace meta docs and search-excluded directory
+  /// scopes are included in format 2 full-text search (never bypasses
+  /// [PrivacyScope.normalOnly], `INV-03`).
+  void setIncludeExcludedScopes(bool include) {
+    if (_includeExcludedScopes == include) {
+      return;
+    }
+    _includeExcludedScopes = include;
+    _safeNotify();
+    if (_query.trim().isNotEmpty) {
+      unawaited(searchNow(_query));
+    }
+  }
+
   void clear() {
     _debounceTimer?.cancel();
     _query = '';
@@ -101,6 +117,7 @@ class BlinkSearchController extends ChangeNotifier {
         final results = await fileVault.search.search(
           trimmed,
           scope: _scope,
+          includeExcluded: _includeExcludedScopes,
           limit: 50,
         );
         if (_isDisposed || epoch != _searchEpoch) {
