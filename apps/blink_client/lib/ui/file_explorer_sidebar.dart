@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:blink_core/blink_core.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -18,6 +20,11 @@ import 'package:blink_client/ui/workspace_meta_docs_panel.dart';
 
 /// Fixed height of every virtualized directory tree row (`SPK-FV-02`).
 const double kFileTreeRowExtent = 28.0;
+
+/// Minimum pointer travel distance (in logical pixels) before a file-tree row
+/// initiates drag-and-drop, preventing accidental moves from mouse jitter
+/// during rapid clicks or double-clicks.
+const double kFileTreeDragStartSlop = 10.0;
 
 /// Hover duration before a collapsed folder auto-expands during drag-and-drop.
 const Duration kExplorerHoverExpandDelay = Duration(milliseconds: 600);
@@ -169,6 +176,8 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
   String? _hoveredDropTargetPath;
   Timer? _hoverExpandTimer;
   bool _rootDropHighlight = false;
+  Object? _suppressedRootDropData;
+  Offset? _suppressedRootDropOffset;
 
   FileWorkspaceController get _fileWorkspace => widget.workspace.fileWorkspace;
   FileExplorerController get _explorer => _fileWorkspace.explorer;
@@ -282,6 +291,9 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     String targetFolderRel,
   ) async {
     _cancelHoverAutoExpand();
+    if (!_canAcceptDragIntoFolder(data, targetFolderRel)) {
+      return;
+    }
     if (data is ExternalFileDropPayload) {
       await _fileWorkspace.importExternalPaths(
         data.paths,
@@ -294,7 +306,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
       final destRel = targetFolderRel.isEmpty
           ? baseName
           : '$targetFolderRel/$baseName';
-      if (!mounted) {
+      if (destRel == data.osRelPath || !mounted) {
         return;
       }
       await promptAndExecuteFileMove(
@@ -900,6 +912,15 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
               child: DragTarget<Object>(
                 key: const Key('explorer_root_drop_target'),
                 onWillAcceptWithDetails: (details) {
+                  final suppressed =
+                      details.data is TreeNodeDragPayload &&
+                      identical(_suppressedRootDropData, details.data) &&
+                      _suppressedRootDropOffset == details.offset;
+                  _suppressedRootDropData = null;
+                  _suppressedRootDropOffset = null;
+                  if (suppressed) {
+                    return false;
+                  }
                   final ok = _canAcceptDragIntoFolder(details.data, '');
                   if (ok && !_rootDropHighlight) {
                     setState(() => _rootDropHighlight = true);
@@ -922,7 +943,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
                     key: const Key('file_explorer_tree_focus'),
                     focusNode: _treeFocusNode,
                     onKeyEvent: _handleTreeKeyEvent,
-                    child: Container(
+                    child: DecoratedBox(
                       decoration: _rootDropHighlight
                           ? BoxDecoration(
                               border: Border.all(
@@ -930,7 +951,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
                                 width: 1.5,
                               ),
                             )
-                          : null,
+                          : const BoxDecoration(),
                       child: nodes.isEmpty
                           ? _buildEmptyTreeState(tokens)
                           : CustomScrollView(
@@ -1542,12 +1563,32 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         osRelPath: node.osRelPath,
         isFolder: node.isFolder,
       );
-      rowContent = Draggable<TreeNodeDragPayload>(
+      rowContent = _SlopDraggable<TreeNodeDragPayload>(
         data: payload,
+        dragStartSlop: kFileTreeDragStartSlop,
+        maxSimultaneousDrags: 1,
+        allowedButtonsFilter: (buttons) => buttons == kPrimaryButton,
         dragAnchorStrategy: pointerDragAnchorStrategy,
+        onDragStarted: () {
+          _suppressedRootDropData = null;
+          _suppressedRootDropOffset = null;
+        },
+        onDragEnd: (_) {
+          _suppressedRootDropData = null;
+          _suppressedRootDropOffset = null;
+          _cancelHoverAutoExpand();
+          if (mounted &&
+              (_hoveredDropTargetPath != null || _rootDropHighlight)) {
+            setState(() {
+              _hoveredDropTargetPath = null;
+              _rootDropHighlight = false;
+            });
+          }
+        },
         feedback: Material(
           color: Colors.transparent,
           child: Container(
+            key: Key('file_tree_drag_feedback_${node.osRelPath}'),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
               color: tokens.canvas,
@@ -1582,10 +1623,15 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         onWillAcceptWithDetails: (details) {
           final ok = _canAcceptDragIntoFolder(details.data, node.osRelPath);
           if (ok) {
+            _suppressedRootDropData = null;
+            _suppressedRootDropOffset = null;
             if (_hoveredDropTargetPath != node.osRelPath) {
               setState(() => _hoveredDropTargetPath = node.osRelPath);
             }
             _scheduleHoverAutoExpand(node);
+          } else if (details.data is TreeNodeDragPayload) {
+            _suppressedRootDropData = details.data;
+            _suppressedRootDropOffset = details.offset;
           }
           return ok;
         },
@@ -1855,5 +1901,115 @@ class _RenameNodeDialogState extends State<_RenameNodeDialog> {
         ),
       ],
     );
+  }
+}
+
+/// A [Draggable] variant that requires the pointer to move at least
+/// [dragStartSlop] logical pixels (or the device hit slop, whichever is larger)
+/// before claiming the gesture arena and starting a drag, with zero artificial
+/// time delay once the threshold is crossed.
+class _SlopDraggable<T extends Object> extends Draggable<T> {
+  const _SlopDraggable({
+    required super.child,
+    required super.feedback,
+    super.data,
+    super.childWhenDragging,
+    super.dragAnchorStrategy,
+    super.maxSimultaneousDrags,
+    super.onDragStarted,
+    super.onDragEnd,
+    super.allowedButtonsFilter,
+    this.dragStartSlop = kFileTreeDragStartSlop,
+  }) : assert(dragStartSlop >= 0);
+
+  final double dragStartSlop;
+
+  @override
+  MultiDragGestureRecognizer createRecognizer(
+    GestureMultiDragStartCallback onStart,
+  ) {
+    return _SlopMultiDragGestureRecognizer(
+      dragStartSlop: dragStartSlop,
+      debugOwner: this,
+      allowedButtonsFilter: allowedButtonsFilter,
+    )..onStart = onStart;
+  }
+}
+
+class _SlopMultiDragGestureRecognizer extends MultiDragGestureRecognizer {
+  _SlopMultiDragGestureRecognizer({
+    required this.dragStartSlop,
+    required super.debugOwner,
+    super.allowedButtonsFilter,
+  }) : assert(dragStartSlop >= 0);
+
+  final double dragStartSlop;
+
+  @override
+  MultiDragPointerState createNewPointerState(PointerDownEvent event) {
+    return _SlopMultiDragPointerState(
+      event.position,
+      event.kind,
+      gestureSettings,
+      dragStartSlop: dragStartSlop,
+    );
+  }
+
+  @override
+  String get debugDescription => 'slop multidrag';
+}
+
+class _SlopMultiDragPointerState extends MultiDragPointerState {
+  _SlopMultiDragPointerState(
+    super.initialPosition,
+    super.kind,
+    super.gestureSettings, {
+    required this.dragStartSlop,
+  });
+
+  final double dragStartSlop;
+  GestureMultiDragStartCallback? _starter;
+
+  double get _effectiveSlop =>
+      math.max(dragStartSlop, computeHitSlop(kind, gestureSettings));
+
+  bool get _hasExceededSlop =>
+      pendingDelta != null && pendingDelta!.distance >= _effectiveSlop;
+
+  @override
+  void checkForResolutionAfterMove() {
+    assert(pendingDelta != null);
+    if (!_hasExceededSlop) {
+      return;
+    }
+    if (_starter != null) {
+      final starter = _starter!;
+      _starter = null;
+      starter(initialPosition);
+    } else {
+      resolve(GestureDisposition.accepted);
+    }
+  }
+
+  @override
+  void accepted(GestureMultiDragStartCallback starter) {
+    assert(_starter == null);
+    if (_hasExceededSlop) {
+      starter(initialPosition);
+    } else {
+      _starter = starter;
+    }
+  }
+
+  @override
+  void rejected() {
+    _starter = null;
+    super.rejected();
+  }
+
+  @override
+  void dispose() {
+    _starter = null;
+    super.dispose();
   }
 }
