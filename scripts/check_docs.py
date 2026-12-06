@@ -722,6 +722,20 @@ def check(
                     if wanted not in anchor_cache[target_rel]:
                         errors.append(f"{rel}: missing anchor #{parsed.fragment} in {target}")
 
+    pr_template_rel = ".github/PULL_REQUEST_TEMPLATE.md"
+    if pr_template_rel in documents:
+        in_pr_fence = False
+        for line_no, line in enumerate(documents[pr_template_rel].splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_pr_fence = not in_pr_fence
+                continue
+            if not in_pr_fence and re.match(r"^\s*-\s*\[[ xX]\]\s+", line):
+                errors.append(
+                    f"{pr_template_rel}:{line_no}: PR template must use plain '-' bullets "
+                    "instead of '- [ ]' tasklist checkboxes"
+                )
+
     return errors, len(documents), info_msg
 
 

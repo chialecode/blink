@@ -1,3 +1,6 @@
+@Tags(<String>['migration', 'slow'])
+library;
+
 import 'dart:convert';
 import 'dart:io';
 

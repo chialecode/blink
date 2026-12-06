@@ -1,3 +1,6 @@
+@Tags(<String>['widget', 'migration'])
+library;
+
 import 'dart:convert';
 import 'dart:io';
 

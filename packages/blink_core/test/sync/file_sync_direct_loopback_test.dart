@@ -1,3 +1,6 @@
+@Tags(<String>['sync_loopback'])
+library;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

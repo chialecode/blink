@@ -1,3 +1,6 @@
+@Tags(<String>['migration', 'slow'])
+library;
+
 import 'dart:io';
 
 import 'package:blink_core/blink_core.dart';

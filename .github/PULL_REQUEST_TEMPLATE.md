@@ -6,10 +6,10 @@ Closes #
 
 ## 验证
 
-<!-- 实际命令、结果与证据路径；没运行的写 not-run 和原因。 -->
-<!-- 仅真正的验证任务项使用 `- [ ]`；`not-run` 项与纯说明请使用普通列表 `- `（不要用 `- [ ]`）；开 PR 后才完成的异步验证项（如 CI、审核前本机 `package.py --install`）完成后在正文里勾选为 `- [x]`。 -->
+<!-- 实际命令、结果与证据路径；没运行的写 not-run 和原因；正文统一使用普通列表 `- `，不使用 `- [ ]` 任务清单（CI 状态由 GitHub Checks 原生跟踪）。 -->
 
-- [ ] `python -B scripts/check.py --quick`
+- 通过：`python -B scripts/check.py --quick`
+- not-run：<项与原因，无则删>
 
 ## 风险
 
