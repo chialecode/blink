@@ -29,6 +29,11 @@ import 'package:blink_client/ui/settings_page.dart';
 import 'package:blink_client/ui/sync_conflict_dialog.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
 import 'package:blink_client/ui/tasks_page.dart';
+import 'package:blink_client/ui/vault_switcher_dialog.dart';
+
+class _SwitchVaultIntent extends Intent {
+  const _SwitchVaultIntent();
+}
 
 /// Feishu-style 4-breakpoint adaptive workspace shell (`docs/ui.md` §1):
 /// - `>= 1280px`: `60px` icon rail + collapsible `260px` resource sidebar + main panel
@@ -77,10 +82,16 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
 
   VaultManager? _lastBoundVault;
   FileVault? _lastBoundFileVault;
+  int _lastVaultSwitchEpoch = 0;
+  late BlinkNavDestination _lastObservedDestination;
+  bool _lastLayoutIsMobile = false;
+  bool _suppressNextMobileSettingsAutoOpen = false;
+  SettingsCategory? _pendingMobileSettingsCategory;
   VaultMigrationStatusSnapshot? _migrationStatus;
   String? _lastMigrationInspectedPath;
   VaultStorageFormat? _lastMigrationInspectedFormat;
   bool _searchDialogVisible = false;
+  bool _vaultSwitcherDialogVisible = false;
 
   void _ensureOpenersInstalled() {
     if (widget.workspace.usesPlaceholderOpenerRegistry) {
@@ -96,6 +107,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   void initState() {
     super.initState();
     _ensureOpenersInstalled();
+    _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
+    _lastObservedDestination = widget.workspace.destination;
     WidgetsBinding.instance.addObserver(this);
     widget.workspace.addDraftFlushHook(_memoEditorController.flushDraftNow);
     widget.workspace.addListener(_onWorkspaceChanged);
@@ -111,6 +124,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         _memoEditorController.flushDraftNow,
       );
       _ensureOpenersInstalled();
+      _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
+      _lastObservedDestination = widget.workspace.destination;
       widget.workspace.addDraftFlushHook(_memoEditorController.flushDraftNow);
       widget.workspace.addListener(_onWorkspaceChanged);
       _syncVaultBinding();
@@ -141,6 +156,9 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       widget.workspace.sync.onAppResumed();
       if (widget.workspace.isFileNativeMode) {
         unawaited(_externalChangesController.scanNow());
+      }
+      if (widget.workspace.destination == BlinkNavDestination.tasks) {
+        unawaited(widget.workspace.globalTasks.refresh());
       }
     }
   }
@@ -236,11 +254,67 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     );
   }
 
+  void _openSettingsCategory(SettingsCategory category) {
+    final alreadyOnSettings =
+        widget.workspace.destination == BlinkNavDestination.settings;
+    _suppressNextMobileSettingsAutoOpen = false;
+    if (_lastLayoutIsMobile) {
+      _pendingMobileSettingsCategory = category;
+    }
+    widget.workspace.openSettingsCategory(category);
+    if (alreadyOnSettings && _lastLayoutIsMobile && mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _openVaultSwitcherDialog() async {
+    if (_vaultSwitcherDialogVisible || !mounted) {
+      return;
+    }
+    _vaultSwitcherDialogVisible = true;
+    try {
+      await showBlinkVaultSwitcherDialog(
+        context,
+        workspace: widget.workspace,
+        isMobilePlatform: _lastLayoutIsMobile,
+        onManageVaults: () => _openSettingsCategory(SettingsCategory.storage),
+      );
+    } finally {
+      _vaultSwitcherDialogVisible = false;
+    }
+  }
+
   void _onWorkspaceChanged() {
+    final nextDestination = widget.workspace.destination;
+    if (nextDestination != _lastObservedDestination) {
+      final prevDestination = _lastObservedDestination;
+      _lastObservedDestination = nextDestination;
+      if (nextDestination == BlinkNavDestination.tasks) {
+        unawaited(widget.workspace.globalTasks.refresh());
+      }
+      if (nextDestination == BlinkNavDestination.settings) {
+        final suppressed = _suppressNextMobileSettingsAutoOpen;
+        _suppressNextMobileSettingsAutoOpen = false;
+        if (!suppressed &&
+            prevDestination != BlinkNavDestination.settings &&
+            _lastLayoutIsMobile) {
+          _pendingMobileSettingsCategory =
+              widget.workspace.selectedSettingsCategory;
+        }
+      } else {
+        _suppressNextMobileSettingsAutoOpen = false;
+        _pendingMobileSettingsCategory = null;
+      }
+    }
     _syncVaultBinding();
   }
 
   void _syncVaultBinding() {
+    final currentEpoch = widget.workspace.vaultSwitchEpoch;
+    if (currentEpoch != _lastVaultSwitchEpoch) {
+      _lastVaultSwitchEpoch = currentEpoch;
+      _searchController.clear();
+    }
     final current = widget.workspace.vault;
     if (!identical(current, _lastBoundVault)) {
       _lastBoundVault = current;
@@ -500,303 +574,345 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   Widget build(BuildContext context) {
     final tokens = BlinkColorTokens.of(context);
 
-    return CallbackShortcuts(
-      bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true):
-            _handleNewShortcut,
-        const SingleActivator(LogicalKeyboardKey.keyN, meta: true):
-            _handleNewShortcut,
-        const SingleActivator(
-          LogicalKeyboardKey.keyN,
-          control: true,
-          shift: true,
-        ): _handleNewNoteShortcut,
-        const SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true):
-            _handleNewNoteShortcut,
-        const SingleActivator(
-          LogicalKeyboardKey.keyE,
-          control: true,
-          shift: true,
-        ): _handleRevealActiveTabShortcut,
-        const SingleActivator(LogicalKeyboardKey.keyE, meta: true, shift: true):
-            _handleRevealActiveTabShortcut,
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
-            unawaited(_openSearchModal()),
-        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () =>
-            unawaited(_openSearchModal()),
-        const SingleActivator(LogicalKeyboardKey.backslash, control: true):
-            widget.workspace.toggleSidebarCollapsed,
-        const SingleActivator(LogicalKeyboardKey.backslash, meta: true):
-            widget.workspace.toggleSidebarCollapsed,
-        const SingleActivator(LogicalKeyboardKey.slash, control: true):
-            _handleToggleNoteEditorModeShortcut,
-        const SingleActivator(LogicalKeyboardKey.slash, meta: true):
-            _handleToggleNoteEditorModeShortcut,
-        const SingleActivator(LogicalKeyboardKey.escape):
-            _dismissOverlaysShortcut,
+    return Actions(
+      actions: <Type, Action<Intent>>{
+        _SwitchVaultIntent: CallbackAction<_SwitchVaultIntent>(
+          onInvoke: (_) {
+            unawaited(_openVaultSwitcherDialog());
+            return null;
+          },
+        ),
       },
-      child: Focus(
-        autofocus: true,
-        onKeyEvent: _handleShellKeyEvent,
-        child: ListenableBuilder(
-          listenable: Listenable.merge(<Listenable>[
-            widget.workspace,
-            widget.workspace.fileWorkspace,
-            widget.workspace.lifecycle,
-            widget.workspace.sync,
-            _externalChangesController,
-          ]),
-          builder: (context, _) {
-            return LayoutBuilder(
-              builder: (context, constraints) {
-                final width = constraints.maxWidth;
-                final isWideDesktop = width >= 1280;
-                final isStandardDesktop = width >= 960 && width < 1280;
-                final isCompactTablet = width >= 600 && width < 960;
-                final isMobile = width < 600;
+      child: Shortcuts(
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.keyO, control: true, shift: true):
+              _SwitchVaultIntent(),
+          SingleActivator(LogicalKeyboardKey.keyO, meta: true, shift: true):
+              _SwitchVaultIntent(),
+        },
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.keyN, control: true):
+                _handleNewShortcut,
+            const SingleActivator(LogicalKeyboardKey.keyN, meta: true):
+                _handleNewShortcut,
+            const SingleActivator(
+              LogicalKeyboardKey.keyN,
+              control: true,
+              shift: true,
+            ): _handleNewNoteShortcut,
+            const SingleActivator(
+              LogicalKeyboardKey.keyN,
+              meta: true,
+              shift: true,
+            ): _handleNewNoteShortcut,
+            const SingleActivator(
+              LogicalKeyboardKey.keyE,
+              control: true,
+              shift: true,
+            ): _handleRevealActiveTabShortcut,
+            const SingleActivator(
+              LogicalKeyboardKey.keyE,
+              meta: true,
+              shift: true,
+            ): _handleRevealActiveTabShortcut,
+            const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
+                unawaited(_openSearchModal()),
+            const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () =>
+                unawaited(_openSearchModal()),
+            const SingleActivator(LogicalKeyboardKey.backslash, control: true):
+                widget.workspace.toggleSidebarCollapsed,
+            const SingleActivator(LogicalKeyboardKey.backslash, meta: true):
+                widget.workspace.toggleSidebarCollapsed,
+            const SingleActivator(LogicalKeyboardKey.slash, control: true):
+                _handleToggleNoteEditorModeShortcut,
+            const SingleActivator(LogicalKeyboardKey.slash, meta: true):
+                _handleToggleNoteEditorModeShortcut,
+            const SingleActivator(LogicalKeyboardKey.escape):
+                _dismissOverlaysShortcut,
+          },
+          child: Focus(
+            autofocus: true,
+            onKeyEvent: _handleShellKeyEvent,
+            child: ListenableBuilder(
+              listenable: Listenable.merge(<Listenable>[
+                widget.workspace,
+                widget.workspace.fileWorkspace,
+                widget.workspace.lifecycle,
+                widget.workspace.sync,
+                _externalChangesController,
+              ]),
+              builder: (context, _) {
+                return LayoutBuilder(
+                  builder: (context, constraints) {
+                    final width = constraints.maxWidth;
+                    final isWideDesktop = width >= 1280;
+                    final isStandardDesktop = width >= 960 && width < 1280;
+                    final isCompactTablet = width >= 600 && width < 960;
+                    final isMobile = width < 600;
+                    _lastLayoutIsMobile = isMobile;
+                    if (!isMobile) {
+                      _pendingMobileSettingsCategory = null;
+                    }
 
-                final isDesktopWithSidebar = isWideDesktop || isStandardDesktop;
-                final showPersistentSidebar =
-                    isDesktopWithSidebar && !widget.workspace.sidebarCollapsed;
-                final showExpandSidebarButton =
-                    isDesktopWithSidebar && widget.workspace.sidebarCollapsed;
-                final railWidth = isCompactTablet ? 52.0 : 60.0;
-                final sidebarWidth = isWideDesktop ? 260.0 : 232.0;
+                    final isDesktopWithSidebar =
+                        isWideDesktop || isStandardDesktop;
+                    final showPersistentSidebar =
+                        isDesktopWithSidebar &&
+                        !widget.workspace.sidebarCollapsed;
+                    final showExpandSidebarButton =
+                        isDesktopWithSidebar &&
+                        widget.workspace.sidebarCollapsed;
+                    final railWidth = isCompactTablet ? 52.0 : 60.0;
+                    final sidebarWidth = isWideDesktop ? 260.0 : 232.0;
 
-                final lifecycle = widget.workspace.lifecycle;
-                final useImmersiveChrome =
-                    !isMobile && lifecycle.useImmersiveWindowChrome;
-                final showTrailingCaptionButtons =
-                    useImmersiveChrome &&
-                    lifecycle.showTrailingWindowCaptionButtons;
-                final trailingCaptionInset = showTrailingCaptionButtons
-                    ? kBlinkWindowCaptionWidth
-                    : 0.0;
-                final leadingTrafficLightInset =
-                    useImmersiveChrome &&
-                        lifecycle.usesLeadingSystemWindowControls
-                    ? kBlinkMacTrafficLightTopInset
-                    : 0.0;
+                    final lifecycle = widget.workspace.lifecycle;
+                    final useImmersiveChrome =
+                        !isMobile && lifecycle.useImmersiveWindowChrome;
+                    final showTrailingCaptionButtons =
+                        useImmersiveChrome &&
+                        lifecycle.showTrailingWindowCaptionButtons;
+                    final trailingCaptionInset = showTrailingCaptionButtons
+                        ? kBlinkWindowCaptionWidth
+                        : 0.0;
+                    final leadingTrafficLightInset =
+                        useImmersiveChrome &&
+                            lifecycle.usesLeadingSystemWindowControls
+                        ? kBlinkMacTrafficLightTopInset
+                        : 0.0;
 
-                final showGlobalSyncBanner =
-                    BlinkSyncStatusCapsule.shouldShowGlobalBanner(
-                      widget.workspace.sync.uiStatus,
-                    );
-                final showBannerMessage =
-                    widget.workspace.bannerMessage != null;
-                final showVaultErrorBanner =
-                    widget.workspace.vaultErrorMessage != null &&
-                    (widget.workspace.destination !=
-                            BlinkNavDestination.settings ||
-                        widget.workspace.selectedSettingsCategory !=
-                            SettingsCategory.storage);
-                final hasTopGlobalBanner =
-                    showGlobalSyncBanner ||
-                    showBannerMessage ||
-                    showVaultErrorBanner;
+                    final showGlobalSyncBanner =
+                        BlinkSyncStatusCapsule.shouldShowGlobalBanner(
+                          widget.workspace.sync.uiStatus,
+                        );
+                    final showBannerMessage =
+                        widget.workspace.bannerMessage != null;
+                    final showVaultErrorBanner =
+                        widget.workspace.vaultErrorMessage != null &&
+                        (widget.workspace.destination !=
+                                BlinkNavDestination.settings ||
+                            widget.workspace.selectedSettingsCategory !=
+                                SettingsCategory.storage);
+                    final hasTopGlobalBanner =
+                        showGlobalSyncBanner ||
+                        showBannerMessage ||
+                        showVaultErrorBanner;
 
-                final syncBannerAtTop = showGlobalSyncBanner;
-                final statusBannerAtTop =
-                    !showGlobalSyncBanner && showBannerMessage;
-                final vaultErrorBannerAtTop =
-                    !showGlobalSyncBanner &&
-                    !showBannerMessage &&
-                    showVaultErrorBanner;
+                    final syncBannerAtTop = showGlobalSyncBanner;
+                    final statusBannerAtTop =
+                        !showGlobalSyncBanner && showBannerMessage;
+                    final vaultErrorBannerAtTop =
+                        !showGlobalSyncBanner &&
+                        !showBannerMessage &&
+                        showVaultErrorBanner;
 
-                final onStartDrag = useImmersiveChrome
-                    ? () => unawaited(lifecycle.startWindowDrag())
-                    : null;
-                final onToggleMaximize = useImmersiveChrome
-                    ? () => unawaited(lifecycle.toggleMaximizeWindow())
-                    : null;
-                final onShowSystemMenu = useImmersiveChrome
-                    ? (Offset position) =>
-                          unawaited(lifecycle.showWindowSystemMenu(position))
-                    : null;
-
-                final activePage = _buildActivePage(
-                  isMobile: isMobile,
-                  isCompactTablet: isCompactTablet,
-                  showPersistentSidebar: showPersistentSidebar,
-                  showExpandSidebarButton: showExpandSidebarButton,
-                );
-
-                final workspaceContent = Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (showGlobalSyncBanner)
-                      BlinkSyncStatusCapsule(
-                        sync: widget.workspace.sync,
-                        compact: isMobile,
-                        trailingChromeInset: syncBannerAtTop
-                            ? trailingCaptionInset
-                            : 0.0,
-                        enableWindowDrag: syncBannerAtTop && useImmersiveChrome,
-                        onOpenConflicts: () =>
-                            unawaited(_openSyncConflictDialog()),
-                        onOpenSyncSettings: () => widget.workspace
-                            .openSettingsCategory(SettingsCategory.sync),
-                      ),
-                    if (showBannerMessage)
-                      _StatusBanner(
-                        message: widget.workspace.bannerMessage!,
-                        isError: widget.workspace.bannerIsError,
-                        onDismiss: widget.workspace.clearBanner,
-                        trailingChromeInset: statusBannerAtTop
-                            ? trailingCaptionInset
-                            : 0.0,
-                        enableWindowDrag:
-                            statusBannerAtTop && useImmersiveChrome,
-                      ),
-                    if (showVaultErrorBanner)
-                      _StatusBanner(
-                        message: widget.workspace.vaultErrorMessage!,
-                        isError: true,
-                        actionLabel: '前往设置',
-                        onAction: () => widget.workspace.openSettingsCategory(
-                          SettingsCategory.storage,
-                        ),
-                        onDismiss: widget.workspace.clearVaultError,
-                        trailingChromeInset: vaultErrorBannerAtTop
-                            ? trailingCaptionInset
-                            : 0.0,
-                        enableWindowDrag:
-                            vaultErrorBannerAtTop && useImmersiveChrome,
-                      ),
-                    Expanded(
-                      child: hasTopGlobalBanner && showTrailingCaptionButtons
-                          ? BlinkWindowChromeScope(
-                              enabled: useImmersiveChrome,
-                              trailingCaptionInset: 0.0,
-                              onStartDrag: onStartDrag,
-                              onToggleMaximize: onToggleMaximize,
-                              onShowSystemMenu: onShowSystemMenu,
-                              child: activePage,
-                            )
-                          : activePage,
-                    ),
-                  ],
-                );
-
-                return BlinkWindowChromeScope(
-                  enabled: useImmersiveChrome,
-                  trailingCaptionInset: trailingCaptionInset,
-                  leadingTrafficLightInset: leadingTrafficLightInset,
-                  onStartDrag: onStartDrag,
-                  onToggleMaximize: onToggleMaximize,
-                  onShowSystemMenu: onShowSystemMenu,
-                  onMaximizeButtonBoundsChanged: showTrailingCaptionButtons
-                      ? lifecycle.updateMaximizeButtonBounds
-                      : null,
-                  child: Scaffold(
-                    key: _scaffoldKey,
-                    backgroundColor: tokens.canvas,
-                    drawer: (isCompactTablet || isMobile)
-                        ? Drawer(
-                            backgroundColor: tokens.sidebar,
-                            surfaceTintColor: Colors.transparent,
-                            child: SafeArea(
-                              child: _buildContextualSidebar(isDrawer: true),
-                            ),
+                    final onStartDrag = useImmersiveChrome
+                        ? () => unawaited(lifecycle.startWindowDrag())
+                        : null;
+                    final onToggleMaximize = useImmersiveChrome
+                        ? () => unawaited(lifecycle.toggleMaximizeWindow())
+                        : null;
+                    final onShowSystemMenu = useImmersiveChrome
+                        ? (Offset position) => unawaited(
+                            lifecycle.showWindowSystemMenu(position),
                           )
-                        : null,
-                    bottomNavigationBar:
-                        isMobile && MediaQuery.viewInsetsOf(context).bottom == 0
-                        ? _buildMobileBottomBar(tokens)
-                        : null,
-                    body: SafeArea(
-                      top: isMobile,
-                      bottom: false,
-                      child: Stack(
-                        children: <Widget>[
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                        : null;
+
+                    final activePage = _buildActivePage(
+                      isMobile: isMobile,
+                      isCompactTablet: isCompactTablet,
+                      showPersistentSidebar: showPersistentSidebar,
+                      showExpandSidebarButton: showExpandSidebarButton,
+                    );
+
+                    final workspaceContent = Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        if (showGlobalSyncBanner)
+                          BlinkSyncStatusCapsule(
+                            sync: widget.workspace.sync,
+                            compact: isMobile,
+                            trailingChromeInset: syncBannerAtTop
+                                ? trailingCaptionInset
+                                : 0.0,
+                            enableWindowDrag:
+                                syncBannerAtTop && useImmersiveChrome,
+                            onOpenConflicts: () =>
+                                unawaited(_openSyncConflictDialog()),
+                            onOpenSyncSettings: () => widget.workspace
+                                .openSettingsCategory(SettingsCategory.sync),
+                          ),
+                        if (showBannerMessage)
+                          _StatusBanner(
+                            message: widget.workspace.bannerMessage!,
+                            isError: widget.workspace.bannerIsError,
+                            onDismiss: widget.workspace.clearBanner,
+                            trailingChromeInset: statusBannerAtTop
+                                ? trailingCaptionInset
+                                : 0.0,
+                            enableWindowDrag:
+                                statusBannerAtTop && useImmersiveChrome,
+                          ),
+                        if (showVaultErrorBanner)
+                          _StatusBanner(
+                            message: widget.workspace.vaultErrorMessage!,
+                            isError: true,
+                            actionLabel: '前往设置',
+                            onAction: () =>
+                                _openSettingsCategory(SettingsCategory.storage),
+                            onDismiss: widget.workspace.clearVaultError,
+                            trailingChromeInset: vaultErrorBannerAtTop
+                                ? trailingCaptionInset
+                                : 0.0,
+                            enableWindowDrag:
+                                vaultErrorBannerAtTop && useImmersiveChrome,
+                          ),
+                        Expanded(
+                          child:
+                              hasTopGlobalBanner && showTrailingCaptionButtons
+                              ? BlinkWindowChromeScope(
+                                  enabled: useImmersiveChrome,
+                                  trailingCaptionInset: 0.0,
+                                  onStartDrag: onStartDrag,
+                                  onToggleMaximize: onToggleMaximize,
+                                  onShowSystemMenu: onShowSystemMenu,
+                                  child: activePage,
+                                )
+                              : activePage,
+                        ),
+                      ],
+                    );
+
+                    return BlinkWindowChromeScope(
+                      enabled: useImmersiveChrome,
+                      trailingCaptionInset: trailingCaptionInset,
+                      leadingTrafficLightInset: leadingTrafficLightInset,
+                      onStartDrag: onStartDrag,
+                      onToggleMaximize: onToggleMaximize,
+                      onShowSystemMenu: onShowSystemMenu,
+                      onMaximizeButtonBoundsChanged: showTrailingCaptionButtons
+                          ? lifecycle.updateMaximizeButtonBounds
+                          : null,
+                      child: Scaffold(
+                        key: _scaffoldKey,
+                        backgroundColor: tokens.canvas,
+                        drawer: (isCompactTablet || isMobile)
+                            ? Drawer(
+                                backgroundColor: tokens.sidebar,
+                                surfaceTintColor: Colors.transparent,
+                                child: SafeArea(
+                                  child: _buildContextualSidebar(
+                                    isDrawer: true,
+                                  ),
+                                ),
+                              )
+                            : null,
+                        bottomNavigationBar:
+                            isMobile &&
+                                MediaQuery.viewInsetsOf(context).bottom == 0
+                            ? _buildMobileBottomBar(tokens)
+                            : null,
+                        body: SafeArea(
+                          top: isMobile,
+                          bottom: false,
+                          child: Stack(
                             children: <Widget>[
-                              if (!isMobile) ...<Widget>[
-                                _buildNavigationRail(
-                                  tokens,
-                                  railWidth,
-                                  isCompactTablet: isCompactTablet,
-                                  leadingTrafficLightInset:
-                                      leadingTrafficLightInset,
-                                ),
-                                VerticalDivider(
-                                  key: const Key('pane_divider_rail'),
-                                  width: 1,
-                                  thickness: 1,
-                                  color: tokens.borderHairline,
-                                ),
-                              ],
-                              if (showPersistentSidebar) ...<Widget>[
-                                SizedBox(
-                                  key: const Key('resource_sidebar_pane'),
-                                  width: sidebarWidth,
-                                  child: ColoredBox(
-                                    color: tokens.sidebar,
-                                    child: _buildContextualSidebar(
-                                      isDrawer: false,
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: <Widget>[
+                                  if (!isMobile) ...<Widget>[
+                                    _buildNavigationRail(
+                                      tokens,
+                                      railWidth,
+                                      isCompactTablet: isCompactTablet,
+                                      leadingTrafficLightInset:
+                                          leadingTrafficLightInset,
+                                    ),
+                                    VerticalDivider(
+                                      key: const Key('pane_divider_rail'),
+                                      width: 1,
+                                      thickness: 1,
+                                      color: tokens.borderHairline,
+                                    ),
+                                  ],
+                                  if (showPersistentSidebar) ...<Widget>[
+                                    SizedBox(
+                                      key: const Key('resource_sidebar_pane'),
+                                      width: sidebarWidth,
+                                      child: ColoredBox(
+                                        color: tokens.sidebar,
+                                        child: _buildContextualSidebar(
+                                          isDrawer: false,
+                                        ),
+                                      ),
+                                    ),
+                                    VerticalDivider(
+                                      key: const Key('pane_divider_sidebar'),
+                                      width: 1,
+                                      thickness: 1,
+                                      color: tokens.borderHairline,
+                                    ),
+                                  ],
+                                  Expanded(child: workspaceContent),
+                                ],
+                              ),
+                              if (showTrailingCaptionButtons)
+                                Positioned(
+                                  top: 0,
+                                  right: 0,
+                                  height: kBlinkWindowChromeHeaderHeight,
+                                  child: BlinkWindowCaptionButtons(
+                                    isMaximized: lifecycle.isWindowMaximized,
+                                    onMinimize: () =>
+                                        unawaited(lifecycle.minimizeWindow()),
+                                    onToggleMaximize: () => unawaited(
+                                      lifecycle.toggleMaximizeWindow(),
+                                    ),
+                                    onClose: () => unawaited(
+                                      lifecycle.handleCloseButtonPressed(),
                                     ),
                                   ),
                                 ),
-                                VerticalDivider(
-                                  key: const Key('pane_divider_sidebar'),
-                                  width: 1,
-                                  thickness: 1,
-                                  color: tokens.borderHairline,
+                              if (widget.workspace.fileWorkspace.activeToast !=
+                                  null)
+                                Positioned(
+                                  left: 0,
+                                  right: 0,
+                                  bottom: 18,
+                                  child: Center(
+                                    child: _FileActionToastBar(
+                                      toast: widget
+                                          .workspace
+                                          .fileWorkspace
+                                          .activeToast!,
+                                      onDismiss: widget
+                                          .workspace
+                                          .fileWorkspace
+                                          .clearToast,
+                                    ),
+                                  ),
                                 ),
-                              ],
-                              Expanded(child: workspaceContent),
-                            ],
-                          ),
-                          if (showTrailingCaptionButtons)
-                            Positioned(
-                              top: 0,
-                              right: 0,
-                              height: kBlinkWindowChromeHeaderHeight,
-                              child: BlinkWindowCaptionButtons(
-                                isMaximized: lifecycle.isWindowMaximized,
-                                onMinimize: () =>
-                                    unawaited(lifecycle.minimizeWindow()),
-                                onToggleMaximize: () =>
-                                    unawaited(lifecycle.toggleMaximizeWindow()),
-                                onClose: () => unawaited(
-                                  lifecycle.handleCloseButtonPressed(),
-                                ),
-                              ),
-                            ),
-                          if (widget.workspace.fileWorkspace.activeToast !=
-                              null)
-                            Positioned(
-                              left: 0,
-                              right: 0,
-                              bottom: 18,
-                              child: Center(
-                                child: _FileActionToastBar(
-                                  toast: widget
-                                      .workspace
-                                      .fileWorkspace
-                                      .activeToast!,
-                                  onDismiss:
-                                      widget.workspace.fileWorkspace.clearToast,
-                                ),
-                              ),
-                            ),
-                          if (widget.workspace.fileWorkspace.quickCaptureOpen)
-                            BlinkQuickCaptureOverlay(
-                              workspace: widget.workspace,
-                              onClose: widget
+                              if (widget
                                   .workspace
                                   .fileWorkspace
-                                  .closeQuickCapture,
-                            ),
-                        ],
+                                  .quickCaptureOpen)
+                                BlinkQuickCaptureOverlay(
+                                  workspace: widget.workspace,
+                                  onClose: widget
+                                      .workspace
+                                      .fileWorkspace
+                                      .closeQuickCapture,
+                                ),
+                            ],
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 );
               },
-            );
-          },
+            ),
+          ),
         ),
       ),
     );
@@ -835,6 +951,10 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             closeDrawerIfNeeded();
             unawaited(_openMigrationDialog());
           },
+          onManageVaults: () {
+            closeDrawerIfNeeded();
+            _openSettingsCategory(SettingsCategory.storage);
+          },
         );
       case BlinkNavDestination.memos:
         if (isFileNative) {
@@ -867,7 +987,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onCollapse: onCollapse,
         );
       case BlinkNavDestination.tasks:
-        if (isFileNative) {
+        if (isFileNative || widget.workspace.registeredVaults.length > 1) {
           return BlinkFileTasksSidebar(
             workspace: widget.workspace,
             isDrawer: isDrawer,
@@ -960,7 +1080,12 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         child: InkWell(
           key: itemKey,
           borderRadius: BorderRadius.circular(8),
-          onTap: () => widget.workspace.setDestination(destination),
+          onTap: () {
+            if (destination == BlinkNavDestination.settings) {
+              _suppressNextMobileSettingsAutoOpen = true;
+            }
+            widget.workspace.setDestination(destination);
+          },
           child: Container(
             width: itemWidth,
             padding: const EdgeInsets.symmetric(vertical: 6),
@@ -1174,6 +1299,9 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             if (destination == BlinkNavDestination.notes) {
               widget.workspace.clearPendingMobileNoteOpen();
             }
+            if (destination == BlinkNavDestination.settings) {
+              _suppressNextMobileSettingsAutoOpen = true;
+            }
             widget.workspace.setDestination(destination);
           },
           child: SizedBox(
@@ -1291,6 +1419,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           return BlinkMobileFilesPage(
             workspace: widget.workspace,
             onOpenSearch: openSearch,
+            onManageVaults: () =>
+                _openSettingsCategory(SettingsCategory.storage),
           );
         }
         return BlinkFileTabWorkbench(
@@ -1328,6 +1458,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             return BlinkMobileFilesPage(
               workspace: widget.workspace,
               onOpenSearch: openSearch,
+              onManageVaults: () =>
+                  _openSettingsCategory(SettingsCategory.storage),
             );
           }
           return BlinkFileTabWorkbench(
@@ -1347,7 +1479,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onOpenSearch: openSearch,
         );
       case BlinkNavDestination.tasks:
-        if (isFileNative) {
+        if (isFileNative || widget.workspace.registeredVaults.length > 1) {
           return BlinkFileTasksPage(
             workspace: widget.workspace,
             isMobile: isMobile,
@@ -1395,6 +1527,12 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onOpenDrawer: isCompactTablet ? openDrawer : null,
           onExpandSidebar: expandSidebar,
           showExpandSidebarButton: showExpandSidebarButton,
+          initialMobileCategoryToOpen: isMobile
+              ? _pendingMobileSettingsCategory
+              : null,
+          onMobileCategoryOpened: () {
+            _pendingMobileSettingsCategory = null;
+          },
         );
     }
   }

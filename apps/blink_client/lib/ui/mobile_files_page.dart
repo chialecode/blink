@@ -8,6 +8,7 @@ import 'package:blink_client/application/mobile_files_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/file_info_viewer.dart';
 import 'package:blink_client/ui/mobile_fullscreen_opener_page.dart';
+import 'package:blink_client/ui/vault_switcher_dialog.dart';
 
 /// Mobile (`< 600px`) Files page replacing the legacy Notes bottom tab in M5
 /// (`DEC-037`, `docs/ui.md` §4.5).
@@ -30,6 +31,7 @@ class BlinkMobileFilesPage extends StatefulWidget {
     this.controller,
     this.shareAdapter,
     this.onOpenSearch,
+    this.onManageVaults,
     super.key,
   });
 
@@ -37,6 +39,7 @@ class BlinkMobileFilesPage extends StatefulWidget {
   final MobileFilesController? controller;
   final MobileShareAdapter? shareAdapter;
   final VoidCallback? onOpenSearch;
+  final VoidCallback? onManageVaults;
 
   @override
   State<BlinkMobileFilesPage> createState() => _BlinkMobileFilesPageState();
@@ -46,11 +49,24 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
   late MobileFilesController _controller;
   late bool _ownsController;
   final TextEditingController _searchTextController = TextEditingController();
+  int _lastVaultSwitchEpoch = 0;
 
   @override
   void initState() {
     super.initState();
+    _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
+    widget.workspace.addListener(_onWorkspaceChanged);
     _initController();
+  }
+
+  void _onWorkspaceChanged() {
+    final currentEpoch = widget.workspace.vaultSwitchEpoch;
+    if (currentEpoch != _lastVaultSwitchEpoch) {
+      _lastVaultSwitchEpoch = currentEpoch;
+      if (_searchTextController.text.isNotEmpty) {
+        _searchTextController.clear();
+      }
+    }
   }
 
   void _initController() {
@@ -70,6 +86,11 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
   @override
   void didUpdateWidget(covariant BlinkMobileFilesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.workspace, widget.workspace)) {
+      oldWidget.workspace.removeListener(_onWorkspaceChanged);
+      _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
+      widget.workspace.addListener(_onWorkspaceChanged);
+    }
     if (!identical(oldWidget.controller, widget.controller) ||
         (!identical(oldWidget.workspace, widget.workspace) &&
             _ownsController)) {
@@ -82,6 +103,7 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
 
   @override
   void dispose() {
+    widget.workspace.removeListener(_onWorkspaceChanged);
     _searchTextController.dispose();
     if (_ownsController) {
       _controller.dispose();
@@ -912,7 +934,11 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
     final tokens = BlinkColorTokens.of(context);
 
     return ListenableBuilder(
-      listenable: _controller,
+      listenable: Listenable.merge(<Listenable>[
+        _controller,
+        widget.workspace,
+        widget.workspace.globalTasks,
+      ]),
       builder: (context, _) {
         final entries = _controller.entries;
         final currentFolderNote = _controller.currentFolderNote;
@@ -996,11 +1022,288 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
     );
   }
 
+  Future<void> _showVaultSwitcherSheet() async {
+    final tokens = BlinkColorTokens.of(context);
+    final vaults = widget.workspace.registeredVaults;
+    final activeId = widget.workspace.activeRegisteredVault?.id;
+    final defaultId = widget.workspace.defaultRegisteredVault?.id;
+    final isLocked = widget.workspace.isVaultSwitchingLocked;
+
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: tokens.canvas,
+      isScrollControlled: true,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+        side: BorderSide(color: tokens.borderHairline, width: 1),
+      ),
+      builder: (sheetContext) {
+        final maxSheetHeight = MediaQuery.sizeOf(sheetContext).height * 0.72;
+        return SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxSheetHeight),
+            child: Column(
+              key: const Key('mobile_vault_switcher_sheet'),
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    margin: const EdgeInsets.only(top: 8, bottom: 6),
+                    decoration: BoxDecoration(
+                      color: tokens.borderHairline,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                  child: Text(
+                    '切换数据文件夹',
+                    style: BlinkTypography.sectionHeading(tokens),
+                  ),
+                ),
+                if (isLocked)
+                  Container(
+                    key: const Key('mobile_vault_switcher_locked_notice'),
+                    margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: tokens.statusWarnSubtle,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: tokens.statusWarn.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Icon(
+                          Icons.lock_outline_rounded,
+                          size: 16,
+                          color: tokens.statusWarn,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.workspace.vaultSwitchLockReason ??
+                                '当前已锁定数据文件夹，暂不支持切换。',
+                            style: BlinkTypography.metaLabel(
+                              tokens,
+                              color: tokens.statusWarn,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                Divider(height: 1, color: tokens.borderHairline),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    itemCount: vaults.length,
+                    itemBuilder: (context, index) {
+                      final entry = vaults[index];
+                      final isActive = entry.id == activeId;
+                      final isDefault = entry.id == defaultId;
+                      final report = widget.workspace.globalTasks
+                          .reportForVault(entry.id);
+                      final isUnavailable =
+                          report != null && !report.isAvailable;
+
+                      return ListTile(
+                        key: Key('mobile_vault_switcher_item_${entry.id}'),
+                        enabled: !isLocked,
+                        minVerticalPadding: 10,
+                        leading: Stack(
+                          clipBehavior: Clip.none,
+                          children: <Widget>[
+                            Icon(
+                              isActive
+                                  ? Icons.folder_open_rounded
+                                  : Icons.folder_outlined,
+                              size: 22,
+                              color: isUnavailable
+                                  ? tokens.statusWarn
+                                  : isActive
+                                  ? tokens.accentPrimary
+                                  : tokens.textSecondary,
+                            ),
+                            if (isUnavailable)
+                              Positioned(
+                                right: -2,
+                                top: -2,
+                                child: Container(
+                                  key: Key(
+                                    'mobile_vault_unavailable_dot_${entry.id}',
+                                  ),
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: tokens.statusWarn,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        title: Row(
+                          children: <Widget>[
+                            Flexible(
+                              child: Text(
+                                entry.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: BlinkTypography.controlLabel(tokens)
+                                    .copyWith(
+                                      color: isLocked
+                                          ? tokens.textMuted
+                                          : isActive
+                                          ? tokens.accentPrimary
+                                          : tokens.textPrimary,
+                                    ),
+                              ),
+                            ),
+                            if (isDefault) ...<Widget>[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: tokens.sidebar,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: tokens.borderHairline,
+                                  ),
+                                ),
+                                child: Text(
+                                  '默认',
+                                  style: BlinkTypography.badge(
+                                    color: tokens.textSecondary,
+                                  ).copyWith(fontSize: 11),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        subtitle: isUnavailable
+                            ? Text(
+                                describeVaultUnavailableReason(report),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: BlinkTypography.metaLabel(
+                                  tokens,
+                                  color: tokens.statusWarn,
+                                ),
+                              )
+                            : isActive
+                            ? Text(
+                                '当前使用',
+                                style: BlinkTypography.metaLabel(
+                                  tokens,
+                                  color: tokens.textMuted,
+                                ),
+                              )
+                            : null,
+                        trailing: isActive
+                            ? Icon(
+                                Icons.check_rounded,
+                                key: Key(
+                                  'mobile_vault_active_check_${entry.id}',
+                                ),
+                                size: 20,
+                                color: tokens.accentPrimary,
+                              )
+                            : null,
+                        onTap: isLocked
+                            ? null
+                            : () =>
+                                  Navigator.of(sheetContext)
+                                      .pop('switch:${entry.id}'),
+                      );
+                    },
+                  ),
+                ),
+                Divider(height: 1, color: tokens.borderHairline),
+                ListTile(
+                  key: const Key('mobile_vault_switcher_create'),
+                  minVerticalPadding: 10,
+                  leading: Icon(
+                    Icons.create_new_folder_outlined,
+                    size: 20,
+                    color: tokens.accentPrimary,
+                  ),
+                  title: Text(
+                    '新建数据文件夹',
+                    style: BlinkTypography.controlLabel(tokens),
+                  ),
+                  onTap: () => Navigator.of(sheetContext).pop('create'),
+                ),
+                ListTile(
+                  key: const Key('mobile_vault_switcher_manage'),
+                  minVerticalPadding: 10,
+                  leading: Icon(
+                    Icons.tune_rounded,
+                    size: 20,
+                    color: tokens.textSecondary,
+                  ),
+                  title: Text(
+                    '管理数据文件夹',
+                    style: BlinkTypography.controlLabel(tokens),
+                  ),
+                  onTap: () => Navigator.of(sheetContext).pop('manage'),
+                ),
+                const SizedBox(height: 6),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (!mounted || action == null) {
+      return;
+    }
+    if (action == 'create') {
+      await showCreateVaultDialog(
+        context,
+        workspace: widget.workspace,
+        isMobilePlatform: true,
+        switchImmediately: !widget.workspace.isVaultSwitchingLocked,
+      );
+      return;
+    }
+    if (action == 'manage') {
+      if (widget.onManageVaults != null) {
+        widget.onManageVaults!();
+      } else {
+        widget.workspace.openSettingsCategory(SettingsCategory.storage);
+      }
+      return;
+    }
+    if (action.startsWith('switch:')) {
+      final entryId = action.substring('switch:'.length);
+      if (entryId != widget.workspace.activeRegisteredVault?.id) {
+        await widget.workspace.switchToRegisteredVault(entryId);
+      }
+    }
+  }
+
   Widget _buildHeader(BuildContext context, BlinkColorTokens tokens) {
+    final isLocked = widget.workspace.isVaultSwitchingLocked;
     return Container(
       key: const Key('mobile_files_header'),
-      height: 44,
-      padding: const EdgeInsets.fromLTRB(14, 0, 4, 0),
+      height: 45,
+      padding: const EdgeInsets.fromLTRB(6, 0, 4, 0),
       decoration: BoxDecoration(
         color: tokens.canvas,
         border: Border(
@@ -1010,7 +1313,47 @@ class _BlinkMobileFilesPageState extends State<BlinkMobileFilesPage> {
       child: Row(
         children: <Widget>[
           Expanded(
-            child: Text('文件', style: BlinkTypography.sectionHeading(tokens)),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: InkWell(
+                key: const Key('mobile_vault_switcher'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => unawaited(_showVaultSwitcherSheet()),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: 44,
+                    minHeight: 44,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Flexible(
+                          child: Text(
+                            widget.workspace.activeVaultDisplayName,
+                            key: const Key('mobile_vault_switcher_label'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: BlinkTypography.sectionHeading(tokens),
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(
+                          isLocked
+                              ? Icons.lock_outline_rounded
+                              : Icons.keyboard_arrow_down_rounded,
+                          size: 18,
+                          color: isLocked
+                              ? tokens.statusWarn
+                              : tokens.textSecondary,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
           IconButton(
             key: const Key('mobile_files_add_button'),
