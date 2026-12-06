@@ -28,6 +28,7 @@ class BlinkMobileFullscreenOpenerPage extends StatefulWidget {
     required this.workspace,
     required this.initialFileId,
     this.initialOpenerId,
+    this.initialLineIndex,
     this.onShareFile,
     this.onRevealFolder,
     super.key,
@@ -36,6 +37,10 @@ class BlinkMobileFullscreenOpenerPage extends StatefulWidget {
   final BlinkWorkspaceController workspace;
   final String initialFileId;
   final String? initialOpenerId;
+
+  /// Optional 0-based Markdown line index to jump and scroll to on open
+  /// (e.g. when jumping from cross-vault Tasks).
+  final int? initialLineIndex;
   final Future<MobileShareResult> Function(
     VaultFileRecord record, {
     required bool isPrivate,
@@ -52,15 +57,47 @@ class _BlinkMobileFullscreenOpenerPageState
     extends State<BlinkMobileFullscreenOpenerPage> {
   late String _activeFileId = widget.initialFileId;
   String? _preferredOpenerId;
+  int? _activeTargetLineIndex;
+  int _activeJumpRequestVersion = 0;
   bool _isPopping = false;
 
   @override
   void initState() {
     super.initState();
     _preferredOpenerId = widget.initialOpenerId;
+    if (widget.initialLineIndex != null) {
+      _activeTargetLineIndex = widget.initialLineIndex! < 0
+          ? 0
+          : widget.initialLineIndex!;
+      _activeJumpRequestVersion = 1;
+    }
     final fileVault = widget.workspace.fileVault;
     if (fileVault != null && fileVault.isOpen) {
       unawaited(widget.workspace.sync.ensureFileVaultAttached(fileVault));
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant BlinkMobileFullscreenOpenerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialFileId != oldWidget.initialFileId) {
+      _activeFileId = widget.initialFileId;
+      _preferredOpenerId = widget.initialOpenerId;
+      if (widget.initialLineIndex != null) {
+        _activeTargetLineIndex = widget.initialLineIndex! < 0
+            ? 0
+            : widget.initialLineIndex!;
+        _activeJumpRequestVersion += 1;
+      } else {
+        _activeTargetLineIndex = null;
+        _activeJumpRequestVersion = 0;
+      }
+    } else if (widget.initialLineIndex != oldWidget.initialLineIndex &&
+        widget.initialLineIndex != null) {
+      _activeTargetLineIndex = widget.initialLineIndex! < 0
+          ? 0
+          : widget.initialLineIndex!;
+      _activeJumpRequestVersion += 1;
     }
   }
 
@@ -500,6 +537,8 @@ class _BlinkMobileFullscreenOpenerPageState
                       setState(() {
                         _activeFileId = targetFileId;
                         _preferredOpenerId = null;
+                        _activeTargetLineIndex = null;
+                        _activeJumpRequestVersion = 0;
                       });
                     }
                   },
@@ -527,6 +566,8 @@ class _BlinkMobileFullscreenOpenerPageState
                   },
                   onNotifyBanner: (msg, {bool isError = false}) =>
                       widget.workspace.showBanner(msg, isError: isError),
+                  targetLineIndex: _activeTargetLineIndex,
+                  jumpRequestVersion: _activeJumpRequestVersion,
                 );
                 if (resolvedOpener.id == FileOpenerIds.imageViewer &&
                     pathExtension(record.osRelPath).toLowerCase() != '.svg') {

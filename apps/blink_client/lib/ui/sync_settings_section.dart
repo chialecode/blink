@@ -70,6 +70,7 @@ class _BlinkSyncSettingsSectionState extends State<BlinkSyncSettingsSection> {
   final TextEditingController _importRecoveryController =
       TextEditingController();
 
+  String? _boundVaultId;
   RelayProtocol _selectedRelayProtocol = RelayProtocol.webdav;
   bool _relayUsePathStyle = true;
   bool _showAdvancedRelayFields = false;
@@ -83,7 +84,50 @@ class _BlinkSyncSettingsSectionState extends State<BlinkSyncSettingsSection> {
   @override
   void initState() {
     super.initState();
+    _boundVaultId = _sync.activeVaultId;
     _syncControllersFromConfig();
+    _sync.addListener(_handleSyncControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant BlinkSyncSettingsSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.sync, widget.sync)) {
+      oldWidget.sync.removeListener(_handleSyncControllerChanged);
+      _sync.addListener(_handleSyncControllerChanged);
+      _handleVaultSwitchIfNeeded(force: true);
+    } else {
+      _handleVaultSwitchIfNeeded();
+    }
+  }
+
+  void _handleSyncControllerChanged() {
+    _handleVaultSwitchIfNeeded();
+  }
+
+  void _handleVaultSwitchIfNeeded({bool force = false}) {
+    final nextVaultId = _sync.activeVaultId;
+    if (!force && nextVaultId == _boundVaultId) {
+      return;
+    }
+    _boundVaultId = nextVaultId;
+    _syncControllersFromConfig();
+    _clearSensitiveAndTransientInputs();
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _clearSensitiveAndTransientInputs() {
+    _pairingCodeController.clear();
+    _relayPasswordController.clear();
+    _relayBearerController.clear();
+    _relayAccessKeyController.clear();
+    _relaySecretKeyController.clear();
+    _importRecoveryController.clear();
+    _revealedRecoveryCode = null;
+    _inlineNotice = null;
+    _inlineNoticeIsError = false;
   }
 
   void _syncControllersFromConfig() {
@@ -101,6 +145,7 @@ class _BlinkSyncSettingsSectionState extends State<BlinkSyncSettingsSection> {
 
   @override
   void dispose() {
+    _sync.removeListener(_handleSyncControllerChanged);
     _hostPortController.dispose();
     _peerUrlController.dispose();
     _pairingCodeController.dispose();
@@ -273,6 +318,24 @@ class _BlinkSyncSettingsSectionState extends State<BlinkSyncSettingsSection> {
     return '$y-$m-$d $hh:$mm';
   }
 
+  String? _resolveActiveVaultDisplayName() {
+    final explicit = _sync.activeVaultDisplayName?.trim();
+    if (explicit != null && explicit.isNotEmpty) {
+      return explicit;
+    }
+    final registered = widget
+        ._workspace
+        ?.lifecycle
+        .settings
+        .activeRegisteredVault
+        ?.displayName
+        .trim();
+    if (registered != null && registered.isNotEmpty) {
+      return registered;
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = BlinkColorTokens.of(context);
@@ -284,6 +347,7 @@ class _BlinkSyncSettingsSectionState extends State<BlinkSyncSettingsSection> {
       builder: (context, _) {
         final cfg = _sync.config;
         final activeCode = _sync.activePairingCode;
+        final activeVaultName = _resolveActiveVaultDisplayName();
 
         return Column(
           key: const Key('sync_settings_section'),
@@ -325,6 +389,45 @@ class _BlinkSyncSettingsSectionState extends State<BlinkSyncSettingsSection> {
                         ),
                     ],
                   ),
+                  if (_sync.activeVaultId != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Container(
+                      key: const Key('sync_active_vault_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: tokens.sidebar,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: tokens.borderHairline,
+                          width: 1,
+                        ),
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.folder_outlined,
+                            size: 15,
+                            color: tokens.textSecondary,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              activeVaultName != null
+                                  ? '当前数据文件夹：$activeVaultName · 各数据文件夹的同步配置独立保存'
+                                  : '当前数据文件夹的同步配置独立保存',
+                              style: BlinkTypography.metaLabel(
+                                tokens,
+                                color: tokens.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   _buildSummaryRow(tokens),
                   if (_sync.recoveredCorruptSyncSettings) ...<Widget>[

@@ -13,6 +13,7 @@ import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/external_changes_panel.dart';
 import 'package:blink_client/ui/file_info_viewer.dart';
+import 'package:blink_client/ui/vault_switcher_dialog.dart';
 import 'package:blink_client/ui/workspace_meta_docs_panel.dart';
 
 /// Fixed height of every virtualized directory tree row (`SPK-FV-02`).
@@ -132,6 +133,7 @@ class BlinkFileExplorerSidebar extends StatefulWidget {
     this.onOpenExternalChanges,
     this.onOpenHistory,
     this.onOpenMigration,
+    this.onManageVaults,
     super.key,
   });
 
@@ -150,6 +152,9 @@ class BlinkFileExplorerSidebar extends StatefulWidget {
   /// Callback for opening the `#71` format migration page from format 1 placeholder.
   final VoidCallback? onOpenMigration;
 
+  /// Optional override invoked when choosing "管理数据文件夹…" from the header switcher.
+  final VoidCallback? onManageVaults;
+
   @override
   State<BlinkFileExplorerSidebar> createState() =>
       _BlinkFileExplorerSidebarState();
@@ -158,6 +163,7 @@ class BlinkFileExplorerSidebar extends StatefulWidget {
 class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
   final ScrollController _scrollController = ScrollController();
   final FocusNode _treeFocusNode = FocusNode();
+  final GlobalKey _vaultSwitcherAnchorKey = GlobalKey();
 
   int _lastHandledScrollVersion = 0;
   String? _hoveredDropTargetPath;
@@ -805,6 +811,7 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     return ListenableBuilder(
       listenable: Listenable.merge(<Listenable>[
         widget.workspace,
+        widget.workspace.globalTasks,
         _fileWorkspace,
         _explorer,
         if (widget.externalChanges != null) widget.externalChanges!,
@@ -964,6 +971,286 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
     );
   }
 
+  Future<void> _openVaultSwitcherMenu() async {
+    final tokens = BlinkColorTokens.of(context);
+    final overlayBox =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final overlaySize = overlayBox?.size ?? const Size(1280, 800);
+    final anchorBox =
+        _vaultSwitcherAnchorKey.currentContext?.findRenderObject()
+            as RenderBox?;
+
+    final RelativeRect position;
+    if (anchorBox != null && overlayBox != null) {
+      final topLeft = anchorBox.localToGlobal(
+        Offset(0, anchorBox.size.height + 4),
+        ancestor: overlayBox,
+      );
+      position = RelativeRect.fromLTRB(
+        topLeft.dx.clamp(4.0, overlaySize.width),
+        topLeft.dy.clamp(4.0, overlaySize.height),
+        (overlaySize.width - topLeft.dx - 240).clamp(0.0, overlaySize.width),
+        (overlaySize.height - topLeft.dy).clamp(0.0, overlaySize.height),
+      );
+    } else {
+      position = RelativeRect.fromLTRB(
+        12,
+        kBlinkWindowChromeHeaderHeight + 4,
+        (overlaySize.width - 252).clamp(0.0, overlaySize.width),
+        (overlaySize.height - kBlinkWindowChromeHeaderHeight - 4).clamp(
+          0.0,
+          overlaySize.height,
+        ),
+      );
+    }
+
+    final vaults = widget.workspace.registeredVaults;
+    final activeId = widget.workspace.activeRegisteredVault?.id;
+    final defaultId = widget.workspace.defaultRegisteredVault?.id;
+    final isLocked = widget.workspace.isVaultSwitchingLocked;
+
+    final items = <PopupMenuEntry<String>>[
+      if (isLocked) ...<PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          key: const Key('explorer_vault_menu_locked_notice'),
+          enabled: false,
+          height: 36,
+          child: Row(
+            children: <Widget>[
+              Icon(
+                Icons.lock_outline_rounded,
+                size: 14,
+                color: tokens.statusWarn,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '已由环境变量 BLINK_VAULT_DIR 锁定，暂不支持切换',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: BlinkTypography.metaLabel(
+                    tokens,
+                    color: tokens.statusWarn,
+                  ).copyWith(fontSize: 11.5),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(),
+      ],
+      for (final entry in vaults)
+        _buildVaultMenuEntry(
+          tokens: tokens,
+          entry: entry,
+          isActive: entry.id == activeId,
+          isDefault: entry.id == defaultId,
+          report: widget.workspace.globalTasks.reportForVault(entry.id),
+          isLocked: isLocked,
+        ),
+      if (vaults.isNotEmpty) const PopupMenuDivider(),
+      PopupMenuItem<String>(
+        key: const Key('explorer_vault_menu_create'),
+        value: 'create',
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.create_new_folder_outlined,
+              size: 16,
+              color: tokens.textSecondary,
+            ),
+            const SizedBox(width: 8),
+            Text('新建数据文件夹…', style: BlinkTypography.controlLabel(tokens)),
+          ],
+        ),
+      ),
+      PopupMenuItem<String>(
+        key: const Key('explorer_vault_menu_manage'),
+        value: 'manage',
+        child: Row(
+          children: <Widget>[
+            Icon(Icons.tune_rounded, size: 16, color: tokens.textSecondary),
+            const SizedBox(width: 8),
+            Text('管理数据文件夹…', style: BlinkTypography.controlLabel(tokens)),
+          ],
+        ),
+      ),
+    ];
+
+    final selected = await showMenu<String>(
+      context: context,
+      color: tokens.canvas,
+      surfaceTintColor: Colors.transparent,
+      constraints: const BoxConstraints(minWidth: 236, maxWidth: 320),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: tokens.borderHairline, width: 1),
+      ),
+      position: position,
+      items: items,
+    );
+    if (!mounted || selected == null) {
+      return;
+    }
+
+    if (selected == 'create') {
+      await showCreateVaultDialog(
+        context,
+        workspace: widget.workspace,
+        switchImmediately: !widget.workspace.isVaultSwitchingLocked,
+      );
+      return;
+    }
+    if (selected == 'manage') {
+      if (widget.isDrawer) {
+        widget.onItemSelected?.call();
+      }
+      if (widget.onManageVaults != null) {
+        widget.onManageVaults!();
+      } else {
+        widget.workspace.openSettingsCategory(SettingsCategory.storage);
+      }
+      return;
+    }
+    if (selected.startsWith('switch:')) {
+      final entryId = selected.substring('switch:'.length);
+      if (entryId != widget.workspace.activeRegisteredVault?.id) {
+        await widget.workspace.switchToRegisteredVault(entryId);
+      }
+    }
+  }
+
+  PopupMenuItem<String> _buildVaultMenuEntry({
+    required BlinkColorTokens tokens,
+    required RegisteredVaultEntry entry,
+    required bool isActive,
+    required bool isDefault,
+    required VaultTaskReport? report,
+    required bool isLocked,
+  }) {
+    final isUnavailable = report != null && !report.isAvailable;
+    return PopupMenuItem<String>(
+      key: Key('explorer_vault_menu_item_${entry.id}'),
+      value: 'switch:${entry.id}',
+      enabled: !isLocked,
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 18,
+            child: isActive
+                ? Icon(
+                    Icons.check_rounded,
+                    size: 16,
+                    color: tokens.accentPrimary,
+                  )
+                : isUnavailable
+                ? Icon(
+                    Icons.warning_amber_rounded,
+                    size: 15,
+                    color: tokens.statusWarn,
+                  )
+                : null,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              entry.displayName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: BlinkTypography.controlLabel(tokens).copyWith(
+                color: isLocked
+                    ? tokens.textMuted
+                    : isActive
+                    ? tokens.accentPrimary
+                    : tokens.textPrimary,
+              ),
+            ),
+          ),
+          if (isDefault) ...<Widget>[
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: tokens.sidebar,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: tokens.borderHairline, width: 1),
+              ),
+              child: Text(
+                '默认',
+                style: BlinkTypography.badge(color: tokens.textSecondary)
+                    .copyWith(fontSize: 10.5),
+              ),
+            ),
+          ],
+          if (isUnavailable) ...<Widget>[
+            const SizedBox(width: 4),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: tokens.statusWarnSubtle,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: tokens.statusWarn.withValues(alpha: 0.45),
+                  width: 1,
+                ),
+              ),
+              child: Text(
+                '不可用',
+                style: BlinkTypography.badge(color: tokens.statusWarn)
+                    .copyWith(fontSize: 10.5),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVaultSwitcherTrigger(BlinkColorTokens tokens) {
+    final isLocked = widget.workspace.isVaultSwitchingLocked;
+    return Expanded(
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Tooltip(
+          message: isLocked
+              ? '当前进程已锁定数据文件夹 (BLINK_VAULT_DIR)'
+              : '切换数据文件夹 (Ctrl+Shift+O)',
+          child: InkWell(
+            key: const Key('explorer_vault_switcher'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => unawaited(_openVaultSwitcherMenu()),
+            child: Container(
+              key: _vaultSwitcherAnchorKey,
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Flexible(
+                    child: Text(
+                      widget.workspace.activeVaultDisplayName,
+                      key: const Key('explorer_root_folder_name'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: BlinkTypography.sectionHeading(tokens),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Icon(
+                    isLocked
+                        ? Icons.lock_outline_rounded
+                        : Icons.keyboard_arrow_down_rounded,
+                    size: 15,
+                    color: isLocked ? tokens.statusWarn : tokens.textSecondary,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHeader(BlinkColorTokens tokens) {
     Widget headerIcon({
       required Key buttonKey,
@@ -992,20 +1279,10 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
       child: BlinkWindowDragArea(
         enabled: !widget.isDrawer,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 6, 0),
+          padding: const EdgeInsets.fromLTRB(8, 0, 6, 0),
           child: Row(
             children: <Widget>[
-              Expanded(
-                child: IgnorePointer(
-                  child: Text(
-                    _explorer.rootFolderName,
-                    key: const Key('explorer_root_folder_name'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: BlinkTypography.sectionHeading(tokens),
-                  ),
-                ),
-              ),
+              _buildVaultSwitcherTrigger(tokens),
               headerIcon(
                 buttonKey: const Key('explorer_new_note_button'),
                 tooltip: '新建笔记 (Ctrl+Shift+N)',
@@ -1364,32 +1641,32 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
       children: <Widget>[
         Container(
           height: kBlinkWindowChromeHeaderHeight,
-          padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
           decoration: BoxDecoration(
             border: Border(
               bottom: BorderSide(color: tokens.borderHairline, width: 1),
             ),
           ),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: Text(
-                  '文件',
-                  style: BlinkTypography.sectionHeading(tokens),
-                ),
+          child: BlinkWindowDragArea(
+            enabled: !widget.isDrawer,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 0),
+              child: Row(
+                children: <Widget>[
+                  _buildVaultSwitcherTrigger(tokens),
+                  if (!widget.isDrawer && widget.onCollapse != null)
+                    IconButton(
+                      tooltip: '收起侧边栏 (Ctrl+\\)',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: widget.onCollapse,
+                      icon: Icon(
+                        Icons.keyboard_double_arrow_left_rounded,
+                        size: 18,
+                        color: tokens.textSecondary,
+                      ),
+                    ),
+                ],
               ),
-              if (!widget.isDrawer && widget.onCollapse != null)
-                IconButton(
-                  tooltip: '收起侧边栏 (Ctrl+\\)',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: widget.onCollapse,
-                  icon: Icon(
-                    Icons.keyboard_double_arrow_left_rounded,
-                    size: 18,
-                    color: tokens.textSecondary,
-                  ),
-                ),
-            ],
+            ),
           ),
         ),
         Expanded(

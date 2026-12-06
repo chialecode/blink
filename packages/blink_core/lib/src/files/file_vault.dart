@@ -30,6 +30,7 @@ import 'folder_notes.dart';
 import 'history_store.dart';
 import 'path_rules.dart' as path_rules;
 import 'trash_store.dart';
+import 'vault_directory_validator.dart';
 import 'vault_file_index.dart';
 import 'vault_file_writer.dart';
 import 'vault_rules.dart';
@@ -360,10 +361,12 @@ final class FileVault {
   /// may already contain user files) and opens it.
   ///
   /// Refuses (`invalidArgument`, nothing written) when the folder already has
-  /// a `vault.json` or a `.blink/` directory, or lies inside another vault.
+  /// a `vault.json` or a `.blink/` directory, lies inside another vault, or
+  /// contains a nested vault subfolder (`INV-06`).
   static Future<FileVault> create(FileVaultConfig config) async {
     final layout = FileVaultLayout(config.vaultDir);
     await _assertNotNested(layout);
+    await _assertNoDescendantVaults(layout);
     final probe = await FileVaultMetaStore.probe(layout.vaultJsonFile);
     if (probe.kind != VaultJsonKind.missing ||
         await layout.internalDir.exists()) {
@@ -974,26 +977,42 @@ final class FileVault {
   /// `INV-06`: refuse a vault folder located inside another vault (any
   /// ancestor whose `vault.json` carries a `channel`).
   static Future<void> _assertNotNested(FileVaultLayout layout) async {
-    var current = p.dirname(p.absolute(layout.root.path));
-    var previous = p.absolute(layout.root.path);
-    while (current != previous) {
-      final probe = await FileVaultMetaStore.probe(
-        File(p.join(current, FileVaultLayout.vaultJsonFileName)),
+    final ancestor = await VaultDirectoryValidator.findAncestorVaultRoot(
+      layout.root,
+    );
+    if (ancestor != null) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message: 'Vault folder lies inside another BLINK vault',
+        diagnostics: const <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: FileVaultDiagnosticCodes.nestedVault,
+            message: 'an ancestor folder contains vault.json',
+          ),
+        ],
       );
-      if (probe.marksVaultRoot) {
-        throw BlinkException(
-          code: BlinkErrorCode.invalidArgument,
-          message: 'Vault folder lies inside another BLINK vault',
-          diagnostics: const <BlinkDiagnostic>[
-            BlinkDiagnostic(
-              code: FileVaultDiagnosticCodes.nestedVault,
-              message: 'an ancestor folder contains vault.json',
-            ),
-          ],
-        );
-      }
-      previous = current;
-      current = p.dirname(current);
+    }
+  }
+
+  /// `INV-06`: refuse creating a vault over a directory that already contains
+  /// another nested BLINK vault subfolder (`docs/design/file-vault.md` §2).
+  static Future<void> _assertNoDescendantVaults(FileVaultLayout layout) async {
+    final descendant = await VaultDirectoryValidator.findDescendantVaultRoot(
+      layout.root,
+    );
+    if (descendant != null) {
+      final rel = layout.relPathOf(descendant);
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message: 'Folder already contains another nested BLINK vault',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: FileVaultDiagnosticCodes.vaultContainsNestedVault,
+            message: 'a subfolder contains vault.json',
+            path: rel,
+          ),
+        ],
+      );
     }
   }
 }

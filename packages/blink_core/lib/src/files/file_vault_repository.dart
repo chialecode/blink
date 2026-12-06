@@ -202,10 +202,17 @@ abstract interface class FileVaultRepository {
 
   /// Updates a single task checkbox byte inside the source Markdown file,
   /// preserving its `file_task_plans.focus_date`.
+  ///
+  /// When [expectedFingerprint] is supplied and the file shifted lines due to
+  /// an external edit, attempts a unique `(normalizedText, occurrenceIndex)`
+  /// re-match; throws structured [BlinkException] (`conflictPreserved`,
+  /// [FileVaultDiagnosticCodes.taskLineChanged]) if the task moved ambiguously,
+  /// changed text, or vanished (`INV-01`, `INV-11`).
   Future<DerivedFileTask> updateTaskStatus({
     required String fileId,
     required int lineIndex,
     required TaskStatus status,
+    TaskFingerprint? expectedFingerprint,
   });
 
   /// Tag counts across active files (`v_normal_file_tags` under `normalOnly`).
@@ -1115,7 +1122,14 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     required String fileId,
     required int lineIndex,
     required TaskStatus status,
+    TaskFingerprint? expectedFingerprint,
   }) async {
+    if (expectedFingerprint != null && expectedFingerprint.fileId != fileId) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message: 'expectedFingerprint.fileId does not match fileId',
+      );
+    }
     final file = index.byId(fileId);
     if (file == null || file.isDeleted) {
       throw BlinkException(
@@ -1130,28 +1144,167 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
         message: 'File missing on disk: ${file.osRelPath}',
       );
     }
-    final currentBody = await diskFile.readAsString();
-    final updatedBody = bfm.toggleTaskLine(
-      currentBody,
-      lineIndex: lineIndex,
-      newStatus: status,
+
+    final rawBytes = await _readTaskFileBytesWithRetry(diskFile);
+    final baseSha = sha256OfBytes(rawBytes);
+    final currentBody = utf8.decode(rawBytes, allowMalformed: true);
+    final targetLineIndex = _resolveLiveTaskLineIndex(
+      bodyMd: currentBody,
+      requestedLineIndex: lineIndex,
+      expectedFingerprint: expectedFingerprint,
+      osRelPath: file.osRelPath,
     );
-    await writer.writeString(
-      file.osRelPath,
-      updatedBody,
-      origin: RevisionOrigin.app,
-    );
+
+    final String updatedBody;
+    try {
+      updatedBody = bfm.toggleTaskLine(
+        currentBody,
+        lineIndex: targetLineIndex,
+        newStatus: status,
+      );
+    } on Object catch (error) {
+      throw BlinkException(
+        code: BlinkErrorCode.conflictPreserved,
+        message:
+            'Task at line $targetLineIndex in ${file.osRelPath} is no longer '
+            'a valid checklist item',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: FileVaultDiagnosticCodes.taskLineChanged,
+            message: '$error',
+            path: file.osRelPath,
+          ),
+        ],
+        cause: error,
+      );
+    }
+
+    if (updatedBody != currentBody) {
+      await writer.writeString(
+        file.osRelPath,
+        updatedBody,
+        expectedBaseSha256: baseSha,
+        origin: RevisionOrigin.app,
+      );
+    }
     await derivations.deriveFile(fileId, content: updatedBody);
-    final matches = listTasks(fileId: fileId)
-        .where((t) => t.lineIndex == lineIndex)
-        .toList(growable: false);
+    final matches = listTasks(
+      fileId: fileId,
+      includeExcluded: true,
+    ).where((t) => t.lineIndex == targetLineIndex).toList(growable: false);
     if (matches.isEmpty) {
       throw BlinkException(
         code: BlinkErrorCode.notFound,
-        message: 'Task at line $lineIndex not found after toggle',
+        message: 'Task at line $targetLineIndex not found after toggle',
       );
     }
     return matches.single;
+  }
+
+  int _resolveLiveTaskLineIndex({
+    required String bodyMd,
+    required int requestedLineIndex,
+    required TaskFingerprint? expectedFingerprint,
+    required String osRelPath,
+  }) {
+    final extracted = bfm.extractForIndex(bodyMd);
+    final seenCounts = <String, int>{};
+    final liveTasks = <({BfmTaskItem item, String norm, int occ})>[];
+    for (final item in extracted.document.tasks) {
+      final norm = normalizeTaskText(item.title);
+      final occ = seenCounts[norm] ?? 0;
+      seenCounts[norm] = occ + 1;
+      liveTasks.add((item: item, norm: norm, occ: occ));
+    }
+
+    ({BfmTaskItem item, String norm, int occ})? atRequested;
+    for (final entry in liveTasks) {
+      if (entry.item.lineIndex == requestedLineIndex) {
+        atRequested = entry;
+        break;
+      }
+    }
+
+    if (expectedFingerprint == null) {
+      if (atRequested != null) {
+        return requestedLineIndex;
+      }
+      throw BlinkException(
+        code: BlinkErrorCode.conflictPreserved,
+        message:
+            'Task at line $requestedLineIndex in $osRelPath changed or was removed',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: FileVaultDiagnosticCodes.taskLineChanged,
+            message: 'line $requestedLineIndex is not a checklist item',
+            path: osRelPath,
+          ),
+        ],
+      );
+    }
+
+    // 1. Exact line + exact fingerprint match.
+    if (atRequested != null &&
+        atRequested.norm == expectedFingerprint.normalizedText &&
+        atRequested.occ == expectedFingerprint.occurrenceIndex) {
+      return requestedLineIndex;
+    }
+
+    // 2. Shifted line recovery: unique exact `(normalizedText, occurrenceIndex)`.
+    final exactFingerprintMatches = liveTasks
+        .where(
+          (e) =>
+              e.norm == expectedFingerprint.normalizedText &&
+              e.occ == expectedFingerprint.occurrenceIndex,
+        )
+        .toList(growable: false);
+    if (exactFingerprintMatches.length == 1) {
+      return exactFingerprintMatches.single.item.lineIndex;
+    }
+
+    // 3. Same line still holds the same normalized task text (e.g., an earlier
+    //    duplicate was removed, shifting occurrenceIndex by 1).
+    if (atRequested != null &&
+        atRequested.norm == expectedFingerprint.normalizedText) {
+      return requestedLineIndex;
+    }
+
+    throw BlinkException(
+      code: BlinkErrorCode.conflictPreserved,
+      message:
+          'Task in $osRelPath moved or changed externally; refresh tasks and try again',
+      diagnostics: <BlinkDiagnostic>[
+        BlinkDiagnostic(
+          code: FileVaultDiagnosticCodes.taskLineChanged,
+          message:
+              'task fingerprint no longer matches line $requestedLineIndex',
+          path: osRelPath,
+        ),
+      ],
+    );
+  }
+
+  static Future<Uint8List> _readTaskFileBytesWithRetry(File file) async {
+    const delays = <int>[100, 300, 800];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await file.readAsBytes();
+      } on FileSystemException catch (error) {
+        final code = error.osError?.errorCode;
+        final transient = Platform.isWindows
+            ? (code == 5 || code == 32 || code == 33)
+            : (code == 13 || code == 16);
+        if (!transient || attempt >= delays.length) {
+          throw BlinkException(
+            code: BlinkErrorCode.ioError,
+            message: 'Could not read ${p.basename(file.path)}: $error',
+            retryable: true,
+            cause: error,
+          );
+        }
+        await Future<void>.delayed(Duration(milliseconds: delays[attempt]));
+      }
+    }
   }
 
   @override

@@ -20,6 +20,7 @@ import 'package:blink_client/ui/sync_conflict_dialog.dart';
 import 'package:blink_client/ui/sync_settings_section.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
 import 'package:blink_client/ui/vault_rules_settings_section.dart';
+import 'package:blink_client/ui/vault_switcher_dialog.dart';
 
 /// Opens `#71` [BlinkMigrationPage] inside a responsive modal dialog wired to
 /// [BlinkWorkspaceController]'s pause/close and format-reload lifecycle hooks
@@ -297,6 +298,9 @@ class BlinkSettingsPage extends StatefulWidget {
     this.onOpenDrawer,
     this.onExpandSidebar,
     this.showExpandSidebarButton = false,
+    this.initialMobileCategoryToOpen,
+    this.initialMobileCategoryNonce = 0,
+    this.onMobileCategoryOpened,
     super.key,
   });
 
@@ -317,6 +321,17 @@ class BlinkSettingsPage extends StatefulWidget {
   final VoidCallback? onExpandSidebar;
   final bool showExpandSidebarButton;
 
+  /// Optional one-shot category to automatically push when [isMobile] is true
+  /// (used for direct deep-links such as "管理数据文件夹" -> `存储与备份`).
+  final SettingsCategory? initialMobileCategoryToOpen;
+
+  /// Monotonic counter differentiating repeated deep-links to the same
+  /// [initialMobileCategoryToOpen].
+  final int initialMobileCategoryNonce;
+
+  /// Callback fired when [initialMobileCategoryToOpen] has been consumed.
+  final VoidCallback? onMobileCategoryOpened;
+
   @override
   State<BlinkSettingsPage> createState() => _BlinkSettingsPageState();
 }
@@ -325,23 +340,62 @@ enum _SurfaceChoice { system, day, sepia, dark }
 
 class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
   final TextEditingController _vaultPathController = TextEditingController();
+  int _lastVaultSwitchEpoch = 0;
 
   @override
   void initState() {
     super.initState();
+    _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
     _vaultPathController.text = widget.workspace.effectiveVaultDir.path;
+    widget.workspace.addListener(_onWorkspaceChanged);
+    _maybeHandleInitialMobileCategory();
+  }
+
+  void _onWorkspaceChanged() {
+    final currentEpoch = widget.workspace.vaultSwitchEpoch;
+    if (currentEpoch != _lastVaultSwitchEpoch) {
+      _lastVaultSwitchEpoch = currentEpoch;
+      _vaultPathController.text = widget.workspace.effectiveVaultDir.path;
+    }
+  }
+
+  void _maybeHandleInitialMobileCategory() {
+    if (!widget.isMobile) {
+      return;
+    }
+    final target = widget.initialMobileCategoryToOpen;
+    if (target == null) {
+      return;
+    }
+    widget.onMobileCategoryOpened?.call();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.isMobile) {
+        _openMobileCategory(context, target);
+      }
+    });
   }
 
   @override
   void didUpdateWidget(covariant BlinkSettingsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.workspace, widget.workspace)) {
+      oldWidget.workspace.removeListener(_onWorkspaceChanged);
+      _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
       _vaultPathController.text = widget.workspace.effectiveVaultDir.path;
+      widget.workspace.addListener(_onWorkspaceChanged);
+    }
+    if (widget.initialMobileCategoryToOpen != null &&
+        (widget.initialMobileCategoryToOpen !=
+                oldWidget.initialMobileCategoryToOpen ||
+            widget.initialMobileCategoryNonce !=
+                oldWidget.initialMobileCategoryNonce)) {
+      _maybeHandleInitialMobileCategory();
     }
   }
 
   @override
   void dispose() {
+    widget.workspace.removeListener(_onWorkspaceChanged);
     _vaultPathController.dispose();
     super.dispose();
   }
@@ -651,8 +705,9 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
                       itemKey: const Key('mobile_settings_storage'),
                       icon: Icons.folder_outlined,
                       title: '存储与备份',
-                      subtitle:
-                          '${widget.workspace.totalMemoCount} 条小记 · ${widget.workspace.totalNoteCount} 篇笔记',
+                      subtitle: widget.workspace.registeredVaults.length > 1
+                          ? '${widget.workspace.activeVaultDisplayName} · 共 ${widget.workspace.registeredVaults.length} 个数据文件夹'
+                          : '${widget.workspace.totalMemoCount} 条小记 · ${widget.workspace.totalNoteCount} 篇笔记',
                       onTap: () => _openMobileCategory(
                         context,
                         SettingsCategory.storage,
@@ -876,6 +931,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
         workspace,
         workspace.lifecycle,
         workspace.sync,
+        workspace.globalTasks,
       ]),
       builder: (context, _) {
         return SingleChildScrollView(
@@ -891,6 +947,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                     compactPadding: isCompactWidth,
                   ),
                 SettingsCategory.storage => _buildStorageSection(
+                  context,
                   tokens,
                   labelWidth,
                 ),
@@ -1058,10 +1115,18 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
     );
   }
 
-  Widget _buildStorageSection(BlinkColorTokens tokens, double labelWidth) {
+  Widget _buildStorageSection(
+    BuildContext context,
+    BlinkColorTokens tokens,
+    double labelWidth,
+  ) {
     final settings = workspace.lifecycle.settings;
     final stats = workspace.stats;
     final mirrorStatus = workspace.mirrorStatus;
+    final isLocked = workspace.isVaultSwitchingLocked;
+    final vaults = workspace.registeredVaults;
+    final activeId = workspace.activeRegisteredVault?.id;
+    final defaultId = workspace.defaultRegisteredVault?.id;
     final vaultChannel =
         workspace.fileVault?.meta.channel ??
         workspace.vault?.metadata.channel ??
@@ -1100,6 +1165,42 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
+          if (isLocked) ...<Widget>[
+            Container(
+              key: const Key('vault_switching_locked_notice'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: tokens.statusWarnSubtle,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: tokens.statusWarn.withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(
+                    Icons.lock_outline_rounded,
+                    size: 16,
+                    color: tokens.statusWarn,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      workspace.vaultSwitchLockReason ??
+                          '当前进程已锁定数据文件夹，暂不支持切换或修改默认数据文件夹。',
+                      style: BlinkTypography.metaLabel(
+                        tokens,
+                        color: tokens.statusWarn,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (workspace.vaultErrorMessage != null) ...<Widget>[
             Container(
               key: const Key('vault_error_banner'),
@@ -1190,6 +1291,102 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                 valueStyle: BlinkTypography.metaValue(tokens, tabular: true),
                 labelWidth: labelWidth,
               ),
+            const SizedBox(height: 16),
+            Divider(height: 1, color: tokens.borderHairline),
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    '多数据文件夹管理（${vaults.length}）',
+                    style: BlinkTypography.controlLabel(tokens),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '每个数据文件夹的笔记、双链、检索与多端同步配置相互独立；跨库待办将自动汇总全部可访问的数据文件夹。',
+              style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  key: const Key('vault_add_existing_button'),
+                  onPressed: () async {
+                    final picked = await workspace.filePicker.pickDirectory(
+                      title: '添加已有数据文件夹',
+                    );
+                    if (picked != null && picked.trim().isNotEmpty) {
+                      await workspace.registerExistingVault(
+                        path: picked,
+                        switchImmediately: false,
+                      );
+                    }
+                  },
+                  icon: const Icon(Icons.folder_outlined, size: 16),
+                  label: const Text('添加已有文件夹'),
+                ),
+                FilledButton.icon(
+                  key: const Key('vault_create_new_button'),
+                  onPressed: () => unawaited(
+                    showCreateVaultDialog(
+                      context,
+                      workspace: workspace,
+                      isMobilePlatform: false,
+                      switchImmediately: !isLocked,
+                    ),
+                  ),
+                  icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                  label: const Text('新建数据文件夹'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Column(
+              key: const Key('desktop_vault_list'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                for (var i = 0; i < vaults.length; i++) ...<Widget>[
+                  if (i > 0) const SizedBox(height: 8),
+                  _VaultManagementCard(
+                    cardKey: Key('desktop_vault_card_${vaults[i].id}'),
+                    entry: vaults[i],
+                    isActive: vaults[i].id == activeId,
+                    isDefault: vaults[i].id == defaultId,
+                    report: workspace.globalTasks.reportForVault(vaults[i].id),
+                    isLocked: isLocked,
+                    canRemove:
+                        vaults.length > 1 &&
+                        !(vaults[i].id == activeId && isLocked),
+                    isMobile: false,
+                    onSwitch: () => unawaited(
+                      workspace.switchToRegisteredVault(vaults[i].id),
+                    ),
+                    onRename: () => unawaited(
+                      showRenameVaultDialog(
+                        context,
+                        workspace: workspace,
+                        entry: vaults[i],
+                      ),
+                    ),
+                    onSetDefault: () => unawaited(
+                      workspace.setDefaultRegisteredVault(vaults[i].id),
+                    ),
+                    onRemove: () => unawaited(
+                      showConfirmRemoveVaultDialog(
+                        context,
+                        workspace: workspace,
+                        entry: vaults[i],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
             const SizedBox(height: 14),
             Row(
               children: <Widget>[
@@ -1210,29 +1407,108 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                 const SizedBox(width: 8),
                 OutlinedButton(
                   key: const Key('vault_pick_button'),
-                  onPressed: () async {
-                    final ok = await workspace.pickAndSwitchVaultDirectory();
-                    if (ok) {
-                      vaultPathController.text =
-                          workspace.effectiveVaultDir.path;
-                    }
-                  },
+                  onPressed: isLocked
+                      ? null
+                      : () async {
+                          final ok = await workspace
+                              .pickAndSwitchVaultDirectory();
+                          if (ok) {
+                            vaultPathController.text =
+                                workspace.effectiveVaultDir.path;
+                          }
+                        },
                   child: const Text('选择目录'),
                 ),
                 const SizedBox(width: 8),
                 FilledButton(
                   key: const Key('vault_switch_button'),
-                  onPressed: () async {
-                    final ok = await workspace.switchVaultDirectory(
-                      vaultPathController.text,
-                    );
-                    if (ok) {
-                      vaultPathController.text =
-                          workspace.effectiveVaultDir.path;
-                    }
-                  },
+                  onPressed: isLocked
+                      ? null
+                      : () async {
+                          final ok = await workspace.switchVaultDirectory(
+                            vaultPathController.text,
+                          );
+                          if (ok) {
+                            vaultPathController.text =
+                                workspace.effectiveVaultDir.path;
+                          }
+                        },
                   child: const Text('切换'),
                 ),
+              ],
+            ),
+          ] else ...<Widget>[
+            const SizedBox(height: 16),
+            Divider(height: 1, color: tokens.borderHairline),
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    '多数据文件夹（${vaults.length}）',
+                    style: BlinkTypography.controlLabel(tokens),
+                  ),
+                ),
+                FilledButton.icon(
+                  key: const Key('mobile_create_vault_button'),
+                  onPressed: () => unawaited(
+                    showCreateVaultDialog(
+                      context,
+                      workspace: workspace,
+                      isMobilePlatform: true,
+                      switchImmediately: !isLocked,
+                    ),
+                  ),
+                  icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                  label: const Text('新建数据文件夹'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '可按工作与个人生活分建多个数据文件夹，各自独立管理笔记与同步；移出列表不会删除本机文件。',
+              style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
+            ),
+            const SizedBox(height: 10),
+            Column(
+              key: const Key('mobile_vault_list'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                for (var i = 0; i < vaults.length; i++) ...<Widget>[
+                  if (i > 0) const SizedBox(height: 8),
+                  _VaultManagementCard(
+                    cardKey: Key('mobile_vault_card_${vaults[i].id}'),
+                    entry: vaults[i],
+                    isActive: vaults[i].id == activeId,
+                    isDefault: vaults[i].id == defaultId,
+                    report: workspace.globalTasks.reportForVault(vaults[i].id),
+                    isLocked: isLocked,
+                    canRemove:
+                        vaults.length > 1 &&
+                        !(vaults[i].id == activeId && isLocked),
+                    isMobile: true,
+                    onSwitch: () => unawaited(
+                      workspace.switchToRegisteredVault(vaults[i].id),
+                    ),
+                    onRename: () => unawaited(
+                      showRenameVaultDialog(
+                        context,
+                        workspace: workspace,
+                        entry: vaults[i],
+                      ),
+                    ),
+                    onSetDefault: () => unawaited(
+                      workspace.setDefaultRegisteredVault(vaults[i].id),
+                    ),
+                    onRemove: () => unawaited(
+                      showConfirmRemoveVaultDialog(
+                        context,
+                        workspace: workspace,
+                        entry: vaults[i],
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ],
@@ -1273,13 +1549,15 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
               if (!isMobilePlatform && settings.customVaultPath != null)
                 TextButton(
                   key: const Key('vault_reset_button'),
-                  onPressed: () async {
-                    final ok = await workspace.resetToDefaultVault();
-                    if (ok) {
-                      vaultPathController.text =
-                          workspace.effectiveVaultDir.path;
-                    }
-                  },
+                  onPressed: isLocked
+                      ? null
+                      : () async {
+                          final ok = await workspace.resetToDefaultVault();
+                          if (ok) {
+                            vaultPathController.text =
+                                workspace.effectiveVaultDir.path;
+                          }
+                        },
                   child: const Text('恢复默认目录'),
                 ),
             ],
@@ -1382,6 +1660,238 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
     final hh = local.hour.toString().padLeft(2, '0');
     final mm = local.minute.toString().padLeft(2, '0');
     return '$y-$m-$d $hh:$mm';
+  }
+}
+
+class _VaultManagementCard extends StatelessWidget {
+  const _VaultManagementCard({
+    required this.cardKey,
+    required this.entry,
+    required this.isActive,
+    required this.isDefault,
+    required this.report,
+    required this.isLocked,
+    required this.canRemove,
+    required this.isMobile,
+    required this.onSwitch,
+    required this.onRename,
+    required this.onSetDefault,
+    required this.onRemove,
+  });
+
+  final Key cardKey;
+  final RegisteredVaultEntry entry;
+  final bool isActive;
+  final bool isDefault;
+  final VaultTaskReport? report;
+  final bool isLocked;
+  final bool canRemove;
+  final bool isMobile;
+  final VoidCallback onSwitch;
+  final VoidCallback onRename;
+  final VoidCallback onSetDefault;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = BlinkColorTokens.of(context);
+    final currentReport = report;
+    final isUnavailable = currentReport != null && !currentReport.isAvailable;
+    final prefix = isMobile ? 'mobile_vault_action' : 'vault_action';
+
+    Widget badge({
+      required Key badgeKey,
+      required String label,
+      required Color bg,
+      required Color fg,
+      required Color border,
+    }) {
+      return Container(
+        key: badgeKey,
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: border, width: 1),
+        ),
+        child: Text(
+          label,
+          style: BlinkTypography.badge(color: fg).copyWith(fontSize: 11),
+        ),
+      );
+    }
+
+    return Container(
+      key: cardKey,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: tokens.sidebar,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isActive ? tokens.accentPrimary : tokens.borderHairline,
+          width: 1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                isUnavailable
+                    ? Icons.warning_amber_rounded
+                    : isActive
+                    ? Icons.folder_open_rounded
+                    : Icons.folder_outlined,
+                size: 18,
+                color: isUnavailable
+                    ? tokens.statusWarn
+                    : isActive
+                    ? tokens.accentPrimary
+                    : tokens.textSecondary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Text(
+                      entry.displayName,
+                      style: BlinkTypography.controlLabel(tokens).copyWith(
+                        color: isActive
+                            ? tokens.accentPrimary
+                            : tokens.textPrimary,
+                      ),
+                    ),
+                    if (isActive)
+                      badge(
+                        badgeKey: Key('vault_badge_active_${entry.id}'),
+                        label: '当前',
+                        bg: tokens.accentSubtle,
+                        fg: tokens.accentPrimary,
+                        border: tokens.accentPrimary.withValues(alpha: 0.45),
+                      ),
+                    if (isDefault)
+                      badge(
+                        badgeKey: Key('vault_badge_default_${entry.id}'),
+                        label: '默认',
+                        bg: tokens.canvas,
+                        fg: tokens.textSecondary,
+                        border: tokens.borderHairline,
+                      ),
+                    if (isUnavailable)
+                      badge(
+                        badgeKey: Key('vault_badge_unavailable_${entry.id}'),
+                        label: '不可用',
+                        bg: tokens.statusWarnSubtle,
+                        fg: tokens.statusWarn,
+                        border: tokens.statusWarn.withValues(alpha: 0.45),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (!isMobile) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              entry.path,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: BlinkTypography.monoValue(tokens)
+                  .copyWith(fontSize: 12, color: tokens.textMuted),
+            ),
+          ],
+          if (isUnavailable) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              describeVaultUnavailableReason(report),
+              style: BlinkTypography.metaLabel(
+                tokens,
+                color: tokens.statusWarn,
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: <Widget>[
+              if (!isActive)
+                FilledButton.tonal(
+                  key: Key('${prefix}_switch_${entry.id}'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: isMobile
+                        ? VisualDensity.standard
+                        : VisualDensity.compact,
+                    minimumSize: isMobile ? const Size(44, 44) : null,
+                    tapTargetSize: isMobile
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: isLocked ? null : onSwitch,
+                  child: const Text('切换'),
+                ),
+              OutlinedButton(
+                key: Key('${prefix}_rename_${entry.id}'),
+                style: OutlinedButton.styleFrom(
+                  visualDensity: isMobile
+                      ? VisualDensity.standard
+                      : VisualDensity.compact,
+                  minimumSize: isMobile ? const Size(44, 44) : null,
+                  tapTargetSize: isMobile
+                      ? MaterialTapTargetSize.padded
+                      : MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: onRename,
+                child: const Text('重命名'),
+              ),
+              if (!isDefault)
+                OutlinedButton(
+                  key: Key('${prefix}_set_default_${entry.id}'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: isMobile
+                        ? VisualDensity.standard
+                        : VisualDensity.compact,
+                    minimumSize: isMobile ? const Size(44, 44) : null,
+                    tapTargetSize: isMobile
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: isLocked ? null : onSetDefault,
+                  child: const Text('设为默认'),
+                ),
+              Tooltip(
+                message: canRemove
+                    ? '仅从 BLINK 列表移除，不删除磁盘上的任何文件'
+                    : isLocked && isActive
+                    ? '当前进程已锁定该数据文件夹，暂无法移出'
+                    : '至少需要保留一个数据文件夹',
+                child: TextButton(
+                  key: Key('${prefix}_remove_${entry.id}'),
+                  style: TextButton.styleFrom(
+                    visualDensity: isMobile
+                        ? VisualDensity.standard
+                        : VisualDensity.compact,
+                    minimumSize: isMobile ? const Size(44, 44) : null,
+                    tapTargetSize: isMobile
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
+                    foregroundColor: canRemove
+                        ? tokens.statusErr
+                        : tokens.textMuted,
+                  ),
+                  onPressed: canRemove ? onRemove : null,
+                  child: Text(isMobile ? '移出列表（不删文件）' : '移出列表'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 }
 
