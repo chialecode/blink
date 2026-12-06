@@ -19,6 +19,7 @@ import 'package:blink_client/ui/migration_page.dart';
 import 'package:blink_client/ui/sync_conflict_dialog.dart';
 import 'package:blink_client/ui/sync_settings_section.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
+import 'package:blink_client/ui/vault_rules_settings_section.dart';
 
 /// Opens `#71` [BlinkMigrationPage] inside a responsive modal dialog wired to
 /// [BlinkWorkspaceController]'s pause/close and format-reload lifecycle hooks
@@ -348,22 +349,32 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
   bool get _isMobilePlatform =>
       widget.isMobilePlatform ?? (Platform.isAndroid || Platform.isIOS);
 
-  void _openMobileCategory(BuildContext context, SettingsCategory category) {
-    widget.workspace.selectSettingsCategory(category);
-    Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => _MobileSettingsDetailScaffold(
-          title: _categoryTitle(category),
-          child: _SettingsCategoryDetailBody(
-            workspace: widget.workspace,
-            category: category,
-            isMobilePlatform: _isMobilePlatform,
-            isCompactWidth: true,
-            vaultPathController: _vaultPathController,
-          ),
+  MaterialPageRoute<void> _buildMobileCategoryRoute(SettingsCategory category) {
+    return MaterialPageRoute<void>(
+      builder: (routeContext) => _MobileSettingsDetailScaffold(
+        title: _categoryTitle(category),
+        child: _SettingsCategoryDetailBody(
+          workspace: widget.workspace,
+          category: category,
+          isMobilePlatform: _isMobilePlatform,
+          isCompactWidth: true,
+          vaultPathController: _vaultPathController,
+          onOpenFilesAndFoldersSettings: () {
+            widget.workspace.selectSettingsCategory(
+              SettingsCategory.filesAndFolders,
+            );
+            Navigator.of(routeContext).pushReplacement<void, void>(
+              _buildMobileCategoryRoute(SettingsCategory.filesAndFolders),
+            );
+          },
         ),
       ),
     );
+  }
+
+  void _openMobileCategory(BuildContext context, SettingsCategory category) {
+    widget.workspace.selectSettingsCategory(category);
+    Navigator.of(context).push<void>(_buildMobileCategoryRoute(category));
   }
 
   void _openMobileFiles(BuildContext context) {
@@ -845,6 +856,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
     required this.isMobilePlatform,
     required this.isCompactWidth,
     required this.vaultPathController,
+    this.onOpenFilesAndFoldersSettings,
   });
 
   final BlinkWorkspaceController workspace;
@@ -852,6 +864,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
   final bool isMobilePlatform;
   final bool isCompactWidth;
   final TextEditingController vaultPathController;
+  final VoidCallback? onOpenFilesAndFoldersSettings;
 
   @override
   Widget build(BuildContext context) {
@@ -886,6 +899,11 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                   isMobilePlatform: isMobilePlatform,
                   compactPadding: isCompactWidth,
                   labelWidth: labelWidth,
+                  onOpenFilesAndFoldersSettings:
+                      onOpenFilesAndFoldersSettings ??
+                      () => workspace.selectSettingsCategory(
+                        SettingsCategory.filesAndFolders,
+                      ),
                   onOpenConflicts: () {
                     showDialog<void>(
                       context: context,
@@ -1887,6 +1905,10 @@ class _FilesAndFoldersSettingsSectionState
               ),
             ],
           ),
+          const SizedBox(height: 18),
+          Divider(height: 1, color: tokens.borderHairline),
+          const SizedBox(height: 16),
+          BlinkVaultRulesSettingsSection(workspace: widget.workspace),
         ],
       ),
     );
@@ -2150,6 +2172,28 @@ class _AboutSection extends StatelessWidget {
             valueKey: const Key('about_data_root'),
             valueStyle: BlinkTypography.monoValue(tokens),
             labelWidth: labelWidth,
+          ),
+          _InfoRow(
+            label: '开源许可',
+            value: 'MIT License · Copyright (c) 2026 ChialeCode',
+            valueKey: const Key('about_license'),
+            valueStyle: BlinkTypography.metaValue(tokens),
+            labelWidth: labelWidth,
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            key: const Key('about_open_licenses_button'),
+            onPressed: () {
+              showLicensePage(
+                context: context,
+                applicationName: buildInfo.productName,
+                applicationVersion: buildInfo.version,
+                applicationLegalese:
+                    'Copyright (c) 2026 ChialeCode · MIT License',
+              );
+            },
+            icon: const Icon(Icons.description_outlined, size: 16),
+            label: const Text('查看第三方开源许可'),
           ),
         ],
       ),

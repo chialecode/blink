@@ -22,6 +22,7 @@ class BlinkSyncSettingsSection extends StatefulWidget {
     this.compactPadding = false,
     this.labelWidth = 120,
     this.onOpenConflicts,
+    this.onOpenFilesAndFoldersSettings,
     super.key,
   }) : assert(
          workspace != null || sync != null,
@@ -36,6 +37,7 @@ class BlinkSyncSettingsSection extends StatefulWidget {
   final bool compactPadding;
   final double labelWidth;
   final VoidCallback? onOpenConflicts;
+  final VoidCallback? onOpenFilesAndFoldersSettings;
 
   BlinkSyncController get sync => _sync ?? _workspace!.sync;
 
@@ -333,6 +335,113 @@ class _BlinkSyncSettingsSectionState extends State<BlinkSyncSettingsSection> {
                       style: BlinkTypography.metaLabel(
                         tokens,
                         color: tokens.statusWarn,
+                      ),
+                    ),
+                  ],
+                  if (_sync.oversizedSkippedFiles.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Container(
+                      key: const Key('sync_oversized_files_notice'),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: tokens.statusWarnSubtle,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: tokens.borderHairline,
+                          width: 1,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Row(
+                            children: <Widget>[
+                              Icon(
+                                Icons.info_outline_rounded,
+                                size: 16,
+                                color: tokens.statusWarn,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  '已跳过 ${_sync.oversizedSkippedFiles.length} 个超过单文件同步上限的文件（本地完整保留）',
+                                  style: BlinkTypography.controlLabel(tokens)
+                                      .copyWith(color: tokens.statusWarn),
+                                ),
+                              ),
+                              if (widget.onOpenFilesAndFoldersSettings != null)
+                                TextButton(
+                                  key: const Key(
+                                    'sync_oversized_adjust_limit_button',
+                                  ),
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: tokens.statusWarn,
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 4,
+                                    ),
+                                    minimumSize: const Size(0, 28),
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed:
+                                      widget.onOpenFilesAndFoldersSettings,
+                                  child: const Text('调整上限'),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '当前单文件同步上限：${_sync.syncMaxFileSizeBytes > 0 ? formatByteSize(_sync.syncMaxFileSizeBytes) : '不限制'}。其余文件正常同步，不受阻塞。',
+                            style: BlinkTypography.metaLabel(
+                              tokens,
+                              color: tokens.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          for (final item in _sync.oversizedSkippedFiles.take(
+                            5,
+                          ))
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 3),
+                              child: Row(
+                                children: <Widget>[
+                                  Expanded(
+                                    child: Text(
+                                      item.relPath,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: BlinkTypography.metaLabel(
+                                        tokens,
+                                        color: tokens.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    '${formatByteSize(item.byteSize)} · ${item.direction == 'download' ? '跳过拉取' : '仅本地保留'}',
+                                    style:
+                                        BlinkTypography.metaLabel(
+                                          tokens,
+                                          color: tokens.statusWarn,
+                                        ).copyWith(
+                                          fontFeatures:
+                                              BlinkTypography.tabularFigures,
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (_sync.oversizedSkippedFiles.length > 5)
+                            Text(
+                              '另有 ${_sync.oversizedSkippedFiles.length - 5} 个超大文件未展开。',
+                              style: BlinkTypography.metaLabel(
+                                tokens,
+                                color: tokens.textMuted,
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   ],

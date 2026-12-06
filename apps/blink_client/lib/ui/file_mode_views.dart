@@ -15,6 +15,7 @@ import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/file_tab_bar.dart';
 import 'package:blink_client/ui/media_mode_page.dart';
 import 'package:blink_client/ui/quick_note_insert_menu.dart';
+import 'package:blink_client/ui/workspace_meta_docs_panel.dart';
 
 /// Shared generalized multi-tab workbench for format 2 `文件` and `笔记` modes
 /// (`DEC-035`, `docs/ui.md` §4.5).
@@ -121,6 +122,11 @@ class BlinkFileTabWorkbench extends StatelessWidget {
                 onNewNote: onNewNote,
                 onRevealInTree: workspace.revealFileInExplorerTree,
               ),
+              if (activeTab != null && fileVault != null && fileVault.isOpen)
+                BlinkReadOnlyScopeBanner(
+                  fileId: activeTab.fileId,
+                  scope: fileWorkspace.scopeForPath(activeTab.relPath),
+                ),
               Expanded(child: body),
             ],
           ),

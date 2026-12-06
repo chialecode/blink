@@ -19,6 +19,7 @@ import 'history_store.dart';
 import 'path_rules.dart' as rules;
 import 'vault_file_index.dart';
 import 'vault_file_writer.dart';
+import 'vault_rules.dart';
 
 /// In-memory lookup table of active vault files for fast O(1) link resolution
 /// and shortest-unique wikilink formatting (`docs/design/file-vault.md` §5).
@@ -31,13 +32,18 @@ final class VaultFileLookupSnapshot {
     required this.byMdStemKey,
     required this.byLegacyEntryId,
     required this.byContentSha256,
+    required this.excludedShortNameFileIds,
   });
 
   /// Builds a snapshot from [records], optionally applying virtual
-  /// [relPathOverridesById] (used to preview post-move uniqueness).
+  /// [relPathOverridesById] (used to preview post-move uniqueness) and
+  /// [rulesMatcher] (excluding Layer 2 meta docs and search/link-excluded
+  /// directories from short-name competition while keeping explicit paths
+  /// resolvable).
   factory VaultFileLookupSnapshot.fromRecords(
     Iterable<VaultFileRecord> records, {
     Map<String, String> relPathOverridesById = const <String, String>{},
+    VaultRulesMatcher? rulesMatcher,
   }) {
     final byFileId = <String, VaultFileRecord>{};
     final byExactRelPath = <String, VaultFileRecord>{};
@@ -46,33 +52,47 @@ final class VaultFileLookupSnapshot {
     final byMdStemKey = <String, List<VaultFileRecord>>{};
     final byLegacyEntryId = <String, List<VaultFileRecord>>{};
     final byContentSha256 = <String, List<VaultFileRecord>>{};
+    final excludedShortNameFileIds = <String>{};
 
     for (final raw in records) {
-      if (raw.isDeleted || _isPrivateMarker(raw.osRelPath)) {
+      if (raw.isDeleted ||
+          _isPrivateMarker(raw.osRelPath) ||
+          FileVaultLayout.isRulesFilePath(raw.osRelPath)) {
         continue;
       }
       final overrideRel = relPathOverridesById[raw.fileId];
       final record = overrideRel == null ? raw : _withRelPath(raw, overrideRel);
+      final scope = rulesMatcher?.scopeForPath(record.relPath);
+      if (scope != null && scope.isIgnored) {
+        continue;
+      }
       byFileId[record.fileId] = record;
       byExactRelPath[record.relPath] = record;
       byCanonicalKey
           .putIfAbsent(record.canonicalKey, () => <VaultFileRecord>[])
           .add(record);
 
-      final slash = record.relPath.lastIndexOf('/');
-      final baseName = slash < 0
-          ? record.relPath
-          : record.relPath.substring(slash + 1);
-      final baseKey = rules.canonicalKey(baseName);
-      byBasenameKey.putIfAbsent(baseKey, () => <VaultFileRecord>[]).add(record);
+      final excludeShortName = scope?.excludeFromWikiShortName ?? false;
+      if (excludeShortName) {
+        excludedShortNameFileIds.add(record.fileId);
+      } else {
+        final slash = record.relPath.lastIndexOf('/');
+        final baseName = slash < 0
+            ? record.relPath
+            : record.relPath.substring(slash + 1);
+        final baseKey = rules.canonicalKey(baseName);
+        byBasenameKey
+            .putIfAbsent(baseKey, () => <VaultFileRecord>[])
+            .add(record);
 
-      if (record.kind == VaultFileKind.markdown) {
-        final stem = _stripMarkdownExt(baseName);
-        if (stem != null && stem.isNotEmpty) {
-          final stemKey = rules.canonicalKey(stem);
-          byMdStemKey
-              .putIfAbsent(stemKey, () => <VaultFileRecord>[])
-              .add(record);
+        if (record.kind == VaultFileKind.markdown) {
+          final stem = _stripMarkdownExt(baseName);
+          if (stem != null && stem.isNotEmpty) {
+            final stemKey = rules.canonicalKey(stem);
+            byMdStemKey
+                .putIfAbsent(stemKey, () => <VaultFileRecord>[])
+                .add(record);
+          }
         }
       }
 
@@ -113,6 +133,9 @@ final class VaultFileLookupSnapshot {
       byMdStemKey: byMdStemKey,
       byLegacyEntryId: byLegacyEntryId,
       byContentSha256: byContentSha256,
+      excludedShortNameFileIds: Set<String>.unmodifiable(
+        excludedShortNameFileIds,
+      ),
     );
   }
 
@@ -123,6 +146,10 @@ final class VaultFileLookupSnapshot {
   final Map<String, List<VaultFileRecord>> byMdStemKey;
   final Map<String, List<VaultFileRecord>> byLegacyEntryId;
   final Map<String, List<VaultFileRecord>> byContentSha256;
+
+  /// `file_id`s of Layer 2 files excluded from short-name competition & default
+  /// wikilink autocomplete (still resolvable by explicit path).
+  final Set<String> excludedShortNameFileIds;
 
   static VaultFileRecord _withRelPath(VaultFileRecord r, String newRel) {
     final logical = rules.toLogicalRelPath(newRel);
@@ -172,6 +199,18 @@ final class VaultFileLookupSnapshot {
 abstract interface class FileLinkService {
   /// Builds a current lookup snapshot of all active vault files.
   VaultFileLookupSnapshot buildLookupSnapshot();
+
+  /// Lists candidate vault files for `[[` wikilink autocomplete.
+  ///
+  /// Excludes workspace meta docs and directories marked
+  /// `excludeFromDefaultSearchAndLinks` unless [includeExcluded] is `true`.
+  List<VaultFileRecord> listWikiLinkCandidates({
+    String query = '',
+    bool includeExcluded = false,
+    String? excludeFileId,
+    int limit = 20,
+    VaultFileLookupSnapshot? snapshot,
+  });
 
   /// Resolves one parsed [occurrence] from [sourceRelPath] against [snapshot].
   LinkResolutionResult resolveOccurrence(
@@ -290,6 +329,7 @@ final class DefaultFileLinkService implements FileLinkService {
     required this.echo,
     required this.pathLock,
     required this.bfm,
+    this.rulesProvider,
     VaultClock? clock,
     this._caseInsensitive,
     this._onAfterMove,
@@ -304,11 +344,14 @@ final class DefaultFileLinkService implements FileLinkService {
   final EchoSuppressor echo;
   final VaultPathLock pathLock;
   final BfmEngine bfm;
+  final VaultRulesMatcher Function()? rulesProvider;
   final VaultClock clock;
   final bool? _caseInsensitive;
   final VaultPathLock _batchLock = VaultPathLock();
   int _renameTempSeq = 0;
   PostMoveReconcileCallback? _onAfterMove;
+
+  VaultRulesMatcher? get _rulesMatcher => rulesProvider?.call();
 
   /// Allows [FileVault] to bind derivation after both services are constructed.
   set onAfterMove(PostMoveReconcileCallback? callback) {
@@ -317,7 +360,61 @@ final class DefaultFileLinkService implements FileLinkService {
 
   @override
   VaultFileLookupSnapshot buildLookupSnapshot() =>
-      VaultFileLookupSnapshot.fromRecords(index.activeUnder(''));
+      VaultFileLookupSnapshot.fromRecords(
+        index.activeUnder(''),
+        rulesMatcher: _rulesMatcher,
+      );
+
+  @override
+  List<VaultFileRecord> listWikiLinkCandidates({
+    String query = '',
+    bool includeExcluded = false,
+    String? excludeFileId,
+    int limit = 20,
+    VaultFileLookupSnapshot? snapshot,
+  }) {
+    if (limit <= 0) {
+      return const <VaultFileRecord>[];
+    }
+    final lookup = snapshot ?? buildLookupSnapshot();
+    final q = rules.canonicalKey(query.trim());
+    final matches = <VaultFileRecord>[];
+    for (final rec in lookup.byFileId.values) {
+      if (excludeFileId != null && rec.fileId == excludeFileId) {
+        continue;
+      }
+      if (!includeExcluded &&
+          lookup.excludedShortNameFileIds.contains(rec.fileId)) {
+        continue;
+      }
+      if (q.isEmpty) {
+        matches.add(rec);
+        continue;
+      }
+      final relKey = rec.canonicalKey;
+      final titleKey = rec.title == null ? '' : rules.canonicalKey(rec.title!);
+      if (relKey.contains(q) || titleKey.contains(q)) {
+        matches.add(rec);
+      }
+    }
+    matches.sort((a, b) {
+      if (q.isNotEmpty) {
+        final aBase = rules.canonicalKey(p.posix.basename(a.relPath));
+        final bBase = rules.canonicalKey(p.posix.basename(b.relPath));
+        final aStarts = aBase.startsWith(q) ? 0 : 1;
+        final bStarts = bBase.startsWith(q) ? 0 : 1;
+        if (aStarts != bStarts) return aStarts.compareTo(bStarts);
+      }
+      final aText = a.kind.isTextual ? 0 : 1;
+      final bText = b.kind.isTextual ? 0 : 1;
+      if (aText != bText) return aText.compareTo(bText);
+      return a.canonicalKey.compareTo(b.canonicalKey);
+    });
+    if (matches.length <= limit) {
+      return List<VaultFileRecord>.unmodifiable(matches);
+    }
+    return List<VaultFileRecord>.unmodifiable(matches.sublist(0, limit));
+  }
 
   @override
   LinkResolutionResult resolveOccurrence(
@@ -370,6 +467,23 @@ final class DefaultFileLinkService implements FileLinkService {
     final logical = rules.toLogicalRelPath(targetRelPath);
     final slash = logical.lastIndexOf('/');
     final baseName = slash < 0 ? logical : logical.substring(slash + 1);
+    final targetRecord = lookup.byExactRelPath[logical];
+    final excludedShortName =
+        (targetRecord != null &&
+            lookup.excludedShortNameFileIds.contains(targetRecord.fileId)) ||
+        (_rulesMatcher?.scopeForPath(logical).excludeFromWikiShortName ??
+            false);
+
+    if (excludedShortName) {
+      if (omitMdExtension) {
+        final stem = VaultFileLookupSnapshot._stripMarkdownExt(baseName);
+        if (stem != null && stem.isNotEmpty) {
+          final extLen = baseName.length - stem.length;
+          return logical.substring(0, logical.length - extLen);
+        }
+      }
+      return logical;
+    }
 
     if (omitMdExtension) {
       final stem = VaultFileLookupSnapshot._stripMarkdownExt(baseName);
@@ -557,16 +671,26 @@ final class DefaultFileLinkService implements FileLinkService {
       final newFolderName = _baseName(to);
       CompanionFileRename? folderNoteCompanion;
       if (oldFolderName != newFolderName) {
+        final matcher = _rulesMatcher;
+        final visibleChildren = matcher == null
+            ? activeChildren
+            : activeChildren
+                  .where(
+                    (c) => !matcher.isIgnored(c.osRelPath, isDirectory: false),
+                  )
+                  .toList(growable: false);
         final folderNote = findFolderNoteRecord(
           from,
-          activeChildren,
+          visibleChildren,
           caseInsensitive: _caseInsensitive,
         );
         if (folderNote != null) {
           final intermediateOs =
               '$to${folderNote.osRelPath.substring(from.length)}';
           final finalOs = '$to/$newFolderName.md';
-          if (intermediateOs != finalOs) {
+          if (intermediateOs != finalOs &&
+              !(matcher?.isIgnored(to, isDirectory: true) ?? false) &&
+              !(matcher?.isIgnored(finalOs, isDirectory: false) ?? false)) {
             _assertCompanionTargetFree(
               fromDir: from,
               toDir: to,
@@ -670,7 +794,10 @@ final class DefaultFileLinkService implements FileLinkService {
     }
 
     final allActive = index.activeUnder('');
-    final preSnapshot = VaultFileLookupSnapshot.fromRecords(allActive);
+    final preSnapshot = VaultFileLookupSnapshot.fromRecords(
+      allActive,
+      rulesMatcher: _rulesMatcher,
+    );
     final movedById = <String, PlannedFileMove>{
       for (final m in movedFiles) m.fileId: m,
     };
@@ -679,6 +806,7 @@ final class DefaultFileLinkService implements FileLinkService {
       relPathOverridesById: <String, String>{
         for (final m in movedFiles) m.fileId: m.newOsRelPath,
       },
+      rulesMatcher: _rulesMatcher,
     );
 
     // Collect candidate Markdown files that may need rewrites:
@@ -1218,6 +1346,7 @@ final class DefaultFileLinkService implements FileLinkService {
     final preSnapshot = VaultFileLookupSnapshot.fromRecords(
       postMoveSnapshot.byFileId.values,
       relPathOverridesById: <String, String>{move.fileId: move.fromOsRelPath},
+      rulesMatcher: _rulesMatcher,
     );
 
     final suggested = <PlannedLinkRewrite>[];
@@ -1460,6 +1589,25 @@ final class DefaultFileLinkService implements FileLinkService {
       );
     }
 
+    final matcher = _rulesMatcher;
+    if (matcher != null &&
+        (matcher.isIgnored(mismatch.currentOsRelPath, isDirectory: false) ||
+            matcher.isIgnored(
+              mismatch.currentFolderOsRelPath,
+              isDirectory: true,
+            ) ||
+            matcher.isIgnored(
+              mismatch.suggestedOsRelPath,
+              isDirectory: false,
+            ))) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message:
+            'Folder note sync path is excluded by workspace ignore rules: '
+            '${mismatch.suggestedOsRelPath}',
+      );
+    }
+
     final basePlan = await planMove(
       fromOsRelPath: mismatch.currentOsRelPath,
       toOsRelPath: mismatch.suggestedOsRelPath,
@@ -1472,18 +1620,23 @@ final class DefaultFileLinkService implements FileLinkService {
     // (e.g. `[[旧目录/旧目录]]` or `[导读](旧目录/旧目录.md)`) so one click
     // brings both still-resolved and broken references up to the synced path.
     final allActive = index.activeUnder('');
-    final currentSnapshot = VaultFileLookupSnapshot.fromRecords(allActive);
+    final currentSnapshot = VaultFileLookupSnapshot.fromRecords(
+      allActive,
+      rulesMatcher: matcher,
+    );
     final preExternalSnapshot = VaultFileLookupSnapshot.fromRecords(
       allActive,
       relPathOverridesById: <String, String>{
         mismatch.fileId: mismatch.previousOsRelPath,
       },
+      rulesMatcher: matcher,
     );
     final postSyncSnapshot = VaultFileLookupSnapshot.fromRecords(
       allActive,
       relPathOverridesById: <String, String>{
         mismatch.fileId: mismatch.suggestedOsRelPath,
       },
+      rulesMatcher: matcher,
     );
     final postTargetRel = rules.toLogicalRelPath(mismatch.suggestedOsRelPath);
 
@@ -1667,17 +1820,42 @@ final class DefaultFileLinkService implements FileLinkService {
 
     // Step 1: exact vault-root relative path (exact NFC, then canonicalKey;
     // if no markdown extension given, also try `.md` / `.markdown`).
+    // When target is a bare short name (no `/`) and a root-level match is
+    // excluded from short-name competition (e.g. root `AGENTS.md` / `README.md`
+    // meta doc), defer it behind non-excluded Step 2 short-name matches so
+    // meta docs never steal or collide with ordinary note short names.
+    LinkResolutionResult? deferredExcludedRootHit;
+    LinkResolutionResult? acceptDirect(LinkResolutionResult candidate) {
+      if (logical.contains('/')) {
+        return candidate;
+      }
+      final targetId = candidate.targetFileId;
+      final isExcludedRoot =
+          candidate.status == FileLinkResolutionStatus.resolved &&
+          targetId != null &&
+          lookup.excludedShortNameFileIds.contains(targetId);
+      if (isExcludedRoot) {
+        deferredExcludedRootHit ??= candidate;
+        return null;
+      }
+      return candidate;
+    }
+
     final exactHit = lookup.byExactRelPath[logical];
     if (exactHit != null) {
-      return LinkResolutionResult(
-        status: FileLinkResolutionStatus.resolved,
-        targetFileId: exactHit.fileId,
+      final res = acceptDirect(
+        LinkResolutionResult(
+          status: FileLinkResolutionStatus.resolved,
+          targetFileId: exactHit.fileId,
+        ),
       );
+      if (res != null) return res;
     }
     final key = rules.canonicalKey(logical);
     final keyMatches = lookup.byCanonicalKey[key];
     if (keyMatches != null && keyMatches.isNotEmpty) {
-      return _singleOrAmbiguous(keyMatches, rawTarget);
+      final res = acceptDirect(_singleOrAmbiguous(keyMatches, rawTarget));
+      if (res != null) return res;
     }
 
     final lower = logical.toLowerCase();
@@ -1685,23 +1863,30 @@ final class DefaultFileLinkService implements FileLinkService {
       final mdExact = lookup.byExactRelPath['$logical.md'];
       final markdownExact = lookup.byExactRelPath['$logical.markdown'];
       if (mdExact != null && markdownExact == null) {
-        return LinkResolutionResult(
-          status: FileLinkResolutionStatus.resolved,
-          targetFileId: mdExact.fileId,
+        final res = acceptDirect(
+          LinkResolutionResult(
+            status: FileLinkResolutionStatus.resolved,
+            targetFileId: mdExact.fileId,
+          ),
         );
+        if (res != null) return res;
       }
       if (markdownExact != null && mdExact == null) {
-        return LinkResolutionResult(
-          status: FileLinkResolutionStatus.resolved,
-          targetFileId: markdownExact.fileId,
+        final res = acceptDirect(
+          LinkResolutionResult(
+            status: FileLinkResolutionStatus.resolved,
+            targetFileId: markdownExact.fileId,
+          ),
         );
+        if (res != null) return res;
       }
       final combined = <VaultFileRecord>[
         ...?lookup.byCanonicalKey[rules.canonicalKey('$logical.md')],
         ...?lookup.byCanonicalKey[rules.canonicalKey('$logical.markdown')],
       ];
       if (combined.isNotEmpty) {
-        return _singleOrAmbiguous(combined, rawTarget);
+        final res = acceptDirect(_singleOrAmbiguous(combined, rawTarget));
+        if (res != null) return res;
       }
     }
 
@@ -1721,6 +1906,10 @@ final class DefaultFileLinkService implements FileLinkService {
           ..sort((a, b) => a.relPath.compareTo(b.relPath));
         return _singleOrAmbiguous(candidates, rawTarget);
       }
+    }
+
+    if (deferredExcludedRootHit != null) {
+      return deferredExcludedRootHit!;
     }
 
     return _broken(rawTarget, FileVaultDiagnosticCodes.linkTargetBroken);

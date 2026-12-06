@@ -547,6 +547,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
       _destination = BlinkNavDestination.explorer;
     }
     await _fileWorkspace.attachVault(vault, startWatcher: !lifecycle.isQuiet);
+    await _syncController.ensureFileVaultAttached(vault);
     _safeNotify();
   }
 

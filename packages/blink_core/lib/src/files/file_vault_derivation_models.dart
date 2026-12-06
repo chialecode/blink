@@ -551,6 +551,8 @@ final class FileSearchHit {
     required this.rank,
     required this.privacyLevel,
     required this.updatedAtUtc,
+    this.isWorkspaceMetaDoc = false,
+    this.isExcludedScope = false,
   });
 
   final String fileId;
@@ -562,6 +564,13 @@ final class FileSearchHit {
   final double rank;
   final PrivacyLevel privacyLevel;
   final DateTime updatedAtUtc;
+
+  /// `true` when this file matches a Layer 2 workspace meta-doc / AI-rule rule.
+  final bool isWorkspaceMetaDoc;
+
+  /// `true` when this file belongs to a Layer 2 directory excluded from
+  /// default search and wikilink autocomplete.
+  final bool isExcludedScope;
 
   bool get isPrivate => privacyLevel == PrivacyLevel.private;
 }

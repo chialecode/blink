@@ -28,12 +28,27 @@ import 'file_vault_schema.dart';
 import 'file_vault_search.dart';
 import 'folder_notes.dart';
 import 'history_store.dart';
-import 'path_rules.dart' as rules;
+import 'path_rules.dart' as path_rules;
 import 'trash_store.dart';
 import 'vault_file_index.dart';
 import 'vault_file_writer.dart';
+import 'vault_rules.dart';
 import 'vault_scanner.dart';
 import 'vault_watcher.dart';
+
+/// Result of applying or reloading `<BLINK_VAULT_DIR>/.blink-rules.json`.
+@immutable
+final class VaultRulesApplyResult {
+  const VaultRulesApplyResult({
+    required this.rules,
+    required this.scan,
+    required this.derivation,
+  });
+
+  final VaultRulesConfig rules;
+  final ScanReport scan;
+  final DerivationReport derivation;
+}
 
 /// Options for [FileVault.open] / [FileVault.create].
 @immutable
@@ -90,14 +105,18 @@ final class FileVault {
     required this.deviceName,
     required this._mainDb,
     required this._ftsDb,
-  }) {
+    required VaultRulesConfig initialRules,
+    required String? initialRulesLoadError,
+  }) : _rules = initialRules,
+       _rulesMatcher = VaultRulesMatcher(initialRules),
+       _rulesLoadError = initialRulesLoadError {
     final clock = config.clock ?? DateTime.now;
     pathLock = VaultPathLock();
     echo = DefaultEchoSuppressor(pathKey: _composedPathKey, clock: clock);
     index = VaultFileIndex(
       db: _requireMainDb,
       runWriteTx: _runWriteTx,
-      logicalPath: rules.toLogicalRelPath,
+      logicalPath: path_rules.toLogicalRelPath,
       pathKey: _composedPathKey,
       clock: clock,
     );
@@ -139,12 +158,14 @@ final class FileVault {
       history: history,
       echo: echo,
       config: config.scannerConfig,
-      logicalPath: rules.toLogicalRelPath,
+      rulesProvider: () => _rules,
+      logicalPath: path_rules.toLogicalRelPath,
       clock: clock,
     );
     watcher = DefaultVaultWatcher(
       layout: layout,
       config: config.watcherConfig,
+      rulesProvider: () => _rulesMatcher,
       watchFactory: config.watchFactory,
       clock: clock,
     );
@@ -153,6 +174,7 @@ final class FileVault {
       mainDb: _requireMainDb,
       ftsDb: () => ftsDatabase,
       foldersProvider: () => repository.folders,
+      rulesProvider: () => _rulesMatcher,
     );
     final privacyImpl = DefaultFilePrivacyService(
       layout: layout,
@@ -176,6 +198,7 @@ final class FileVault {
       echo: echo,
       pathLock: pathLock,
       bfm: bfm,
+      rulesProvider: () => _rulesMatcher,
       caseInsensitive: config.caseInsensitive,
       clock: clock,
     );
@@ -190,6 +213,7 @@ final class FileVault {
       links: links,
       search: search,
       resetSearchIndex: resetSearchIndex,
+      rulesProvider: () => _rulesMatcher,
       caseInsensitive: config.caseInsensitive,
     );
     privacyImpl.onContentRewritten = (fileId, content, allowDowngrade) async {
@@ -217,6 +241,7 @@ final class FileVault {
       privacy: privacy,
       links: links,
       derivations: derivations,
+      rulesProvider: () => _rulesMatcher,
       folders: config.folders,
       caseInsensitive: config.caseInsensitive,
       clock: clock,
@@ -240,7 +265,7 @@ final class FileVault {
   }
 
   static String _composedPathKey(String osRelPath) =>
-      rules.canonicalKey(rules.toLogicalRelPath(osRelPath));
+      path_rules.canonicalKey(path_rules.toLogicalRelPath(osRelPath));
 
   final FileVaultConfig config;
   final FileVaultLayout layout;
@@ -271,6 +296,9 @@ final class FileVault {
   late final FileVaultExternalAiRepository _externalAiPrivate;
 
   bool _isOpen = true;
+  VaultRulesConfig _rules;
+  VaultRulesMatcher _rulesMatcher;
+  String? _rulesLoadError;
   StreamSubscription<VaultChangeBatch>? _batchSub;
   Future<void> _reconcileChain = Future<void>.value();
   final StreamController<ScanReport> _reports =
@@ -282,10 +310,27 @@ final class FileVault {
   final StreamController<ExternalFolderNoteMismatch>
   _externalFolderNoteMismatches =
       StreamController<ExternalFolderNoteMismatch>.broadcast();
+  final StreamController<VaultRulesConfig> _rulesChanges =
+      StreamController<VaultRulesConfig>.broadcast();
 
   bool get isOpen => _isOpen;
 
   bool get isWatching => _batchSub != null;
+
+  /// Active declarative ignore & workspace scope rules loaded from
+  /// `<BLINK_VAULT_DIR>/.blink-rules.json` (or defaults when absent).
+  VaultRulesConfig get rules => _rules;
+
+  /// Pre-compiled matcher for [rules].
+  VaultRulesMatcher get rulesMatcher => _rulesMatcher;
+
+  /// Non-null when `.blink-rules.json` exists on disk but could not be parsed
+  /// or validated (defaults are used without overwriting the file, `INV-07`).
+  String? get rulesLoadError => _rulesLoadError;
+
+  /// Broadcast stream emitting the new [VaultRulesConfig] whenever rules are
+  /// saved or reloaded from disk / sync.
+  Stream<VaultRulesConfig> get rulesChanges => _rulesChanges.stream;
 
   /// Default `PrivacyScope.normalOnly` external AI / MCP facade (`INV-01`, `INV-03`).
   FileVaultExternalAiRepository get externalAi => _externalAiNormal;
@@ -379,17 +424,19 @@ final class FileVault {
     Database? ftsDb;
     try {
       mainDb = sqlite3.open(
-        rules.toExtendedLengthPath(p.absolute(layout.mainDbFile.path)),
+        path_rules.toExtendedLengthPath(p.absolute(layout.mainDbFile.path)),
       );
       applyBlinkSqlitePragmas(mainDb);
       _validateOrInitMainDb(mainDb, meta);
       final deviceId = _resolveOrPersistDeviceId(mainDb, config.deviceId);
 
       ftsDb = sqlite3.open(
-        rules.toExtendedLengthPath(p.absolute(layout.ftsDbFile.path)),
+        path_rules.toExtendedLengthPath(p.absolute(layout.ftsDbFile.path)),
       );
       applyBlinkSqlitePragmas(ftsDb);
       initializeFileVaultFtsSchema(ftsDb);
+
+      final loadedRules = await VaultRulesStore.load(layout.rulesFile);
 
       return FileVault._(
         config: config,
@@ -399,6 +446,8 @@ final class FileVault {
         deviceName: _resolveDeviceName(config.deviceName),
         mainDb: mainDb,
         ftsDb: ftsDb,
+        initialRules: loadedRules.config,
+        initialRulesLoadError: loadedRules.error,
       );
     } catch (error) {
       ftsDb?.close();
@@ -426,6 +475,23 @@ final class FileVault {
           return;
         }
         try {
+          final rulesTouched =
+              batch.requiresFullScan ||
+              batch.dirtyOsRelPaths.any(FileVaultLayout.isRulesFilePath) ||
+              batch.moves.any(
+                (m) =>
+                    FileVaultLayout.isRulesFilePath(m.fromOsRelPath) ||
+                    FileVaultLayout.isRulesFilePath(m.toOsRelPath),
+              );
+          if (rulesTouched) {
+            final applied = await reloadRulesFromDisk();
+            if (applied != null) {
+              if (!_reports.isClosed) {
+                _reports.add(applied.scan);
+              }
+              return;
+            }
+          }
           final report = await scanner.reconcileChanges(batch);
           if (config.autoDeriveOnWatch &&
               !report.vaultUnavailable &&
@@ -433,6 +499,7 @@ final class FileVault {
                   report.modifiedFileIds.isNotEmpty ||
                   report.movedFiles.isNotEmpty ||
                   report.deletedFileIds.isNotEmpty ||
+                  report.prunedIgnoredFileIds.isNotEmpty ||
                   report.pendingDeleteCount > 0)) {
             final derived = await derivations.reconcileScanReport(report);
             if (!_derivationReports.isClosed) {
@@ -489,7 +556,7 @@ final class FileVault {
     await target.parent.create(recursive: true);
     final tempFile = siblingTempFile(target);
     try {
-      final tempSqlPath = rules
+      final tempSqlPath = path_rules
           .toExtendedLengthPath(p.absolute(tempFile.path))
           .replaceAll("'", "''");
       db.execute("VACUUM INTO '$tempSqlPath';");
@@ -552,7 +619,7 @@ final class FileVault {
       }
     } finally {
       final reopened = sqlite3.open(
-        rules.toExtendedLengthPath(p.absolute(layout.ftsDbFile.path)),
+        path_rules.toExtendedLengthPath(p.absolute(layout.ftsDbFile.path)),
       );
       applyBlinkSqlitePragmas(reopened);
       initializeFileVaultFtsSchema(reopened);
@@ -560,13 +627,140 @@ final class FileVault {
     }
   }
 
+  /// Validates and atomically persists [next] to `<BLINK_VAULT_DIR>/.blink-rules.json`,
+  /// then incrementally converges the scanner index, watcher subscriptions,
+  /// derived tasks/links, and FTS without ever deleting or moving user files
+  /// on disk (`INV-01`, `INV-07`).
+  Future<VaultRulesApplyResult> saveRules(VaultRulesConfig next) async {
+    _requireMainDb();
+    final normalized = next.normalizedAndValidated();
+    final encoded = VaultRulesStore.encode(normalized);
+    await writer.writeString(
+      FileVaultLayout.rulesFileName,
+      encoded,
+      origin: RevisionOrigin.app,
+    );
+    return _applyRulesUpdate(normalized, loadError: null);
+  }
+
+  /// Reloads `<BLINK_VAULT_DIR>/.blink-rules.json` from disk (for example
+  /// after an external edit or file-level sync pull). Returns `null` if the
+  /// effective rules are unchanged and [forceReconcile] is `false`.
+  Future<VaultRulesApplyResult?> reloadRulesFromDisk({
+    bool forceReconcile = false,
+  }) async {
+    _requireMainDb();
+    final loaded = await VaultRulesStore.load(layout.rulesFile);
+    final errorChanged = loaded.error != _rulesLoadError;
+    _rulesLoadError = loaded.error;
+    if (!forceReconcile && loaded.config == _rules) {
+      if (errorChanged && !_rulesChanges.isClosed) {
+        _rulesChanges.add(_rules);
+      }
+      return null;
+    }
+    return _applyRulesUpdate(loaded.config, loadError: loaded.error);
+  }
+
+  Future<VaultRulesApplyResult> _applyRulesUpdate(
+    VaultRulesConfig next, {
+    required String? loadError,
+  }) async {
+    final previous = _rules;
+    _rules = next;
+    _rulesMatcher = VaultRulesMatcher(next);
+    _rulesLoadError = loadError;
+    watcher.refreshRules();
+
+    final scan = await scanner.fullScan();
+    final scanDerivation = await derivations.reconcileScanReport(scan);
+    final scopeDerivation = await derivations.reconcileRulesScopeChanges(
+      previous,
+      next,
+    );
+    final combined = DerivationReport(
+      derivedFiles: scanDerivation.derivedFiles + scopeDerivation.derivedFiles,
+      removedFiles: scanDerivation.removedFiles + scopeDerivation.removedFiles,
+      privacyReviewEvents: <PrivacyReviewEvent>[
+        ...scanDerivation.privacyReviewEvents,
+        ...scopeDerivation.privacyReviewEvents,
+      ],
+      externalMoveNotices: <ExternalMoveLinkNotice>[
+        ...scanDerivation.externalMoveNotices,
+        ...scopeDerivation.externalMoveNotices,
+      ],
+      externalFolderNoteMismatches: <ExternalFolderNoteMismatch>[
+        ...scanDerivation.externalFolderNoteMismatches,
+        ...scopeDerivation.externalFolderNoteMismatches,
+      ],
+    );
+    if (!_derivationReports.isClosed) {
+      _derivationReports.add(combined);
+    }
+    for (final notice in combined.externalMoveNotices) {
+      if (!_externalMoveNotices.isClosed) {
+        _externalMoveNotices.add(notice);
+      }
+    }
+    for (final mismatch in combined.externalFolderNoteMismatches) {
+      if (!_externalFolderNoteMismatches.isClosed) {
+        _externalFolderNoteMismatches.add(mismatch);
+      }
+    }
+    if (!_rulesChanges.isClosed) {
+      _rulesChanges.add(_rules);
+    }
+    return VaultRulesApplyResult(
+      rules: _rules,
+      scan: scan,
+      derivation: combined,
+    );
+  }
+
   /// Runs a full disk scan and reconciles all derived metadata, sticky privacy,
   /// links, and FTS5 for any detected external additions, edits, moves, or deletes.
   Future<({ScanReport scan, DerivationReport derivation})>
   scanAndDerive() async {
     _requireMainDb();
+    final previous = _rules;
+    final loaded = await VaultRulesStore.load(layout.rulesFile);
+    final rulesChanged = loaded.config != _rules;
+    final errorChanged = loaded.error != _rulesLoadError;
+    _rules = loaded.config;
+    _rulesMatcher = VaultRulesMatcher(loaded.config);
+    _rulesLoadError = loaded.error;
+    if (rulesChanged) {
+      watcher.refreshRules();
+    }
     final scan = await scanner.fullScan();
-    final derivation = await derivations.reconcileScanReport(scan);
+    final scanDerivation = await derivations.reconcileScanReport(scan);
+    final DerivationReport derivation;
+    if (rulesChanged) {
+      final scopeDerivation = await derivations.reconcileRulesScopeChanges(
+        previous,
+        _rules,
+      );
+      derivation = DerivationReport(
+        derivedFiles:
+            scanDerivation.derivedFiles + scopeDerivation.derivedFiles,
+        removedFiles:
+            scanDerivation.removedFiles + scopeDerivation.removedFiles,
+        privacyReviewEvents: <PrivacyReviewEvent>[
+          ...scanDerivation.privacyReviewEvents,
+          ...scopeDerivation.privacyReviewEvents,
+        ],
+        externalMoveNotices: <ExternalMoveLinkNotice>[
+          ...scanDerivation.externalMoveNotices,
+          ...scopeDerivation.externalMoveNotices,
+        ],
+        externalFolderNoteMismatches: <ExternalFolderNoteMismatch>[
+          ...scanDerivation.externalFolderNoteMismatches,
+          ...scopeDerivation.externalFolderNoteMismatches,
+        ],
+      );
+    } else {
+      derivation = scanDerivation;
+    }
     if (!_derivationReports.isClosed) {
       _derivationReports.add(derivation);
     }
@@ -579,6 +773,9 @@ final class FileVault {
       if (!_externalFolderNoteMismatches.isClosed) {
         _externalFolderNoteMismatches.add(mismatch);
       }
+    }
+    if ((rulesChanged || errorChanged) && !_rulesChanges.isClosed) {
+      _rulesChanges.add(_rules);
     }
     return (scan: scan, derivation: derivation);
   }
@@ -610,6 +807,7 @@ final class FileVault {
       await _derivationReports.close();
       await _externalMoveNotices.close();
       await _externalFolderNoteMismatches.close();
+      await _rulesChanges.close();
     }
   }
 

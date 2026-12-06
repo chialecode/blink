@@ -16,6 +16,7 @@ import 'file_vault_models.dart';
 import 'history_store.dart';
 import 'path_rules.dart' as rules;
 import 'vault_file_index.dart';
+import 'vault_rules.dart';
 
 /// Tunables for reconcile passes (design §6, SPK-FV-02).
 @immutable
@@ -110,6 +111,7 @@ final class DefaultVaultScanner implements VaultScanner {
     required this.history,
     required this.echo,
     this.config = const VaultScannerConfig(),
+    this.rulesProvider,
     VaultPathTransform? logicalPath,
     VaultClock? clock,
   }) : logicalPath = logicalPath ?? rules.toLogicalRelPath,
@@ -125,8 +127,12 @@ final class DefaultVaultScanner implements VaultScanner {
   final HistoryStore history;
   final EchoSuppressor echo;
   final VaultScannerConfig config;
+  final VaultRulesConfig Function()? rulesProvider;
   final VaultPathTransform logicalPath;
   final VaultClock clock;
+
+  VaultRulesConfig get _rulesConfig =>
+      rulesProvider?.call() ?? VaultRulesConfig.defaults();
 
   /// Text files up to this size keep the bytes read for hashing so history
   /// does not read them a second time (SPK-FV-02: one read per Markdown).
@@ -236,7 +242,13 @@ final class DefaultVaultScanner implements VaultScanner {
     if (!isVaultAlive()) {
       return ScanReport(vaultUnavailable: true, elapsed: stopwatch.elapsed);
     }
-    final walk = await _walkInIsolate(_rootAbs, '', config.includeHidden);
+    final rulesConfig = _rulesConfig;
+    final walk = await _walkInIsolate(
+      _rootAbs,
+      '',
+      config.includeHidden,
+      rulesConfig,
+    );
     if (!walk.startReadable) {
       return ScanReport(vaultUnavailable: true, elapsed: stopwatch.elapsed);
     }
@@ -253,6 +265,7 @@ final class DefaultVaultScanner implements VaultScanner {
       rows: rows,
       protectedDirs: walk.unreadableDirs,
       fullPass: true,
+      rulesConfig: rulesConfig,
     );
     return pass.toReport(walk.nestedVaults, stopwatch.elapsed);
   }
@@ -262,6 +275,8 @@ final class DefaultVaultScanner implements VaultScanner {
     if (!isVaultAlive()) {
       return ScanReport(vaultUnavailable: true, elapsed: stopwatch.elapsed);
     }
+    final rulesConfig = _rulesConfig;
+    final matcher = VaultRulesMatcher(rulesConfig);
     final pass = _PassCounters();
     final nestedCache = <String, bool>{};
     final dirty = <String>{
@@ -272,7 +287,7 @@ final class DefaultVaultScanner implements VaultScanner {
     if (batch.moves.isNotEmpty) {
       runWriteTx<void>((txDb) {
         for (final move in batch.moves) {
-          _applyWatcherMove(move, dirty, pass, nestedCache);
+          _applyWatcherMove(move, dirty, pass, nestedCache, matcher);
         }
         _deletePending(txDb, pass.movedIds);
       });
@@ -325,6 +340,10 @@ final class DefaultVaultScanner implements VaultScanner {
       }
       final type = _typeOf(rel);
       if (type == FileSystemEntityType.file) {
+        if (matcher.isIgnored(rel, isDirectory: false)) {
+          addRows(rel);
+          continue;
+        }
         final exact = _exactOnDiskRel(rel, type);
         if (exact == rel) {
           final entry = _statEntry(rel);
@@ -344,7 +363,8 @@ final class DefaultVaultScanner implements VaultScanner {
               FileVaultLayout.shouldIndex(
                 exact,
                 includeHidden: config.includeHidden,
-              )) {
+              ) &&
+              !matcher.isIgnored(exact, isDirectory: false)) {
             final entry = _statEntry(exact);
             if (entry != null) {
               disk[exact] = entry;
@@ -354,12 +374,17 @@ final class DefaultVaultScanner implements VaultScanner {
           }
         }
       } else if (type == FileSystemEntityType.directory) {
+        if (matcher.isIgnored(rel, isDirectory: true)) {
+          addRows(rel);
+          continue;
+        }
         final exact = _exactOnDiskRel(rel, type);
         if (exact == rel) {
           final walk = await _walkInIsolate(
             _rootAbs,
             rel,
             config.includeHidden,
+            rulesConfig,
           );
           for (final entry in walk.files) {
             disk[entry.osRelPath] = entry;
@@ -381,11 +406,13 @@ final class DefaultVaultScanner implements VaultScanner {
               FileVaultLayout.shouldIndex(
                 exact,
                 includeHidden: config.includeHidden,
-              )) {
+              ) &&
+              !matcher.isIgnored(exact, isDirectory: true)) {
             final walk = await _walkInIsolate(
               _rootAbs,
               exact,
               config.includeHidden,
+              rulesConfig,
             );
             for (final entry in walk.files) {
               disk[entry.osRelPath] = entry;
@@ -413,6 +440,7 @@ final class DefaultVaultScanner implements VaultScanner {
       protectedDirs: protectedDirs,
       fullPass: false,
       forceHash: forceHash,
+      rulesConfig: rulesConfig,
     );
     return pass.toReport(nested, stopwatch.elapsed);
   }
@@ -424,6 +452,7 @@ final class DefaultVaultScanner implements VaultScanner {
     Set<String> dirty,
     _PassCounters pass,
     Map<String, bool> nestedCache,
+    VaultRulesMatcher matcher,
   ) {
     final from = _trim(move.fromOsRelPath);
     final to = _trim(move.toOsRelPath);
@@ -436,13 +465,15 @@ final class DefaultVaultScanner implements VaultScanner {
     if (from.isEmpty || to.isEmpty || from == to) {
       return;
     }
+    final targetType = _typeOf(to);
+    final targetIsDir = targetType == FileSystemEntityType.directory;
     final targetIndexable =
         FileVaultLayout.shouldIndex(to, includeHidden: config.includeHidden) &&
-        !_hasNestedAncestor(to, nestedCache);
+        !_hasNestedAncestor(to, nestedCache) &&
+        !matcher.isIgnored(to, isDirectory: targetIsDir);
     if (!targetIndexable) {
       return;
     }
-    final targetType = _typeOf(to);
     final exactTo =
         targetType == FileSystemEntityType.file ||
             targetType == FileSystemEntityType.directory
@@ -498,21 +529,46 @@ final class DefaultVaultScanner implements VaultScanner {
     required Map<String, VaultFileRecord> rows,
     required List<String> protectedDirs,
     required bool fullPass,
+    required VaultRulesConfig rulesConfig,
     Set<String> forceHash = const <String>{},
   }) async {
+    final matcher = VaultRulesMatcher(rulesConfig);
     final activeBefore = fullPass ? rows.length : index.activeCount();
     final changed = <(_DiskEntry, VaultFileRecord)>[];
+    final oversizedChanged = <(_DiskEntry, VaultFileRecord)>[];
     final fresh = <_DiskEntry>[];
+    final oversizedFresh = <_DiskEntry>[];
     final vanished = <String, VaultFileRecord>{};
+    final prunedIgnored = <VaultFileRecord>[];
     final presentIds = <String>{};
+
+    bool isOversized(_DiskEntry entry) =>
+        !FileVaultLayout.isRulesFilePath(entry.osRelPath) &&
+        rulesConfig.exceedsSyncFileSizeLimit(entry.size);
 
     for (final entry in disk.values) {
       final row = rows[entry.osRelPath];
+      final oversized = isOversized(entry);
+      if (oversized) {
+        pass.skippedOversizedHashPaths.add(entry.osRelPath);
+      }
       if (row == null) {
-        fresh.add(entry);
+        if (oversized) {
+          oversizedFresh.add(entry);
+        } else {
+          fresh.add(entry);
+        }
         continue;
       }
       presentIds.add(row.fileId);
+      if (oversized) {
+        if (row.byteSize == entry.size && row.mtimeMs == entry.mtimeMs) {
+          pass.unchanged++;
+          continue;
+        }
+        oversizedChanged.add((entry, row));
+        continue;
+      }
       if (row.byteSize == entry.size &&
           row.mtimeMs == entry.mtimeMs &&
           row.contentSha256 != null &&
@@ -526,8 +582,76 @@ final class DefaultVaultScanner implements VaultScanner {
     for (final row in rows.values) {
       if (!disk.containsKey(row.osRelPath) &&
           !_isUnderAny(row.osRelPath, protectedDirs)) {
-        vanished[row.osRelPath] = row;
+        if (matcher.isIgnored(row.osRelPath, isDirectory: false)) {
+          prunedIgnored.add(row);
+        } else {
+          vanished[row.osRelPath] = row;
+        }
       }
+    }
+
+    // 0a. Oversized existing files: record metadata without hashing (`INV-11`).
+    for (final chunk in _chunks(oversizedChanged)) {
+      runWriteTx<void>((_) {
+        for (final (entry, row) in chunk) {
+          final metadataChanged =
+              row.byteSize != entry.size || row.mtimeMs != entry.mtimeMs;
+          index.updateContent(
+            row.fileId,
+            byteSize: entry.size,
+            mtimeMs: entry.mtimeMs,
+            contentSha256: null,
+          );
+          if (metadataChanged) {
+            pass.modified++;
+            pass.modifiedFileIds.add(row.fileId);
+          } else {
+            pass.unchanged++;
+          }
+        }
+      });
+      await _yield();
+    }
+
+    // 0b. Oversized new files: index metadata without hashing (`INV-11`).
+    for (final chunk in _chunks(oversizedFresh)) {
+      runWriteTx<void>((_) {
+        for (final entry in chunk) {
+          if (index.activeByOsRelPath(entry.osRelPath) != null) {
+            pass.unchanged++;
+            continue;
+          }
+          final record = index.insert(
+            NewVaultFile(
+              osRelPath: entry.osRelPath,
+              byteSize: entry.size,
+              mtimeMs: entry.mtimeMs,
+              contentSha256: null,
+            ),
+          );
+          pass.added++;
+          pass.addedFileIds.add(record.fileId);
+        }
+      });
+      await _yield();
+    }
+
+    // 0c. Layer 1 newly ignored rows: prune from index WITHOUT tombstoning
+    //     or touching disk (`INV-01`). Never triggers bulk-delete guard or
+    //     emits `file.delete` to synced peers.
+    for (final chunk in _chunks(prunedIgnored)) {
+      runWriteTx<void>((_) {
+        for (final row in chunk) {
+          index.deleteForIgnored(row.fileId);
+          // Clear any completed self-write echo for the pruned path so
+          // un-ignoring the file within the 5 s echo TTL still re-derives
+          // its FTS/links/tasks rather than suppressing it as an echo.
+          echo.consumeIfEcho(row.osRelPath, diskSha256: null);
+          pass.prunedIgnored++;
+          pass.prunedIgnoredFileIds.add(row.fileId);
+        }
+      });
+      await _yield();
     }
 
     // 1. Content changes of files that stayed in place.
@@ -998,6 +1122,9 @@ final class DefaultVaultScanner implements VaultScanner {
     )) {
       return false;
     }
+    if (_rulesConfig.isIgnored(rel, isDirectory: false)) {
+      return false;
+    }
     final segments = rel.split('/');
     for (var i = 1; i < segments.length; i++) {
       final dir = segments.sublist(0, i).join('/');
@@ -1093,6 +1220,7 @@ final class _PassCounters {
   int moved = 0;
   int deleted = 0;
   int unchanged = 0;
+  int prunedIgnored = 0;
   String? pendingDeleteBatchId;
   int pendingDeleteCount = 0;
   bool unavailable = false;
@@ -1101,6 +1229,8 @@ final class _PassCounters {
   final List<String> modifiedFileIds = <String>[];
   final List<ScannedFileMove> movedFiles = <ScannedFileMove>[];
   final List<String> deletedFileIds = <String>[];
+  final List<String> prunedIgnoredFileIds = <String>[];
+  final List<String> skippedOversizedHashPaths = <String>[];
 
   ScanReport toReport(List<String> nested, Duration elapsed) => ScanReport(
     added: added,
@@ -1108,15 +1238,19 @@ final class _PassCounters {
     moved: moved,
     deleted: deleted,
     unchanged: unchanged,
+    prunedIgnored: prunedIgnored,
     pendingDeleteBatchId: pendingDeleteBatchId,
     pendingDeleteCount: pendingDeleteCount,
     skippedNestedVaults: (nested.toSet().toList()..sort()),
+    skippedOversizedHashPaths: (skippedOversizedHashPaths.toSet().toList()
+      ..sort()),
     vaultUnavailable: unavailable,
     elapsed: elapsed,
     addedFileIds: addedFileIds,
     modifiedFileIds: modifiedFileIds,
     movedFiles: movedFiles,
     deletedFileIds: deletedFileIds,
+    prunedIgnoredFileIds: prunedIgnoredFileIds,
   );
 }
 
@@ -1172,19 +1306,30 @@ Future<_WalkResult> _walkInIsolate(
   String rootAbs,
   String startRel,
   bool includeHidden,
-) => Isolate.run(() => _walkTree(rootAbs, startRel, includeHidden));
+  VaultRulesConfig rulesConfig,
+) =>
+    Isolate.run(() => _walkTree(rootAbs, startRel, includeHidden, rulesConfig));
 
 /// Pruned, link-free walk below `rootAbs/startRel` (`INV-06`, `INV-12`).
-_WalkResult _walkTree(String rootAbs, String startRel, bool includeHidden) {
+_WalkResult _walkTree(
+  String rootAbs,
+  String startRel,
+  bool includeHidden,
+  VaultRulesConfig rulesConfig,
+) {
+  final matcher = VaultRulesMatcher(rulesConfig);
   final files = <_DiskEntry>[];
   final nested = <String>[];
   final unreadable = <String>[];
   var startReadable = true;
   if (startRel.isNotEmpty &&
-      _isNestedVaultDir(_ioPath(_joinRel(rootAbs, startRel)))) {
+      (_isNestedVaultDir(_ioPath(_joinRel(rootAbs, startRel))) ||
+          matcher.isIgnored(startRel, isDirectory: true))) {
     return _WalkResult(
       files: files,
-      nestedVaults: <String>[startRel],
+      nestedVaults: matcher.isIgnored(startRel, isDirectory: true)
+          ? const <String>[]
+          : <String>[startRel],
       unreadableDirs: unreadable,
       startReadable: true,
     );
@@ -1217,6 +1362,9 @@ _WalkResult _walkTree(String rootAbs, String startRel, bool includeHidden) {
         if (!includeHidden && FileVaultLayout.isHiddenName(name)) {
           continue;
         }
+        if (matcher.isIgnored(childRel, isDirectory: true)) {
+          continue;
+        }
         if (_isNestedVaultDir(child.path)) {
           nested.add(childRel);
           continue;
@@ -1227,6 +1375,9 @@ _WalkResult _walkTree(String rootAbs, String startRel, bool includeHidden) {
           childRel,
           includeHidden: includeHidden,
         )) {
+          continue;
+        }
+        if (matcher.isIgnored(childRel, isDirectory: false)) {
           continue;
         }
         try {

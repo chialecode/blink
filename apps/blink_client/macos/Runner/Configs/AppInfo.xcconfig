@@ -11,4 +11,4 @@ PRODUCT_NAME = blink_client
 PRODUCT_BUNDLE_IDENTIFIER = io.github.chialecode.blinkClient
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 io.github.chialecode. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright (c) 2026 ChialeCode. MIT.

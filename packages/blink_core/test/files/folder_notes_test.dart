@@ -583,5 +583,191 @@ void main() {
       );
       expect(plan.companionRenames, isEmpty);
     });
+
+    test('Layer 1 ignore rules exclude ignored X/X.md and ignored folders from findFolderNote, createFolderNote, FTS, and external mismatch advisories', () async {
+      await vault.layout.directoryOf('Docs').create(recursive: true);
+      await vault.layout.directoryOf('IgnoredDir').create(recursive: true);
+      await vault.layout.directoryOf('BlockedTarget').create(recursive: true);
+
+      final docsNote = await vault.repository.createFolderNote('Docs');
+      await vault.repository.updateMarkdownFile(
+        fileId: docsNote.fileId,
+        bodyMd: '# Docs\n\nignoredFolderNoteCoreToken96\n\n- [ ] hidden task',
+      );
+      final keepNote = await vault.repository.createNote(
+        folderOsRelPath: 'Docs',
+        title: 'keep',
+        bodyMd: '# Keep\n\nkeepCoreToken96',
+      );
+      final ignoredDirNote = await vault.repository.createFolderNote(
+        'IgnoredDir',
+      );
+      await vault.repository.updateMarkdownFile(
+        fileId: ignoredDirNote.fileId,
+        bodyMd: '# IgnoredDir\n\nignoredDirFolderNoteToken96',
+      );
+
+      expect(vault.repository.findFolderNote('Docs')?.fileId, docsNote.fileId);
+      expect(
+        vault.repository.findFolderNote('IgnoredDir')?.fileId,
+        ignoredDirNote.fileId,
+      );
+
+      // Enable Layer 1 ignore rules for `Docs/Docs.md`, `IgnoredDir/`, and
+      // `BlockedTarget/BlockedTarget.md`.
+      await vault.saveRules(
+        VaultRulesConfig.defaults().copyWith(
+          ignoreRules: <VaultIgnoreRule>[
+            VaultIgnoreRule.create(
+              id: 'ignore-docs-folder-note',
+              kind: VaultIgnoreRuleKind.pathPrefix,
+              pattern: 'Docs/Docs.md',
+            ),
+            VaultIgnoreRule.create(
+              id: 'ignore-dir',
+              kind: VaultIgnoreRuleKind.pathPrefix,
+              pattern: 'IgnoredDir',
+            ),
+            VaultIgnoreRule.create(
+              id: 'ignore-blocked-target-note',
+              kind: VaultIgnoreRuleKind.pathPrefix,
+              pattern: 'BlockedTarget/BlockedTarget.md',
+            ),
+          ],
+        ),
+      );
+
+      // Disk files remain intact (`INV-01`), but `vault_files`, FTS, and
+      // `findFolderNote` exclude ignored paths completely.
+      expect(vault.layout.fileOf('Docs/Docs.md').existsSync(), isTrue);
+      expect(
+        vault.layout.fileOf('IgnoredDir/IgnoredDir.md').existsSync(),
+        isTrue,
+      );
+      expect(vault.repository.findFolderNote('Docs'), isNull);
+      expect(vault.repository.findFolderNote('IgnoredDir'), isNull);
+      expect(vault.index.activeByOsRelPath('Docs/Docs.md'), isNull);
+      expect(vault.index.activeByOsRelPath('IgnoredDir/IgnoredDir.md'), isNull);
+      expect(
+        vault.index.activeByOsRelPath('Docs/keep.md')?.fileId,
+        keepNote.fileId,
+      );
+      expect(
+        await vault.search.search('ignoredFolderNoteCoreToken96'),
+        isEmpty,
+      );
+      expect(await vault.search.search('ignoredDirFolderNoteToken96'), isEmpty);
+      expect(
+        (await vault.search.search('keepCoreToken96')).map((h) => h.fileId),
+        contains(keepNote.fileId),
+      );
+
+      // Attempting `createFolderNote` when X/X.md or X/ is Layer 1 ignored
+      // fails cleanly without overwriting disk or inserting into vault_files/FTS.
+      await expectLater(
+        vault.repository.createFolderNote('Docs'),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      await expectLater(
+        vault.repository.createFolderNote('IgnoredDir'),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      expect(
+        await vault.layout.fileOf('Docs/Docs.md').readAsString(),
+        contains('ignoredFolderNoteCoreToken96'),
+      );
+      expect(vault.index.activeByOsRelPath('Docs/Docs.md'), isNull);
+      expect(
+        await vault.search.search('ignoredFolderNoteCoreToken96'),
+        isEmpty,
+      );
+
+      // External folder rename whose suggested path (`BlockedTarget/BlockedTarget.md`)
+      // is Layer 1 ignored does not emit a mismatch advisory, and manual sync
+      // targeting an ignored path is rejected cleanly.
+      await vault.layout.directoryOf('Source').create(recursive: true);
+      final sourceNote = await vault.repository.createFolderNote('Source');
+      await vault.layout.directoryOf('BlockedTarget').delete(recursive: true);
+      await vault.layout
+          .directoryOf('Source')
+          .rename(vault.layout.absolutePathOf('BlockedTarget'));
+      final scanRes = await vault.scanAndDerive();
+      expect(scanRes.derivation.externalFolderNoteMismatches, isEmpty);
+      await expectLater(
+        vault.links.syncExternalFolderNoteRename(
+          ExternalFolderNoteMismatch(
+            fileId: sourceNote.fileId,
+            previousOsRelPath: 'Source/Source.md',
+            currentOsRelPath: 'BlockedTarget/Source.md',
+            suggestedOsRelPath: 'BlockedTarget/BlockedTarget.md',
+            previousFolderOsRelPath: 'Source',
+            currentFolderOsRelPath: 'BlockedTarget',
+          ),
+        ),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.invalidArgument,
+          ),
+        ),
+      );
+      expect(
+        vault.layout.fileOf('BlockedTarget/Source.md').existsSync(),
+        isTrue,
+      );
+      expect(
+        vault.layout.fileOf('BlockedTarget/BlockedTarget.md').existsSync(),
+        isFalse,
+      );
+
+      // Removing Layer 1 ignore rules restores `Docs/Docs.md` into index, FTS,
+      // and `findFolderNote`, while Layer 2 directory scope options still allow
+      // folder-note recognition and honor task/search exclusion.
+      await vault.saveRules(
+        VaultRulesConfig.defaults().copyWith(
+          directoryScopes: <VaultDirectoryScopeRule>[
+            VaultDirectoryScopeRule.create(
+              id: 'scope-docs',
+              folderPath: 'Docs',
+              excludeFromTasks: true,
+              excludeFromDefaultSearchAndLinks: true,
+              readOnlyNotice: true,
+            ),
+          ],
+        ),
+      );
+
+      final restored = vault.repository.findFolderNote('Docs');
+      expect(restored, isNotNull);
+      expect(restored!.osRelPath, 'Docs/Docs.md');
+      expect(
+        vault.repository.listTasks().where((t) => t.fileId == restored.fileId),
+        isEmpty,
+      );
+      expect(
+        await vault.search.search('ignoredFolderNoteCoreToken96'),
+        isEmpty,
+      );
+      expect(
+        (await vault.search.search(
+          'ignoredFolderNoteCoreToken96',
+          includeExcluded: true,
+        )).map((h) => h.fileId),
+        contains(restored.fileId),
+      );
+    });
   });
 }

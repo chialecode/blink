@@ -10,6 +10,7 @@ import 'file_vault_layout.dart';
 import 'file_vault_meta.dart';
 import 'file_vault_models.dart';
 import 'path_rules.dart' as rules;
+import 'vault_rules.dart';
 
 /// Opens an OS watch stream; injectable so tests can feed synthetic events.
 typedef VaultWatchStreamFactory = Stream<FileSystemEvent> Function(
@@ -99,12 +100,16 @@ abstract interface class VaultWatcher {
   /// Window focus regained / periodic timer: emit a `requiresFullScan` batch
   /// (2 s cooldown for focus).
   void requestFullScan(String reason);
+
+  /// Updates watched directory subscriptions after `.blink-rules.json` changes.
+  void refreshRules();
 }
 
 final class DefaultVaultWatcher implements VaultWatcher {
   DefaultVaultWatcher({
     required this.layout,
     this.config = const VaultWatcherConfig(),
+    this.rulesProvider,
     this.watchFactory,
     VaultClock? clock,
     @visibleForTesting this.perDirectoryOverride,
@@ -112,10 +117,13 @@ final class DefaultVaultWatcher implements VaultWatcher {
 
   final FileVaultLayout layout;
   final VaultWatcherConfig config;
+  final VaultRulesMatcher Function()? rulesProvider;
 
   /// `null` = real `Directory.watch`.
   final VaultWatchStreamFactory? watchFactory;
   final VaultClock clock;
+
+  VaultRulesMatcher? get _rulesMatcher => rulesProvider?.call();
 
   /// Test hook forcing Linux per-directory (`inotify`) or recursive mode.
   @visibleForTesting
@@ -249,6 +257,24 @@ final class DefaultVaultWatcher implements VaultWatcher {
     _flush();
   }
 
+  @override
+  void refreshRules() {
+    if (!_running || !_perDirectory || _state != VaultWatchState.active) {
+      return;
+    }
+    final matcher = _rulesMatcher;
+    if (matcher != null) {
+      final toDrop = <String>[
+        for (final rel in _dirSubs.keys)
+          if (rel.isNotEmpty && matcher.isIgnored(rel, isDirectory: true)) rel,
+      ];
+      for (final rel in toDrop) {
+        _unwatchUnder(rel);
+      }
+    }
+    _watchTree('', _rootGen);
+  }
+
   // ---------------------------------------------------------------------------
   // Subscriptions
   // ---------------------------------------------------------------------------
@@ -373,10 +399,12 @@ final class DefaultVaultWatcher implements VaultWatcher {
   /// Linux: watch-then-list per directory so files created right after a
   /// `mkdir` are not missed; pruned like the scanner walk.
   void _watchTree(String startRel, int gen) {
+    final matcher = _rulesMatcher;
     if (startRel.isNotEmpty) {
       if (FileSystemEntity.typeSync(_absOf(startRel), followLinks: false) !=
               FileSystemEntityType.directory ||
-          _isNestedVaultRoot(startRel)) {
+          _isNestedVaultRoot(startRel) ||
+          (matcher?.isIgnored(startRel, isDirectory: true) ?? false)) {
         return;
       }
     }
@@ -441,6 +469,9 @@ final class DefaultVaultWatcher implements VaultWatcher {
         if (!config.includeHidden && FileVaultLayout.isHiddenName(name)) {
           continue;
         }
+        if (matcher?.isIgnored(childRel, isDirectory: true) ?? false) {
+          continue;
+        }
         if (_isNestedVaultRoot(childRel)) {
           continue;
         }
@@ -492,8 +523,10 @@ final class DefaultVaultWatcher implements VaultWatcher {
       _noteSubVaultJson(dst);
       // Filter each end separately: an atomic save is MOVE(.x.blink-tmp →
       // x); dropping the whole event would leave only DELETE(x).
-      final keepSrc = src != null && _accept(src);
-      final keepDst = dst != null && _accept(dst);
+      final keepSrc =
+          src != null && _accept(src, isDirectory: event.isDirectory);
+      final keepDst =
+          dst != null && _accept(dst, isDirectory: event.isDirectory);
       if (!_pendingFull) {
         if (keepSrc && keepDst) {
           _moves.add(
@@ -543,7 +576,8 @@ final class DefaultVaultWatcher implements VaultWatcher {
       if (!_pendingFull) {
         touched = _dirtySubVaultFolder(rel);
       }
-      if (_accept(rel)) {
+      final eventIsDir = event is! FileSystemDeleteEvent && event.isDirectory;
+      if (_accept(rel, isDirectory: eventIsDir)) {
         // Directory CREATE (e.g. a folder moved in from outside) only reports
         // the folder: the scanner walks it. DELETE.isDirectory is never
         // trusted; the scanner resolves directories via the index prefix.
@@ -890,9 +924,10 @@ final class DefaultVaultWatcher implements VaultWatcher {
   static bool _isReserved(String? rel) =>
       rel == null || FileVaultLayout.isReservedRootEntry(rel);
 
-  bool _accept(String rel) =>
+  bool _accept(String rel, {bool isDirectory = false}) =>
       FileVaultLayout.shouldIndex(rel, includeHidden: config.includeHidden) &&
-      !_underNestedVault(rel);
+      !_underNestedVault(rel) &&
+      !(_rulesMatcher?.isIgnored(rel, isDirectory: isDirectory) ?? false);
 
   /// `true` when a strict ancestor folder is another vault (`INV-06`).
   bool _underNestedVault(String rel) {

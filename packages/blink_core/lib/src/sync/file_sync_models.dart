@@ -40,6 +40,7 @@ abstract final class FileSyncDiagnosticCodes {
       'sync_mobile_placeholder_pending';
   static const String unsyncedLocalCopyEvictBlocked =
       'sync_unsynced_local_copy_evict_blocked';
+  static const String fileSizeLimitExceeded = 'sync_file_size_limit_exceeded';
 }
 
 /// Device sync profile controlling eager vs on-demand large binary downloads (`FR-SYNC-003`).
@@ -148,6 +149,7 @@ final class FileSyncConfig {
   const FileSyncConfig({
     this.deviceProfile = FileSyncDeviceProfile.desktop,
     this.mobileOnDemandThresholdBytes = 2 * 1024 * 1024,
+    this.maxFileSizeBytesOverride,
     this.blockPrivateRelay = true,
     this.targetCapabilities,
     this.blobDownloadChunkSize = 262144,
@@ -161,6 +163,11 @@ final class FileSyncConfig {
   /// Byte threshold above which non-textual files stay as metadata placeholders
   /// in [FileSyncDeviceProfile.mobile] mode until `downloadFileContent` is called.
   final int mobileOnDemandThresholdBytes;
+
+  /// Optional override for the single-file sync size protection limit in bytes
+  /// (`0` = unlimited). When `null` (default), reads
+  /// `vault.rules.syncMaxFileSizeBytes`.
+  final int? maxFileSizeBytesOverride;
 
   /// Default `true`: private files, `.blink-private` markers/subtrees, private
   /// folder ops, private row entities, and their content chunks send 0 bytes
@@ -273,6 +280,29 @@ final class FileIngestOpsResult {
   final List<String> missingContentSha256s;
 }
 
+/// One file skipped by file-level sync because its size exceeds the configured
+/// single-file sync size protection threshold (`INV-11`).
+@immutable
+final class OversizedSyncSkippedFile {
+  const OversizedSyncSkippedFile({
+    this.fileId,
+    required this.relPath,
+    required this.byteSize,
+    required this.limitBytes,
+    required this.direction,
+    this.detectedAtUtc,
+  });
+
+  final String? fileId;
+  final String relPath;
+  final int byteSize;
+  final int limitBytes;
+
+  /// `'upload'`, `'download'`, or `'local'`.
+  final String direction;
+  final DateTime? detectedAtUtc;
+}
+
 /// Summary of one bidirectional file-level sync cycle (`FileSyncEngine.syncWithTransport`).
 @immutable
 final class FileSyncRunResult {
@@ -283,6 +313,9 @@ final class FileSyncRunResult {
     required this.appliedOps,
     required this.skippedPrivateOps,
     required this.skippedBlockedDeleteOps,
+    this.skippedIgnoredOps = 0,
+    this.skippedOversizedOps = 0,
+    this.skippedOversizedFiles = const <OversizedSyncSkippedFile>[],
     required this.conflictsCreated,
     required this.placeholdersCreated,
     required this.noticesCreated,
@@ -297,6 +330,15 @@ final class FileSyncRunResult {
   final int appliedOps;
   final int skippedPrivateOps;
   final int skippedBlockedDeleteOps;
+
+  /// Local or remote ops skipped because their path matches a Layer 1 ignore rule.
+  final int skippedIgnoredOps;
+
+  /// Local or remote ops skipped because their file size exceeded the single-file sync limit.
+  final int skippedOversizedOps;
+
+  /// Detailed list of files skipped during this sync run due to the single-file size limit (`INV-11`).
+  final List<OversizedSyncSkippedFile> skippedOversizedFiles;
   final int conflictsCreated;
   final int placeholdersCreated;
   final int noticesCreated;

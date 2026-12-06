@@ -96,7 +96,7 @@ VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductVersion" "${BLINK_VERSION}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "${BLINK_FILE_VERSION}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "${BLINK_PRODUCT_NAME} Setup"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "CompanyName" "BLINK"
-VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "Apache-2.0"
+VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "Copyright (c) 2026 ChialeCode. MIT."
 
 ; BLINK_REMOVE_INSTALLED_FILES: deletes exactly the files this version
 ; installs, then the folders it made when they are empty.

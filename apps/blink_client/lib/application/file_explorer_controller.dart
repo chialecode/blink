@@ -13,18 +13,8 @@ String? resolveFolderNoteOsRelPath(FileVault vault, String folderOsRelPath) {
   if (!vault.isOpen) {
     return null;
   }
-  final indexed = vault.repository.findFolderNote(folderOsRelPath);
-  if (indexed != null) {
-    return indexed.osRelPath;
-  }
   final expectedRel = folderNotePathForFolder(folderOsRelPath);
   if (expectedRel == null) {
-    return null;
-  }
-  // If `vault_files` already contains an active canonical-key match (for
-  // example `Docs/docs.md` under `caseInsensitive: false`), `findFolderNote`
-  // has already rejected it under the vault's case-sensitivity rule.
-  if (vault.index.activeByCanonicalKeyOf(expectedRel).isNotEmpty) {
     return null;
   }
   final normDir = folderOsRelPath
@@ -32,6 +22,25 @@ String? resolveFolderNoteOsRelPath(FileVault vault, String folderOsRelPath) {
       .split('/')
       .where((s) => s.isNotEmpty)
       .join('/');
+  if (vault.rulesMatcher.isIgnored(normDir, isDirectory: true) ||
+      vault.rulesMatcher.isIgnored(expectedRel, isDirectory: false)) {
+    return null;
+  }
+  final indexed = vault.repository.findFolderNote(folderOsRelPath);
+  if (indexed != null &&
+      !vault.rulesMatcher.isIgnored(indexed.osRelPath, isDirectory: false)) {
+    return indexed.osRelPath;
+  }
+  // If `vault_files` already contains an active non-ignored canonical-key match
+  // (for example `Docs/docs.md` under `caseInsensitive: false`), `findFolderNote`
+  // has already rejected it under the vault's case-sensitivity rule.
+  if (vault.index
+      .activeByCanonicalKeyOf(expectedRel)
+      .any(
+        (r) => !vault.rulesMatcher.isIgnored(r.osRelPath, isDirectory: false),
+      )) {
+    return null;
+  }
   final dir = vault.layout.directoryOf(normDir);
   if (!dir.existsSync()) {
     return null;
@@ -55,7 +64,9 @@ String? resolveFolderNoteOsRelPath(FileVault vault, String folderOsRelPath) {
       continue;
     }
     final actualRel = '$normDir/$name';
-    if (FileVaultLayout.isReservedRootEntry(actualRel)) {
+    if (FileVaultLayout.isReservedRootEntry(actualRel) ||
+        FileVaultLayout.isRulesFilePath(actualRel) ||
+        vault.rulesMatcher.isIgnored(actualRel, isDirectory: false)) {
       continue;
     }
     if (isFolderNoteOf(normDir, actualRel, caseInsensitive: caseInsensitive)) {
@@ -357,7 +368,8 @@ class FileExplorerController extends ChangeNotifier {
       return false;
     }
     final norm = _normalizeRel(osRelPath);
-    if (norm.isEmpty) {
+    if (norm.isEmpty ||
+        active.rulesMatcher.isIgnored(norm, isDirectory: false)) {
       return false;
     }
     // When folder notes are folded into their parent folder row, reveal and
@@ -656,6 +668,9 @@ class FileExplorerController extends ChangeNotifier {
         if (!_showHiddenFiles && FileVaultLayout.isHiddenName(name)) {
           continue;
         }
+        if (active.rulesMatcher.isIgnored(childRel, isDirectory: true)) {
+          continue;
+        }
         final nestedProbe = FileVaultMetaStore.probeSync(
           File(pathJoin(entity.path, FileVaultLayout.vaultJsonFileName)),
         );
@@ -766,15 +781,19 @@ class FileExplorerController extends ChangeNotifier {
       final name = pathBasename(entity.path);
       final childRel = normDir.isEmpty ? name : '$normDir/$name';
       if (FileVaultLayout.isReservedRootEntry(childRel) ||
+          FileVaultLayout.isRulesFilePath(childRel) ||
           FileVaultLayout.isBlinkTempName(name) ||
           name == FileVaultLayout.privateFolderMarker) {
+        continue;
+      }
+      final isDir = entity is Directory;
+      if (active.rulesMatcher.isIgnored(childRel, isDirectory: isDir)) {
         continue;
       }
       final isHidden = name.startsWith('.');
       if (isHidden && !_showHiddenFiles) {
         continue;
       }
-      final isDir = entity is Directory;
       FileStat stat;
       try {
         stat = entity.statSync();

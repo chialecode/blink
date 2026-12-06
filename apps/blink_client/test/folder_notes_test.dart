@@ -10,6 +10,7 @@ import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/file_explorer_controller.dart';
 import 'package:blink_client/application/file_opener_registry.dart';
 import 'package:blink_client/application/file_workspace_controller.dart';
+import 'package:blink_client/application/mobile_files_controller.dart';
 import 'package:blink_client/application/vault_agents_doc_generator.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/build_info.dart';
@@ -948,5 +949,203 @@ void main() {
       expect(scanResult.scan.movedFiles, isEmpty);
       expect(ciVault.index.activeUnder('Guides'), hasLength(1));
     });
+
+    test('Layer 1 ignore rules prevent resolveFolderNoteOsRelPath, createOrOpenFolderNote, explorer, and mobile from classifying or indexing ignored X/X.md', () async {
+      final fixture = await _FolderNotesTestFixture.create();
+      addTearDown(fixture.dispose);
+
+      final fv = fixture.fileVault;
+      await fv.layout.directoryOf('Docs').create(recursive: true);
+      await fv.layout.directoryOf('Drafts').create(recursive: true);
+      await fv.layout
+          .fileOf('Docs/Docs.md')
+          .writeAsString('# Docs\n\nignoredClientFolderNoteToken96');
+      await fv.repository.createNote(
+        folderOsRelPath: 'Docs',
+        title: 'keep',
+        bodyMd: '# Keep\n\nvisibleKeepToken96',
+      );
+
+      await fv.saveRules(
+        VaultRulesConfig.defaults().copyWith(
+          ignoreRules: <VaultIgnoreRule>[
+            VaultIgnoreRule.create(
+              id: 'ignore-docs-note',
+              kind: VaultIgnoreRuleKind.pathPrefix,
+              pattern: 'Docs/Docs.md',
+            ),
+            VaultIgnoreRule.create(
+              id: 'ignore-drafts-note',
+              kind: VaultIgnoreRuleKind.glob,
+              pattern: 'Drafts/*.md',
+            ),
+          ],
+        ),
+      );
+      await fixture.workspace.fileWorkspace.refreshAll();
+
+      // Pure resolver & repository never treat ignored X/X.md as a folder note.
+      expect(fv.repository.findFolderNote('Docs'), isNull);
+      expect(resolveFolderNoteOsRelPath(fv, 'Docs'), isNull);
+      expect(fv.index.activeByOsRelPath('Docs/Docs.md'), isNull);
+
+      // Explorer tree does not classify `Docs` as having a folder note and
+      // hides ignored `Docs/Docs.md` even when showFolderNotesInTree is true.
+      final explorer = fixture.workspace.fileWorkspace.explorer;
+      explorer.setShowFolderNotesInTree(true);
+      explorer.expandFolder('Docs');
+      final docsNode = explorer.nodeByPath('Docs');
+      expect(docsNode, isNotNull);
+      expect(docsNode!.hasFolderNote, isFalse);
+      expect(docsNode.folderNoteOsRelPath, isNull);
+      expect(explorer.nodeByPath('Docs/Docs.md'), isNull);
+      expect(explorer.nodeByPath('Docs/keep.md'), isNotNull);
+      expect(explorer.revealPath('Docs/Docs.md'), isFalse);
+
+      // Attempting `createOrOpenFolderNote` on `Docs` (ignored existing disk
+      // file) or `Drafts` (ignored candidate path) returns null cleanly,
+      // leaves disk untouched, and never inserts into `vault_files` or FTS.
+      final docsAttempt = await fixture.workspace.fileWorkspace
+          .createOrOpenFolderNote('Docs');
+      expect(docsAttempt, isNull);
+      expect(fixture.workspace.bannerMessage, contains('忽略规则'));
+      expect(
+        fv.layout.fileOf('Docs/Docs.md').readAsStringSync(),
+        '# Docs\n\nignoredClientFolderNoteToken96',
+      );
+      expect(fv.index.activeByOsRelPath('Docs/Docs.md'), isNull);
+      expect(
+        await fv.search.search(
+          'ignoredClientFolderNoteToken96',
+          includeExcluded: true,
+        ),
+        isEmpty,
+      );
+
+      final draftsAttempt = await fixture.workspace.fileWorkspace
+          .createOrOpenFolderNote('Drafts');
+      expect(draftsAttempt, isNull);
+      expect(fv.layout.fileOf('Drafts/Drafts.md').existsSync(), isFalse);
+      expect(fv.index.activeByOsRelPath('Drafts/Drafts.md'), isNull);
+
+      // Mobile controller also omits ignored `Docs/Docs.md` from folder note
+      // header and directory entries.
+      final mobile = MobileFilesController(
+        workspace: fixture.workspace,
+        shareAdapter: const NoopMobileShareAdapter(),
+      );
+      addTearDown(mobile.dispose);
+      mobile.enterFolder('Docs');
+      expect(mobile.currentFolderNote, isNull);
+      expect(
+        mobile.entries.map((e) => e.osRelPath),
+        equals(<String>['Docs/keep.md']),
+      );
+    });
+
+    testWidgets(
+      'Settings -> 文件与文件夹 renders both folder-note toggle and vault rules panel without overflow, and generated AGENTS.md preserves #92 convention and #96 meta-doc scope',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 800);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(_FolderNotesTestFixture.create);
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        await tester.runAsync(() async {
+          await VaultAgentsDocGenerator.writeAtomically(
+            vaultDir: fixture!.fileVault.layout.root,
+            folders: fixture.lifecycle.settings.fileVaultFolders,
+            fileVault: fixture.fileVault,
+          );
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+
+        // Verify AGENTS.md preserves #92's folder-note convention AND #96's
+        // default Layer 2 workspace meta-doc scope.
+        final agentsText = fixture!.fileVault.layout
+            .fileOf('AGENTS.md')
+            .readAsStringSync();
+        expect(agentsText, contains('文件夹笔记'));
+        expect(agentsText, contains('<文件夹>/<同名>.md'));
+        expect(
+          fixture.workspace.fileWorkspace.workspaceMetaDocs.map(
+            (r) => r.relPath,
+          ),
+          contains('AGENTS.md'),
+        );
+        expect(
+          fixture.workspace.fileWorkspace.allNotes.map((n) => n.record.relPath),
+          isNot(contains('AGENTS.md')),
+        );
+        final defaultSearch = await tester.runAsync(
+          () => fixture.fileVault.search.search('文件夹笔记'),
+        );
+        expect(
+          defaultSearch!.map((h) => h.relPath),
+          isNot(contains('AGENTS.md')),
+        );
+        final expandedSearch = await tester.runAsync(
+          () => fixture.fileVault.search.search('文件夹笔记', includeExcluded: true),
+        );
+        expect(expandedSearch!.map((h) => h.relPath), contains('AGENTS.md'));
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        fixture.workspace.openSettingsCategory(
+          SettingsCategory.filesAndFolders,
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // Both #92's toggle and #96's rules section coexist cleanly in Settings.
+        final folderNoteToggle = find.byKey(
+          const Key('settings_show_folder_notes_switch'),
+        );
+        await tester.ensureVisible(folderNoteToggle);
+        await tester.pumpAndSettle();
+        expect(folderNoteToggle, findsOneWidget);
+
+        final rulesSection = find.byKey(
+          const Key('settings_vault_rules_section'),
+        );
+        await tester.ensureVisible(rulesSection);
+        await tester.pumpAndSettle();
+        expect(rulesSection, findsOneWidget);
+        expect(
+          find.byKey(const Key('settings_ignore_rules_section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('settings_sync_size_limit_section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('settings_meta_docs_section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('settings_directory_scopes_section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('settings_open_meta_doc_AGENTS.md')),
+          findsOneWidget,
+        );
+
+        // Also verify narrow desktop viewport (760x600) has zero overflow.
+        tester.view.physicalSize = const Size(760, 600);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expectNoForbiddenJargon(tester, 'settings_files_and_folders_92_96');
+      },
+    );
   });
 }

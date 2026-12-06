@@ -465,8 +465,10 @@ class PackagingRetentionAndNsisTests(unittest.TestCase):
             "!define BLINK_EXIT_FILES_NOT_WRITTEN 8",
             "!insertmacro BLINK_REQUIRE BLINK_DESKTOP_ON_UPDATE",
             '!error "BLINK_DESKTOP_ON_UPDATE must be 0 or 1, not ${BLINK_DESKTOP_ON_UPDATE}"',
+            'VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "Copyright (c) 2026 ChialeCode. MIT."',
         ):
             self.assertIn(needle, text)
+        self.assertNotIn("Apache-2.0", text, "blink.nsi must not carry stale Apache-2.0 metadata")
         # After the mutex is gone, wait (same 30 s) until the installed exe can be opened for writing (#31).
         close_app = text[text.index("Function ${UN}BlinkCloseApp") : text.index("FunctionEnd", text.index("Function ${UN}BlinkCloseApp"))]
         exe_wait = re.search(
@@ -1407,6 +1409,106 @@ class SubprocessDecodingTests(unittest.TestCase):
             self.assertEqual(package.read_flutter_version(Path("flutter")), "3.50.0")
         self.assertEqual(run_mock.call_args.kwargs.get("encoding"), "utf-8")
         self.assertEqual(run_mock.call_args.kwargs.get("errors"), "replace")
+
+
+class LicenseComplianceTests(unittest.TestCase):
+    """Guard MIT LICENSE, THIRD-PARTY-NOTICES.txt Apache-2.0 coverage, and installer staging."""
+
+    def test_stage_license_files_copies_license_and_notices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            fake_root = td / "repo"
+            staged_app = td / "staged"
+            fake_root.mkdir()
+            staged_app.mkdir()
+            (fake_root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (fake_root / "THIRD-PARTY-NOTICES.txt").write_text("Notices\n", encoding="utf-8")
+
+            staged = package.stage_license_files(fake_root, staged_app)
+            self.assertEqual([p.name for p in staged], ["LICENSE", "THIRD-PARTY-NOTICES.txt"])
+            self.assertEqual((staged_app / "LICENSE").read_text(encoding="utf-8"), "MIT License\n")
+            self.assertEqual((staged_app / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8"), "Notices\n")
+
+            (fake_root / "THIRD-PARTY-NOTICES.txt").unlink()
+            with self.assertRaises(package.PackageError):
+                package.stage_license_files(fake_root, staged_app)
+
+    def test_root_license_is_mit_and_third_party_notices_cover_apache_deps(self) -> None:
+        repo_root = package.REPO_ROOT
+        lic_raw = (repo_root / "LICENSE").read_bytes()
+        self.assertFalse(lic_raw.startswith(b"\xef\xbb\xbf"), "LICENSE must not have a UTF-8 BOM")
+        self.assertNotIn(b"\r\n", lic_raw, "LICENSE must use LF line endings")
+        lic_text = lic_raw.decode("utf-8")
+        self.assertTrue(lic_text.startswith("MIT License\n\nCopyright (c) 2026 ChialeCode\n"))
+        self.assertNotIn("Apache License", lic_text)
+
+        notices_raw = (repo_root / "THIRD-PARTY-NOTICES.txt").read_bytes()
+        self.assertFalse(notices_raw.startswith(b"\xef\xbb\xbf"), "THIRD-PARTY-NOTICES.txt must not have a UTF-8 BOM")
+        self.assertNotIn(b"\r\n", notices_raw, "THIRD-PARTY-NOTICES.txt must use LF line endings")
+        notices_text = notices_raw.decode("utf-8")
+
+        # Full verbatim Apache-2.0 text is required when root LICENSE is MIT and Apache-2.0 deps are distributed.
+        for required_phrase in (
+            "Apache License",
+            "Version 2.0, January 2004",
+            "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+            "END OF TERMS AND CONDITIONS",
+            "`html`",
+            "Copyright (c) 2006-2012 The Authors",
+            "NSIS Contributors",
+        ):
+            self.assertIn(required_phrase, notices_text)
+
+        # Every known Apache-2.0 runtime package present in pubspec.lock must be attributed.
+        lock_text = (repo_root / "pubspec.lock").read_text(encoding="utf-8")
+        locked_names = set(re.findall(r"(?m)^  ([a-z0-9_]+):$", lock_text))
+        for apache_pkg in ("cryptography", "shelf_router", "http_methods", "material_color_utilities", "clock"):
+            if apache_pkg in locked_names:
+                self.assertIn(
+                    f"`{apache_pkg}`",
+                    notices_text,
+                    f"Apache-2.0 package {apache_pkg!r} is in pubspec.lock but missing from THIRD-PARTY-NOTICES.txt",
+                )
+
+    def test_packaging_entry_points_wire_stage_license_files(self) -> None:
+        """Ensure Windows packaging and any future `--cli` bundler call stage_license_files() (DEC-039)."""
+        import ast
+
+        source = (SCRIPTS_DIR / "package.py").read_text(encoding="utf-8")
+        tree = ast.parse(source, filename="package.py")
+        funcs = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+
+        def calls_stage_license_files(fn: ast.FunctionDef) -> bool:
+            return any(
+                isinstance(node, ast.Call)
+                and (
+                    (isinstance(node.func, ast.Name) and node.func.id == "stage_license_files")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "stage_license_files")
+                )
+                for node in ast.walk(fn)
+            )
+
+        self.assertIn("build_windows_package", funcs)
+        self.assertTrue(
+            calls_stage_license_files(funcs["build_windows_package"]),
+            "build_windows_package must call stage_license_files()",
+        )
+
+        # Guard future `--cli` implementation: once `--cli` is added to arg parser,
+        # at least one CLI packaging function (or main) must also call stage_license_files().
+        cli_flag_declared = any(
+            isinstance(node, ast.Constant) and node.value == "--cli"
+            for node in ast.walk(funcs["build_arg_parser"])
+        )
+        cli_builders = [
+            fn for name, fn in funcs.items() if "cli" in name.lower() and ("build" in name.lower() or "package" in name.lower())
+        ]
+        if cli_flag_declared or cli_builders:
+            self.assertTrue(
+                any(calls_stage_license_files(fn) for fn in cli_builders)
+                or calls_stage_license_files(funcs["main"]),
+                "`--cli` packaging must call stage_license_files() to bundle LICENSE and THIRD-PARTY-NOTICES.txt",
+            )
 
 
 if __name__ == "__main__":

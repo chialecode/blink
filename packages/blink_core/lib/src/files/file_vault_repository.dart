@@ -22,6 +22,7 @@ import 'path_rules.dart' as rules;
 import 'trash_store.dart';
 import 'vault_file_index.dart';
 import 'vault_file_writer.dart';
+import 'vault_rules.dart';
 
 /// High-level format 2 file-native repository for Blinks, Notes, Attachments,
 /// Tasks, Tags, Headings, Mode Queries, and Move/Trash coordination
@@ -139,13 +140,23 @@ abstract interface class FileVaultRepository {
   });
 
   /// Unified logical mode query over `vault_files` (consistent with file tree).
+  ///
+  /// When [mode] is [FileVaultMode.notes], workspace meta docs (e.g.
+  /// `AGENTS.md`, `CLAUDE.md`) are excluded unless [includeMetaDocs] is `true`.
   List<VaultFileRecord> listFiles({
     FileVaultMode mode = FileVaultMode.files,
     String? folderPrefix,
     PrivacyScope scope = PrivacyScope.localWithPrivate,
     FileSortBy? sortBy,
+    bool includeMetaDocs = false,
     int? limit,
     int offset = 0,
+  });
+
+  /// Lists active workspace meta docs / AI-rule files currently present in the
+  /// vault (for the dedicated quick-open entry in File Mode sidebar / Settings).
+  List<VaultFileRecord> listWorkspaceMetaDocs({
+    PrivacyScope scope = PrivacyScope.localWithPrivate,
   });
 
   /// Blinks mode: all `.md` files under `<blinksDir>/`, newest `created_at` first.
@@ -174,11 +185,15 @@ abstract interface class FileVaultRepository {
   });
 
   /// Tasks mode: endogenous checklist lines joined with `file_task_plans`.
+  ///
+  /// Workspace meta docs and directories configured with `excludeFromTasks`
+  /// are omitted unless [includeExcluded] is `true`.
   List<DerivedFileTask> listTasks({
     List<TaskStatus>? statuses,
     String? focusDate,
     String? fileId,
     PrivacyScope scope = PrivacyScope.localWithPrivate,
+    bool includeExcluded = false,
   });
 
   /// Persists or clears `focus_date` in `file_task_plans` for [fingerprint]
@@ -226,6 +241,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     required this.privacy,
     required this.links,
     required this.derivations,
+    this.rulesProvider,
     this._folders = const FileVaultFolderSettings(),
     this._caseInsensitive,
     VaultClock? clock,
@@ -241,8 +257,11 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
   final FilePrivacyService privacy;
   final FileLinkService links;
   final FileDerivationEngine derivations;
+  final VaultRulesMatcher Function()? rulesProvider;
   final bool? _caseInsensitive;
   final VaultClock clock;
+
+  VaultRulesMatcher? get _rulesMatcher => rulesProvider?.call();
 
   FileVaultFolderSettings _folders;
 
@@ -367,6 +386,13 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     if (expectedRel == null) {
       return null;
     }
+    final matcher = _rulesMatcher;
+    final normDir = expectedRel.substring(0, expectedRel.lastIndexOf('/'));
+    if (matcher != null &&
+        (matcher.isIgnored(normDir, isDirectory: true) ||
+            matcher.isIgnored(expectedRel, isDirectory: false))) {
+      return null;
+    }
     final List<VaultFileRecord> candidates;
     if (scope == PrivacyScope.normalOnly) {
       final key = rules.canonicalKey(rules.toLogicalRelPath(expectedRel));
@@ -379,12 +405,21 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     } else {
       candidates = index.activeByCanonicalKeyOf(expectedRel);
     }
-    if (candidates.isEmpty) {
+    final visibleCandidates = matcher == null
+        ? candidates
+        : candidates
+              .where(
+                (c) =>
+                    !FileVaultLayout.isRulesFilePath(c.osRelPath) &&
+                    !matcher.isIgnored(c.osRelPath, isDirectory: false),
+              )
+              .toList(growable: false);
+    if (visibleCandidates.isEmpty) {
       return null;
     }
     return findFolderNoteRecord(
       folderOsRelPath,
-      candidates,
+      visibleCandidates,
       caseInsensitive: _caseInsensitive,
     );
   }
@@ -400,6 +435,17 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Folder note cannot be created at vault root or reserved path',
+      );
+    }
+    final matcher = _rulesMatcher;
+    if (matcher != null &&
+        (matcher.isIgnored(normDir, isDirectory: true) ||
+            matcher.isIgnored(targetOsRel, isDirectory: false))) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message:
+            'Folder note path is excluded by workspace ignore rules: '
+            '$targetOsRel',
       );
     }
 
@@ -654,18 +700,27 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
   }) {
     final rows = scope == PrivacyScope.normalOnly
         ? db().select(
-            'SELECT $_fileColumns FROM v_normal_vault_files WHERE file_id = ? LIMIT 1',
-            <Object?>[fileId],
+            'SELECT $_fileColumns FROM v_normal_vault_files '
+            'WHERE file_id = ? AND os_rel_path != ? LIMIT 1',
+            <Object?>[fileId, FileVaultLayout.rulesFileName],
           )
         : db().select(
             'SELECT $_fileColumns FROM vault_files '
             'WHERE file_id = ? AND deleted_at IS NULL '
             "AND os_rel_path != '.blink-private' "
             "AND os_rel_path NOT LIKE '%/.blink-private' "
+            'AND os_rel_path != ? '
             'LIMIT 1',
-            <Object?>[fileId],
+            <Object?>[fileId, FileVaultLayout.rulesFileName],
           );
-    return rows.isEmpty ? null : _recordFromRow(rows.first);
+    if (rows.isEmpty) {
+      return null;
+    }
+    final record = _recordFromRow(rows.first);
+    if (_rulesMatcher?.isIgnored(record.osRelPath) ?? false) {
+      return null;
+    }
+    return record;
   }
 
   @override
@@ -707,6 +762,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     String? folderPrefix,
     PrivacyScope scope = PrivacyScope.localWithPrivate,
     FileSortBy? sortBy,
+    bool includeMetaDocs = false,
     int? limit,
     int offset = 0,
   }) {
@@ -725,8 +781,9 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
         "vf.os_rel_path != '.blink-private'",
         "vf.os_rel_path NOT LIKE '%/.blink-private'",
       ],
+      'vf.os_rel_path != ?',
     ];
-    final args = <Object?>[];
+    final args = <Object?>[FileVaultLayout.rulesFileName];
 
     if (folderPrefix != null && folderPrefix.trim().isNotEmpty) {
       final normDir = _normalizeOptionalDir(folderPrefix);
@@ -790,14 +847,22 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       FileSortBy.kind => 'vf.kind ASC, vf.canonical_key ASC, vf.file_id ASC',
     };
 
+    final matcher = _rulesMatcher;
+    final needsRuleFilter =
+        matcher != null &&
+        (matcher.config.ignoreRules.any((r) => r.enabled) ||
+            (mode == FileVaultMode.notes && !includeMetaDocs));
+
     final whereSql = where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}';
     final limitSql = StringBuffer();
-    if (limit != null) {
-      limitSql.write(' LIMIT ? OFFSET ?');
-      args.addAll(<Object?>[limit, offset]);
-    } else if (offset > 0) {
-      limitSql.write(' LIMIT -1 OFFSET ?');
-      args.add(offset);
+    if (!needsRuleFilter) {
+      if (limit != null) {
+        limitSql.write(' LIMIT ? OFFSET ?');
+        args.addAll(<Object?>[limit, offset]);
+      } else if (offset > 0) {
+        limitSql.write(' LIMIT -1 OFFSET ?');
+        args.add(offset);
+      }
     }
 
     final rows = db().select(
@@ -809,7 +874,66 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       'FROM $sourceView vf $whereSql ORDER BY $orderSql$limitSql',
       args,
     );
-    return rows.map(_recordFromRow).toList(growable: false);
+    var records = rows.map(_recordFromRow).toList(growable: false);
+    if (needsRuleFilter) {
+      final filtered = <VaultFileRecord>[];
+      for (final rec in records) {
+        final fileScope = matcher.scopeForPath(rec.relPath);
+        if (fileScope.isIgnored) {
+          continue;
+        }
+        if (mode == FileVaultMode.notes &&
+            !includeMetaDocs &&
+            fileScope.excludeFromNotes) {
+          continue;
+        }
+        filtered.add(rec);
+      }
+      if (offset >= filtered.length) {
+        return const <VaultFileRecord>[];
+      }
+      final sliced = offset > 0 ? filtered.sublist(offset) : filtered;
+      if (limit != null && sliced.length > limit) {
+        records = sliced.sublist(0, limit);
+      } else {
+        records = sliced;
+      }
+    }
+    return records;
+  }
+
+  @override
+  List<VaultFileRecord> listWorkspaceMetaDocs({
+    PrivacyScope scope = PrivacyScope.localWithPrivate,
+  }) {
+    final matcher = _rulesMatcher;
+    if (matcher == null) {
+      return const <VaultFileRecord>[];
+    }
+    final all = listFiles(
+      mode: FileVaultMode.files,
+      scope: scope,
+      sortBy: FileSortBy.name,
+    );
+    final metaDocs = <VaultFileRecord>[
+      for (final rec in all)
+        if (matcher.scopeForPath(rec.relPath).isWorkspaceMetaDoc) rec,
+    ];
+    int priority(VaultFileRecord r) {
+      return switch (r.canonicalKey) {
+        'agents.md' => 0,
+        'claude.md' => 1,
+        'readme.md' => 2,
+        _ => r.relPath.contains('/') ? 4 : 3,
+      };
+    }
+
+    metaDocs.sort((a, b) {
+      final pCmp = priority(a).compareTo(priority(b));
+      if (pCmp != 0) return pCmp;
+      return a.canonicalKey.compareTo(b.canonicalKey);
+    });
+    return List<VaultFileRecord>.unmodifiable(metaDocs);
   }
 
   @override
@@ -864,6 +988,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     String? focusDate,
     String? fileId,
     PrivacyScope scope = PrivacyScope.localWithPrivate,
+    bool includeExcluded = false,
   }) {
     final where = <String>[];
     final args = <Object?>[];
@@ -918,26 +1043,43 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       );
     }
 
-    return rows
-        .map(
-          (row) => DerivedFileTask(
-            fileId: row['file_id'] as String,
-            relPath: row['rel_path'] as String,
-            osRelPath: row['os_rel_path'] as String,
-            fileTitle: row['file_title'] as String?,
-            lineIndex: row['line_index'] as int,
-            status:
-                TaskStatus.tryParse(row['status'] as String) ?? TaskStatus.open,
-            title: row['title'] as String,
-            normalizedText: row['normalized_text'] as String,
-            occurrenceIndex: row['occurrence_index'] as int,
-            focusDate: row['focus_date'] as String?,
-            privacyLevel:
-                PrivacyLevel.tryParse(row['privacy_level'] as String) ??
-                PrivacyLevel.normal,
-          ),
-        )
-        .toList(growable: false);
+    final matcher = _rulesMatcher;
+    final out = <DerivedFileTask>[];
+    for (final row in rows) {
+      final relPath = row['rel_path'] as String;
+      final osRelPath = row['os_rel_path'] as String;
+      if (FileVaultLayout.isRulesFilePath(osRelPath)) {
+        continue;
+      }
+      if (matcher != null) {
+        final fileScope = matcher.scopeForPath(relPath);
+        if (fileScope.isIgnored) {
+          continue;
+        }
+        if (!includeExcluded && fileScope.excludeFromTasks) {
+          continue;
+        }
+      }
+      out.add(
+        DerivedFileTask(
+          fileId: row['file_id'] as String,
+          relPath: relPath,
+          osRelPath: osRelPath,
+          fileTitle: row['file_title'] as String?,
+          lineIndex: row['line_index'] as int,
+          status:
+              TaskStatus.tryParse(row['status'] as String) ?? TaskStatus.open,
+          title: row['title'] as String,
+          normalizedText: row['normalized_text'] as String,
+          occurrenceIndex: row['occurrence_index'] as int,
+          focusDate: row['focus_date'] as String?,
+          privacyLevel:
+              PrivacyLevel.tryParse(row['privacy_level'] as String) ??
+              PrivacyLevel.normal,
+        ),
+      );
+    }
+    return List<DerivedFileTask>.unmodifiable(out);
   }
 
   @override
@@ -1071,7 +1213,15 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       'ORDER BY vf.mtime DESC, vf.file_id DESC',
       args,
     );
-    return rows.map(_recordFromRow).toList(growable: false);
+    final matcher = _rulesMatcher;
+    return rows
+        .map(_recordFromRow)
+        .where(
+          (rec) =>
+              !FileVaultLayout.isRulesFilePath(rec.osRelPath) &&
+              !(matcher?.isIgnored(rec.osRelPath) ?? false),
+        )
+        .toList(growable: false);
   }
 
   @override

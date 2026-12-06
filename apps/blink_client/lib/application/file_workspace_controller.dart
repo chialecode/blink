@@ -153,8 +153,11 @@ class FileWorkspaceController extends ChangeNotifier {
 
   FileVault? _vault;
   bool _isDisposed = false;
+  bool _savingVaultRules = false;
+  int _vaultRulesRevision = 0;
   StreamSubscription<ScanReport>? _reconcileSub;
   StreamSubscription<DerivationReport>? _derivationSub;
+  StreamSubscription<VaultRulesConfig>? _rulesSub;
 
   // Multi-tab & Recent Files state (preserved across left-rail mode switches).
   final List<OpenFileTab> _openTabs = <OpenFileTab>[];
@@ -168,6 +171,7 @@ class FileWorkspaceController extends ChangeNotifier {
   List<VaultFileRecord> _allMedia = const <VaultFileRecord>[];
   Set<String> _unreferencedMediaIds = const <String>{};
   List<TrashItem> _trashItems = const <TrashItem>[];
+  List<VaultFileRecord> _workspaceMetaDocs = const <VaultFileRecord>[];
 
   // Media mode filters.
   FileMediaFilter _mediaFilter = FileMediaFilter.all;
@@ -226,6 +230,63 @@ class FileWorkspaceController extends ChangeNotifier {
   List<VaultFileRecord> get allMedia => _allMedia;
   Set<String> get unreferencedMediaIds => _unreferencedMediaIds;
   List<TrashItem> get trashItems => _trashItems;
+
+  /// Active Layer 2 workspace meta docs / AI-rule files present in the vault.
+  List<VaultFileRecord> get workspaceMetaDocs => _workspaceMetaDocs;
+
+  /// Active declarative rules loaded from `<BLINK_VAULT_DIR>/.blink-rules.json`.
+  VaultRulesConfig get vaultRules =>
+      _vault?.rules ?? VaultRulesConfig.defaults();
+
+  /// Non-null when `.blink-rules.json` on disk was unreadable or invalid.
+  String? get vaultRulesLoadError => _vault?.rulesLoadError;
+
+  /// `true` while [saveVaultRules] is saving and incrementally reconciling.
+  bool get isSavingVaultRules => _savingVaultRules;
+
+  /// Monotonically incremented each time [saveVaultRules] completes.
+  int get vaultRulesRevision => _vaultRulesRevision;
+
+  /// Evaluates effective Layer 1 / Layer 2 scope flags for [relPath].
+  VaultFileScope scopeForPath(String relPath, {bool isDirectory = false}) {
+    final active = _vault;
+    if (active == null || !active.isOpen) {
+      return VaultFileScope.normal;
+    }
+    return active.rulesMatcher.scopeForPath(relPath, isDirectory: isDirectory);
+  }
+
+  /// Atomically saves [next] to `<BLINK_VAULT_DIR>/.blink-rules.json` and
+  /// triggers incremental convergence across tree, modes, search, links, and
+  /// sync without touching user files on disk (`INV-01`, `INV-07`).
+  Future<bool> saveVaultRules(VaultRulesConfig next) async {
+    final active = _vault;
+    if (active == null || !active.isOpen) {
+      _emitBanner('请先打开文件即正本数据文件夹后再修改工作区规则。', isError: true);
+      return false;
+    }
+    if (_savingVaultRules) {
+      return false;
+    }
+    _savingVaultRules = true;
+    _safeNotify();
+    try {
+      await active.saveRules(next);
+      await refreshAll();
+      _vaultRulesRevision += 1;
+      showToast('已保存工作区规则（${FileVaultLayout.rulesFileName}）');
+      return true;
+    } on BlinkException catch (error) {
+      _emitBanner(error.message, isError: true);
+      return false;
+    } catch (error) {
+      _emitBanner('保存工作区规则失败：$error', isError: true);
+      return false;
+    } finally {
+      _savingVaultRules = false;
+      _safeNotify();
+    }
+  }
 
   FileMediaFilter get mediaFilter => _mediaFilter;
   String? get mediaFolderFilter => _mediaFolderFilter;
@@ -321,8 +382,10 @@ class FileWorkspaceController extends ChangeNotifier {
   Future<void> attachVault(FileVault? vault, {bool startWatcher = true}) async {
     await _reconcileSub?.cancel();
     await _derivationSub?.cancel();
+    await _rulesSub?.cancel();
     _reconcileSub = null;
     _derivationSub = null;
+    _rulesSub = null;
 
     _vault = vault;
     _openTabs.clear();
@@ -345,6 +408,7 @@ class FileWorkspaceController extends ChangeNotifier {
       _allMedia = const <VaultFileRecord>[];
       _unreferencedMediaIds = const <String>{};
       _trashItems = const <TrashItem>[];
+      _workspaceMetaDocs = const <VaultFileRecord>[];
       explorer.bindVault(null);
       _safeNotify();
       return;
@@ -365,6 +429,10 @@ class FileWorkspaceController extends ChangeNotifier {
       onError: (_) {},
     );
     _derivationSub = vault.derivationReports.listen(
+      (_) => unawaited(refreshAll()),
+      onError: (_) {},
+    );
+    _rulesSub = vault.rulesChanges.listen(
       (_) => unawaited(refreshAll()),
       onError: (_) {},
     );
@@ -649,6 +717,9 @@ class FileWorkspaceController extends ChangeNotifier {
     // Trash
     final trash = active.trash.listItems();
 
+    // Workspace meta docs / AI rules
+    final metaDocs = active.repository.listWorkspaceMetaDocs();
+
     if (_isDisposed || !identical(_vault, active) || !active.isOpen) {
       return;
     }
@@ -660,6 +731,7 @@ class FileWorkspaceController extends ChangeNotifier {
       unrefMedia.map((r) => r.fileId),
     );
     _trashItems = List<TrashItem>.unmodifiable(trash);
+    _workspaceMetaDocs = List<VaultFileRecord>.unmodifiable(metaDocs);
     _safeNotify();
   }
 
@@ -802,6 +874,20 @@ class FileWorkspaceController extends ChangeNotifier {
       return null;
     }
     final norm = _normalizeRel(osRelPath);
+    if (norm.isEmpty ||
+        FileVaultLayout.isReservedRootEntry(norm) ||
+        FileVaultLayout.isRulesFilePath(norm) ||
+        FileVaultLayout.isPrivateMarkerPath(norm)) {
+      _emitBanner('系统控制文件（$norm）请在「设置 → 文件与文件夹」中管理。', isError: false);
+      return null;
+    }
+    if (active.rulesMatcher.isIgnored(norm, isDirectory: false)) {
+      _emitBanner(
+        '该文件命中工作区完全忽略规则（$norm），无法在 BLINK 内打开；如需访问请在设置中停用对应忽略规则。',
+        isError: false,
+      );
+      return null;
+    }
     var record = active.index.activeByOsRelPath(norm);
     if (record == null) {
       final diskFile = active.layout.fileOf(norm);
@@ -1019,11 +1105,28 @@ class FileWorkspaceController extends ChangeNotifier {
       _emitBanner('根目录不支持创建文件夹笔记。', isError: true);
       return null;
     }
+    final expectedRel = folderNotePathForFolder(norm);
+    if (expectedRel == null) {
+      _emitBanner('当前目录不支持创建文件夹笔记。', isError: true);
+      return null;
+    }
+    if (active.rulesMatcher.isIgnored(norm, isDirectory: true) ||
+        active.rulesMatcher.isIgnored(expectedRel, isDirectory: false)) {
+      _emitBanner(
+        '该文件夹笔记路径命中工作区完全忽略规则（$expectedRel），无法创建或打开；如需使用请在「设置 → 文件与文件夹」中停用对应忽略规则。',
+        isError: false,
+      );
+      return null;
+    }
     try {
       var record = active.repository.findFolderNote(norm);
       if (record == null) {
         final diskFolderNoteRel = resolveFolderNoteOsRelPath(active, norm);
-        if (diskFolderNoteRel != null) {
+        if (diskFolderNoteRel != null &&
+            !active.rulesMatcher.isIgnored(
+              diskFolderNoteRel,
+              isDirectory: false,
+            )) {
           record = active.index.activeByOsRelPath(diskFolderNoteRel);
           if (record == null) {
             final diskFile = active.layout.fileOf(diskFolderNoteRel);
@@ -1034,7 +1137,10 @@ class FileWorkspaceController extends ChangeNotifier {
                   osRelPath: diskFolderNoteRel,
                   byteSize: stat.size,
                   mtimeMs: stat.modified.millisecondsSinceEpoch,
-                  contentSha256: sha256OfFileSync(diskFile),
+                  contentSha256:
+                      active.rules.exceedsSyncFileSizeLimit(stat.size)
+                      ? null
+                      : sha256OfFileSync(diskFile),
                 ),
               );
               await active.derivations.deriveFile(record.fileId);
@@ -2096,6 +2202,7 @@ class FileWorkspaceController extends ChangeNotifier {
     lifecycle.removeListener(_onLifecycleSettingsChanged);
     unawaited(_reconcileSub?.cancel());
     unawaited(_derivationSub?.cancel());
+    unawaited(_rulesSub?.cancel());
     explorer.dispose();
     super.dispose();
   }

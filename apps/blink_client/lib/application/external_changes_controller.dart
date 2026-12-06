@@ -1855,6 +1855,25 @@ class BlinkExternalChangesController extends ChangeNotifier {
     _privacyReviews = List<ExternalPrivacyReviewItem>.unmodifiable(reviews);
   }
 
+  ExternalFolderNoteMismatch? _filterIgnoredMismatch(
+    ExternalFolderNoteMismatch? mismatch,
+  ) {
+    if (mismatch == null) {
+      return null;
+    }
+    final active = _vault;
+    if (active == null || !active.isOpen) {
+      return mismatch;
+    }
+    final matcher = active.rulesMatcher;
+    if (matcher.isIgnored(mismatch.currentOsRelPath, isDirectory: false) ||
+        matcher.isIgnored(mismatch.currentFolderOsRelPath, isDirectory: true) ||
+        matcher.isIgnored(mismatch.suggestedOsRelPath, isDirectory: false)) {
+      return null;
+    }
+    return mismatch;
+  }
+
   void _upsertFileChange({
     required String fileId,
     required ExternalChangeKind kind,
@@ -1867,18 +1886,19 @@ class BlinkExternalChangesController extends ChangeNotifier {
     ExternalMoveLinkNotice? moveLinkNotice,
     ExternalFolderNoteMismatch? folderNoteMismatch,
   }) {
-    final derivedMismatch =
-        folderNoteMismatch ??
-        (kind == ExternalChangeKind.moved && previousOsRelPath != null
-            ? detectExternalFolderNoteMismatch(
-                ScannedFileMove(
-                  fileId: fileId,
-                  fromOsRelPath: previousOsRelPath,
-                  toOsRelPath: osRelPath,
-                ),
-                caseInsensitive: _vault?.config.caseInsensitive,
-              )
-            : null);
+    final derivedMismatch = _filterIgnoredMismatch(
+      folderNoteMismatch ??
+          (kind == ExternalChangeKind.moved && previousOsRelPath != null
+              ? detectExternalFolderNoteMismatch(
+                  ScannedFileMove(
+                    fileId: fileId,
+                    fromOsRelPath: previousOsRelPath,
+                    toOsRelPath: osRelPath,
+                  ),
+                  caseInsensitive: _vault?.config.caseInsensitive,
+                )
+              : null),
+    );
 
     final existingIdx = _fileChanges.indexWhere((c) => c.fileId == fileId);
     if (existingIdx >= 0) {
@@ -1924,18 +1944,19 @@ class BlinkExternalChangesController extends ChangeNotifier {
       if (existing.kind == ExternalChangeKind.moved &&
           kind == ExternalChangeKind.moved) {
         final effectivePrev = existing.previousOsRelPath ?? previousOsRelPath;
-        final updatedMismatch =
-            derivedMismatch ??
-            (effectivePrev != null
-                ? detectExternalFolderNoteMismatch(
-                    ScannedFileMove(
-                      fileId: fileId,
-                      fromOsRelPath: effectivePrev,
-                      toOsRelPath: osRelPath,
-                    ),
-                    caseInsensitive: _vault?.config.caseInsensitive,
-                  )
-                : null);
+        final updatedMismatch = _filterIgnoredMismatch(
+          derivedMismatch ??
+              (effectivePrev != null
+                  ? detectExternalFolderNoteMismatch(
+                      ScannedFileMove(
+                        fileId: fileId,
+                        fromOsRelPath: effectivePrev,
+                        toOsRelPath: osRelPath,
+                      ),
+                      caseInsensitive: _vault?.config.caseInsensitive,
+                    )
+                  : null),
+        );
         _fileChanges[existingIdx] = existing.copyWith(
           osRelPath: osRelPath,
           previousOsRelPath: effectivePrev,
