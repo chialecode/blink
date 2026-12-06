@@ -45,6 +45,8 @@ class OpenFileTab {
     required this.isPrivate,
     this.externalReloadVersion = 0,
     this.externalReloadNotice,
+    this.pendingJumpLineIndex,
+    this.jumpRequestVersion = 0,
   });
 
   final String fileId;
@@ -53,6 +55,14 @@ class OpenFileTab {
   final bool isPrivate;
   final int externalReloadVersion;
   final String? externalReloadNotice;
+
+  /// Optional 0-based Markdown line index requested for jump-to-source
+  /// navigation (matches `DerivedFileTask.lineIndex`).
+  final int? pendingJumpLineIndex;
+
+  /// Monotonic version counter bumped on each explicit jump request so
+  /// re-jumping to an already-open tab or the same line triggers the editor.
+  final int jumpRequestVersion;
 
   String get osRelPath => record.osRelPath;
   String get relPath => record.relPath;
@@ -73,6 +83,9 @@ class OpenFileTab {
     int? externalReloadVersion,
     String? externalReloadNotice,
     bool clearExternalReloadNotice = false,
+    int? pendingJumpLineIndex,
+    bool clearPendingJumpLineIndex = false,
+    int? jumpRequestVersion,
   }) => OpenFileTab(
     fileId: fileId,
     record: record ?? this.record,
@@ -82,6 +95,10 @@ class OpenFileTab {
     externalReloadNotice: clearExternalReloadNotice
         ? null
         : (externalReloadNotice ?? this.externalReloadNotice),
+    pendingJumpLineIndex: clearPendingJumpLineIndex
+        ? null
+        : (pendingJumpLineIndex ?? this.pendingJumpLineIndex),
+    jumpRequestVersion: jumpRequestVersion ?? this.jumpRequestVersion,
   );
 }
 
@@ -807,11 +824,16 @@ class FileWorkspaceController extends ChangeNotifier {
 
   /// Opens [fileId] in the generalized multi-tab bar without duplicating an
   /// already-open tab. Updates `最近打开` (max 8) and highlights in the tree.
+  ///
+  /// When [targetLineIndex] (0-based Markdown line index) is provided, records
+  /// it on the tab and bumps [OpenFileTab.jumpRequestVersion] even if the tab
+  /// is already open so the editor jumps/scrolls to the target line.
   OpenFileTab? openFile(
     String fileId, {
     String? openerId,
     bool activate = true,
     bool revealInTree = true,
+    int? targetLineIndex,
   }) {
     final active = _vault;
     if (active == null || !active.isOpen) {
@@ -822,6 +844,9 @@ class FileWorkspaceController extends ChangeNotifier {
       _emitBanner('找不到对应文件，可能已被移动或删除。', isError: true);
       return null;
     }
+    final clampedLine = targetLineIndex == null
+        ? null
+        : (targetLineIndex < 0 ? 0 : targetLineIndex);
     final isPriv = active.privacy.getPrivacy(record.fileId).isPrivate;
     final existingIdx = _openTabs.indexWhere((t) => t.fileId == record.fileId);
     final OpenFileTab tab;
@@ -835,6 +860,10 @@ class FileWorkspaceController extends ChangeNotifier {
         record: record,
         openerId: resolvedOpener.id,
         isPrivate: isPriv,
+        pendingJumpLineIndex: clampedLine,
+        jumpRequestVersion: clampedLine != null
+            ? existing.jumpRequestVersion + 1
+            : existing.jumpRequestVersion,
       );
       _openTabs[existingIdx] = tab;
     } else {
@@ -847,6 +876,8 @@ class FileWorkspaceController extends ChangeNotifier {
         record: record,
         openerId: resolvedOpener.id,
         isPrivate: isPriv,
+        pendingJumpLineIndex: clampedLine,
+        jumpRequestVersion: clampedLine != null ? 1 : 0,
       );
       _openTabs.add(tab);
     }
@@ -868,6 +899,7 @@ class FileWorkspaceController extends ChangeNotifier {
     String? openerId,
     bool activate = true,
     bool revealInTree = true,
+    int? targetLineIndex,
   }) async {
     final active = _vault;
     if (active == null || !active.isOpen) {
@@ -910,7 +942,46 @@ class FileWorkspaceController extends ChangeNotifier {
       openerId: openerId,
       activate: activate,
       revealInTree: revealInTree,
+      targetLineIndex: targetLineIndex,
     );
+  }
+
+  /// Reloads an open tab's backing Markdown/text editor content from disk if
+  /// [fileId] is currently open and has no conflicting dirty edits.
+  ///
+  /// Used when in-app mutations outside the editor (such as toggling a task
+  /// checkbox from Tasks or Blinks mode) write to disk while that note is open
+  /// in a tab. Dirty tabs are left untouched so unsaved user edits are never
+  /// silently overwritten.
+  Future<void> reloadOpenTabFromDiskIfOpen(
+    String fileId, {
+    String? notice,
+  }) async {
+    final active = _vault;
+    if (_isDisposed || active == null || !active.isOpen) {
+      return;
+    }
+    final idx = _openTabs.indexWhere((t) => t.fileId == fileId);
+    if (idx < 0) {
+      return;
+    }
+    if (_dirtyTabFileIds.contains(fileId)) {
+      return;
+    }
+    final latest = active.repository.getFile(fileId);
+    if (latest == null || latest.isDeleted) {
+      return;
+    }
+    final isPriv = active.privacy.getPrivacy(latest.fileId).isPrivate;
+    final current = _openTabs[idx];
+    _openTabs[idx] = current.copyWith(
+      record: latest,
+      isPrivate: isPriv,
+      externalReloadVersion: current.externalReloadVersion + 1,
+      externalReloadNotice: notice,
+      clearExternalReloadNotice: notice == null,
+    );
+    _safeNotify();
   }
 
   void switchTabOpener(String fileId, String openerId) {
@@ -1794,6 +1865,7 @@ class FileWorkspaceController extends ChangeNotifier {
         lineIndex: lineIndex,
         status: nextStatus,
       );
+      await reloadOpenTabFromDiskIfOpen(blink.record.fileId);
       await refreshAll();
     } catch (error) {
       _emitBanner('更新待办状态失败：$error', isError: true);
@@ -1827,6 +1899,7 @@ class FileWorkspaceController extends ChangeNotifier {
         lineIndex: task.lineIndex,
         status: status,
       );
+      await reloadOpenTabFromDiskIfOpen(task.fileId);
       await refreshAll();
     } catch (error) {
       _emitBanner('更新待办失败：$error', isError: true);

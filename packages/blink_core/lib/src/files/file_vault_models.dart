@@ -207,6 +207,24 @@ abstract final class FileVaultDiagnosticCodes {
   static const String vaultAlreadyExists = 'vault_already_exists';
   static const String nestedVault = 'vault_nested';
 
+  /// Candidate vault path duplicates an already-registered vault path.
+  static const String vaultPathDuplicate = 'vault_path_duplicate';
+
+  /// Candidate vault path contains or sits inside an already-registered vault.
+  static const String vaultPathOverlap = 'vault_path_overlap';
+
+  /// Candidate vault folder contains an existing nested BLINK vault subfolder.
+  static const String vaultContainsNestedVault = 'vault_contains_nested_vault';
+
+  /// Format 2 vault has not built `.blink/db/blink.db` yet (`INV-11`).
+  static const String vaultIndexNotBuilt = 'vault_index_not_built';
+
+  /// Vault has an incomplete migration/rollback commit in `.blink/migration.json`.
+  static const String vaultMigrationInProgress = 'vault_migration_in_progress';
+
+  /// Target task line moved, changed text, or vanished before toggle (`INV-01`).
+  static const String taskLineChanged = 'task_line_changed';
+
   /// Draft flush found the disk file changed since `base_sha256`.
   static const String draftBaseMismatch = 'draft_base_mismatch';
 

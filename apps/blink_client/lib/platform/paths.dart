@@ -42,6 +42,7 @@ class BlinkPaths {
   const BlinkPaths({
     required Directory dataRoot,
     Directory? defaultVaultDir,
+    Directory? managedVaultsRootDir,
     Directory? vaultDirOverride,
     Directory? cacheDir,
     Directory? noBackupDir,
@@ -51,6 +52,7 @@ class BlinkPaths {
   }) : this._(
          dataRoot,
          defaultVaultDir,
+         managedVaultsRootDir,
          vaultDirOverride,
          cacheDir,
          noBackupDir,
@@ -64,6 +66,7 @@ class BlinkPaths {
   const BlinkPaths._(
     this.dataRoot,
     this._defaultVaultDir,
+    this._managedVaultsRootDir,
     this.vaultDirOverride,
     this._cacheDir,
     this.noBackupDir,
@@ -247,6 +250,7 @@ class BlinkPaths {
     final result = BlinkPaths._(
       resolvedDataRoot,
       resolvedDefaultVaultDir,
+      Directory(_joinPath(resolvedDataRoot.path, 'vaults', sep)),
       vaultOverride,
       null,
       null,
@@ -262,6 +266,10 @@ class BlinkPaths {
     result.assertAllowedPath(
       resolvedDefaultVaultDir.path,
       label: 'defaultVaultDir',
+    );
+    result.assertAllowedPath(
+      result.managedVaultsRootDir.path,
+      label: 'managedVaultsRootDir',
     );
     if (vaultOverride != null) {
       result.assertAllowedPath(vaultOverride.path, label: 'BLINK_VAULT_DIR');
@@ -347,16 +355,27 @@ class BlinkPaths {
           canonicalBase: canonicalBase,
         ),
       );
+      forbiddenRoots.add(
+        _canonicalizePath(
+          _joinPath(trimmedFilesDir, '$oppositeSegment-vaults', '/'),
+          isWindows: false,
+          canonicalBase: canonicalBase,
+        ),
+      );
     }
 
     final Directory resolvedDataRoot;
     final Directory resolvedDefaultVaultDir;
+    final Directory resolvedManagedVaultsRoot;
     final bool isCoRooted;
     final VaultStorageRootLayout storageLayout;
     if (hasExplicitDataDir) {
       resolvedDataRoot = Directory(rawDataOverride);
       resolvedDefaultVaultDir = Directory(
         _joinPath(resolvedDataRoot.path, 'vault', '/'),
+      );
+      resolvedManagedVaultsRoot = Directory(
+        _joinPath(resolvedDataRoot.path, 'vaults', '/'),
       );
       isCoRooted = false;
       storageLayout = VaultStorageRootLayout.format1Root;
@@ -366,6 +385,11 @@ class BlinkPaths {
       );
       resolvedDataRoot = channelRoot;
       resolvedDefaultVaultDir = channelRoot;
+      // Sibling to the co-rooted default vault so secondary Android vaults
+      // remain in app-private storage without nesting inside `<channelRoot>`.
+      resolvedManagedVaultsRoot = Directory(
+        _joinPath(trimmedFilesDir, '$channelSegment-vaults', '/'),
+      );
       isCoRooted = true;
       storageLayout = probeVaultStorageRootLayout(channelRoot);
     }
@@ -383,6 +407,7 @@ class BlinkPaths {
     final result = BlinkPaths._(
       resolvedDataRoot,
       resolvedDefaultVaultDir,
+      resolvedManagedVaultsRoot,
       vaultOverride,
       resolvedCacheDir,
       resolvedNoBackupDir,
@@ -398,6 +423,10 @@ class BlinkPaths {
       resolvedDefaultVaultDir.path,
       label: 'defaultVaultDir',
     );
+    result.assertAllowedPath(
+      result.managedVaultsRootDir.path,
+      label: 'managedVaultsRootDir',
+    );
     if (vaultOverride != null) {
       result.assertAllowedPath(vaultOverride.path, label: 'BLINK_VAULT_DIR');
     }
@@ -409,6 +438,7 @@ class BlinkPaths {
   final Directory dataRoot;
 
   final Directory? _defaultVaultDir;
+  final Directory? _managedVaultsRootDir;
 
   /// Optional explicit vault directory override from `BLINK_VAULT_DIR`.
   final Directory? vaultDirOverride;
@@ -459,6 +489,7 @@ class BlinkPaths {
     return BlinkPaths._(
       dataRoot,
       _defaultVaultDir,
+      _managedVaultsRootDir,
       vaultDirOverride,
       _cacheDir,
       noBackupDir,
@@ -502,6 +533,26 @@ class BlinkPaths {
       _defaultVaultDir ??
       Directory(_joinPath(dataRoot.path, 'vault', Platform.pathSeparator));
 
+  /// Parent directory for app-managed secondary vaults (for example, newly
+  /// created vaults on mobile).
+  ///
+  /// When [isAndroidCoRooted] is `true`, this is placed as a sibling directory
+  /// `<AppFilesDir>/<channelSegment>-vaults` so secondary vaults never nest
+  /// inside the co-rooted default vault (`INV-06`). Otherwise `<dataRoot>/vaults`.
+  Directory get managedVaultsRootDir {
+    final explicit = _managedVaultsRootDir;
+    if (explicit != null) {
+      return explicit;
+    }
+    if (isAndroidCoRooted) {
+      final segment = _basename(dataRoot.path);
+      return Directory(
+        _joinPath(dataRoot.parent.path, '$segment-vaults', _effectiveSep),
+      );
+    }
+    return Directory(_joinPath(dataRoot.path, 'vaults', _effectiveSep));
+  }
+
   /// Active single-folder portable vault directory (`BLINK_VAULT_DIR` override
   /// or [defaultVaultDir]).
   Directory get vaultDir => vaultDirOverride ?? defaultVaultDir;
@@ -517,6 +568,36 @@ class BlinkPaths {
       return Directory(custom);
     }
     return defaultVaultDir;
+  }
+
+  /// Returns `true` when [a] and [b] resolve to the same canonical path under
+  /// this path resolver's platform rules (including Windows case-insensitivity
+  /// and host symlink/junction resolution).
+  bool isSameCanonicalPath(String a, String b) {
+    final win = _isWindowsContext ?? Platform.isWindows;
+    return _canonicalizePath(
+          a,
+          isWindows: win,
+          canonicalBase: _canonicalBaseDir,
+        ) ==
+        _canonicalizePath(b, isWindows: win, canonicalBase: _canonicalBaseDir);
+  }
+
+  /// Returns `true` when [a] and [b] are identical or one is an ancestor of
+  /// the other after canonicalization.
+  bool pathsOverlap(String a, String b) {
+    final win = _isWindowsContext ?? Platform.isWindows;
+    final left = _canonicalizePath(
+      a,
+      isWindows: win,
+      canonicalBase: _canonicalBaseDir,
+    );
+    final right = _canonicalizePath(
+      b,
+      isWindows: win,
+      canonicalBase: _canonicalBaseDir,
+    );
+    return _pathsOverlap(left, right);
   }
 
   /// Returns `true` if [candidatePath] overlaps any protected channel root
@@ -608,6 +689,11 @@ class BlinkPaths {
   /// Android co-rooted format 2 vaults).
   Directory get runDir =>
       Directory(_joinPath(_appLocalStateBaseDir.path, 'run', _effectiveSep));
+
+  /// Application log directory (`<dataRoot>/logs`, or `<dataRoot>/.blink/logs`
+  /// on Android co-rooted format 2 vaults).
+  Directory get logsDir =>
+      Directory(_joinPath(_appLocalStateBaseDir.path, 'logs', _effectiveSep));
 
   /// Clean-exit lifecycle receipt (`<runDir>/lifecycle.json`).
   File get lifecycleFile =>

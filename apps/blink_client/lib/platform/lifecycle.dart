@@ -338,6 +338,86 @@ class DesktopLifecycleController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Atomically updates the persisted multi-vault registry, active/default
+  /// vault IDs, and mirrored legacy [DesktopSettings.customVaultPath] in
+  /// `settings/desktop.json`.
+  ///
+  /// Whenever the active vault points to [BlinkPaths.defaultVaultDir] (by
+  /// canonical path comparison), the mirrored `customVaultPath` is cleared
+  /// (`null`) to preserve backward compatibility with single-vault checks.
+  void updateVaultRegistry({
+    required List<RegisteredVaultEntry> registeredVaults,
+    String? activeVaultId,
+    bool clearActiveVaultId = false,
+    String? defaultVaultId,
+    bool clearDefaultVaultId = false,
+    String? customVaultPath,
+    bool clearCustomVaultPath = false,
+  }) {
+    final immutableVaults = List<RegisteredVaultEntry>.unmodifiable(
+      registeredVaults,
+    );
+    final nextActiveId = clearActiveVaultId
+        ? null
+        : (activeVaultId?.trim().isEmpty ?? true
+              ? _settings.activeVaultId
+              : activeVaultId!.trim());
+    final nextDefaultId = clearDefaultVaultId
+        ? null
+        : (defaultVaultId?.trim().isEmpty ?? true
+              ? _settings.defaultVaultId
+              : defaultVaultId!.trim());
+
+    String? nextCustomPath;
+    if (clearCustomVaultPath) {
+      nextCustomPath = null;
+    } else if (customVaultPath != null) {
+      final trimmed = customVaultPath.trim();
+      nextCustomPath =
+          (trimmed.isEmpty ||
+              paths.isSameCanonicalPath(trimmed, paths.defaultVaultDir.path))
+          ? null
+          : trimmed;
+    } else {
+      RegisteredVaultEntry? activeEntry;
+      if (nextActiveId != null) {
+        for (final entry in immutableVaults) {
+          if (entry.id == nextActiveId) {
+            activeEntry = entry;
+            break;
+          }
+        }
+      }
+      if (activeEntry != null) {
+        nextCustomPath =
+            paths.isSameCanonicalPath(
+              activeEntry.path,
+              paths.defaultVaultDir.path,
+            )
+            ? null
+            : activeEntry.path;
+      } else {
+        nextCustomPath = null;
+      }
+    }
+
+    final updated = _settings.copyWith(
+      registeredVaults: immutableVaults,
+      activeVaultId: nextActiveId,
+      clearActiveVaultId: nextActiveId == null,
+      defaultVaultId: nextDefaultId,
+      clearDefaultVaultId: nextDefaultId == null,
+      customVaultPath: nextCustomPath,
+      clearCustomVaultPath: nextCustomPath == null,
+    );
+    if (updated == _settings) {
+      return;
+    }
+    _settings = updated;
+    settingsStore.saveSync(_settings);
+    notifyListeners();
+  }
+
   /// Persists the preferred default note editor mode (`wysiwyg` or `source`)
   /// atomically to `settings/desktop.json`.
   void updateDefaultNoteEditorMode(NoteEditorMode mode) {

@@ -30,6 +30,16 @@ export 'src/bfm/bfm_engine.dart'
         MirrorLinkResolver;
 export 'src/errors/blink_error.dart'
     show BlinkDiagnostic, BlinkErrorCode, BlinkException;
+export 'src/files/cross_vault_task_service.dart'
+    show
+        CrossVaultTarget,
+        CrossVaultTaskQuery,
+        CrossVaultTaskService,
+        CrossVaultTasksSnapshot,
+        GlobalVaultTask,
+        VaultTaskLoadState,
+        VaultTaskReport,
+        VaultTaskSourceFormat;
 export 'src/files/echo_suppressor.dart'
     show DefaultEchoSuppressor, EchoSuppressor, SelfWriteTicket;
 export 'src/files/file_derivation_engine.dart'
@@ -162,6 +172,14 @@ export 'src/files/path_rules.dart'
         windowsPathBudget,
         windowsReservedNames;
 export 'src/files/trash_store.dart' show DefaultTrashStore, TrashStore;
+export 'src/files/vault_directory_validator.dart'
+    show
+        RegisteredVaultRef,
+        VaultDirectoryValidator,
+        VaultInspectionResult,
+        VaultInspectionStatus,
+        VaultPathOverlapKind,
+        VaultRegistrationValidation;
 export 'src/files/vault_file_index.dart' show VaultFileIndex;
 export 'src/files/vault_file_writer.dart'
     show DefaultVaultFileWriter, VaultFileWriter;

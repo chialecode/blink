@@ -129,6 +129,12 @@ final class VaultJsonProbe {
   final int? schemaVersion;
   final String? error;
 
+  /// Parsed `vault_id` when present as a non-empty string in `vault.json`.
+  String? get vaultId {
+    final raw = json?['vault_id'];
+    return raw is String && raw.isNotEmpty ? raw : null;
+  }
+
   /// A folder is a vault root (for nested-vault detection, `INV-06`) when its
   /// `vault.json` is a JSON object with a parseable `channel` field, whatever
   /// its format.

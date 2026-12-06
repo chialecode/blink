@@ -13,6 +13,7 @@ import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/bfm_preview_view.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/file_tab_bar.dart';
+import 'package:blink_client/ui/global_tasks_view.dart';
 import 'package:blink_client/ui/media_mode_page.dart';
 import 'package:blink_client/ui/quick_note_insert_menu.dart';
 import 'package:blink_client/ui/workspace_meta_docs_panel.dart';
@@ -1872,10 +1873,10 @@ Future<void> _confirmAndPurgeFileTrashItem(
 }
 
 // =============================================================================
-// Format 2 Tasks Mode (`待办`)
+// Format 2 Tasks Mode (`待办`) — Delegated to `global_tasks_view.dart` (`#95`)
 // =============================================================================
 
-/// Format 2 Tasks sidebar (`待办`).
+/// Format 2 Tasks sidebar (`待办`): delegates to [BlinkGlobalTasksSidebar].
 class BlinkFileTasksSidebar extends StatelessWidget {
   const BlinkFileTasksSidebar({
     required this.workspace,
@@ -1892,157 +1893,16 @@ class BlinkFileTasksSidebar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = BlinkColorTokens.of(context);
-    final fileWorkspace = workspace.fileWorkspace;
-
-    return ListenableBuilder(
-      listenable: fileWorkspace,
-      builder: (context, _) {
-        final activeStatus = fileWorkspace.taskStatusFilter;
-        final activePrivacy = fileWorkspace.taskPrivacyFilter;
-
-        Widget row({
-          required Key itemKey,
-          required String label,
-          required IconData icon,
-          required bool selected,
-          required VoidCallback onTap,
-        }) {
-          return InkWell(
-            key: itemKey,
-            borderRadius: BorderRadius.circular(8),
-            onTap: () {
-              onTap();
-              onItemSelected?.call();
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: selected ? tokens.accentSubtle : Colors.transparent,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                children: <Widget>[
-                  Icon(
-                    icon,
-                    size: 16,
-                    color: selected
-                        ? tokens.accentPrimary
-                        : tokens.textSecondary,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      label,
-                      style: BlinkTypography.controlLabel(tokens).copyWith(
-                        color: selected
-                            ? tokens.accentPrimary
-                            : tokens.textPrimary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        }
-
-        return Column(
-          key: const Key('file_tasks_sidebar'),
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Container(
-              height: kBlinkWindowChromeHeaderHeight,
-              decoration: BoxDecoration(
-                border: Border(
-                  bottom: BorderSide(color: tokens.borderHairline, width: 1),
-                ),
-              ),
-              child: BlinkWindowDragArea(
-                enabled: !isDrawer,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: IgnorePointer(
-                          child: Text(
-                            '待办',
-                            style: BlinkTypography.sectionHeading(tokens),
-                          ),
-                        ),
-                      ),
-                      if (!isDrawer && onCollapse != null)
-                        IconButton(
-                          tooltip: '收起侧边栏',
-                          visualDensity: VisualDensity.compact,
-                          onPressed: onCollapse,
-                          icon: Icon(
-                            Icons.keyboard_double_arrow_left_rounded,
-                            size: 18,
-                            color: tokens.textSecondary,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.all(10),
-                children: <Widget>[
-                  row(
-                    itemKey: const Key('file_tasks_filter_all'),
-                    label: '全部待办',
-                    icon: Icons.checklist_rounded,
-                    selected: activeStatus == null && activePrivacy == null,
-                    onTap: () {
-                      fileWorkspace.setTaskStatusFilter(null);
-                      fileWorkspace.setTaskPrivacyFilter(null);
-                    },
-                  ),
-                  row(
-                    itemKey: const Key('file_tasks_filter_open'),
-                    label: '进行中',
-                    icon: Icons.radio_button_unchecked_rounded,
-                    selected: activeStatus == TaskStatus.open,
-                    onTap: () {
-                      fileWorkspace.setTaskStatusFilter(TaskStatus.open);
-                      fileWorkspace.setTaskPrivacyFilter(null);
-                    },
-                  ),
-                  row(
-                    itemKey: const Key('file_tasks_filter_done'),
-                    label: '已完成',
-                    icon: Icons.check_circle_outline_rounded,
-                    selected: activeStatus == TaskStatus.done,
-                    onTap: () {
-                      fileWorkspace.setTaskStatusFilter(TaskStatus.done);
-                      fileWorkspace.setTaskPrivacyFilter(null);
-                    },
-                  ),
-                  row(
-                    itemKey: const Key('file_tasks_filter_private'),
-                    label: '私密待办',
-                    icon: Icons.lock_outline_rounded,
-                    selected: activePrivacy == PrivacyLevel.private,
-                    onTap: () {
-                      fileWorkspace.setTaskStatusFilter(null);
-                      fileWorkspace.setTaskPrivacyFilter(PrivacyLevel.private);
-                    },
-                  ),
-                ],
-              ),
-            ),
-          ],
-        );
-      },
+    return BlinkGlobalTasksSidebar(
+      workspace: workspace,
+      isDrawer: isDrawer,
+      onItemSelected: onItemSelected,
+      onCollapse: onCollapse,
     );
   }
 }
 
-/// Format 2 Tasks main list (`待办`), backed by `DerivedFileTask`.
+/// Format 2 Tasks main list (`待办`): delegates to [BlinkGlobalTasksPage].
 class BlinkFileTasksPage extends StatelessWidget {
   const BlinkFileTasksPage({
     required this.workspace,
@@ -2061,240 +1921,12 @@ class BlinkFileTasksPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = BlinkColorTokens.of(context);
-    final fileWorkspace = workspace.fileWorkspace;
-    final trailingInset = BlinkWindowChromeScope.trailingInsetOf(context);
-
-    return ListenableBuilder(
-      listenable: fileWorkspace,
-      builder: (context, _) {
-        final tasks = fileWorkspace.allTasks;
-        return ColoredBox(
-          key: const Key('file_tasks_page'),
-          color: tokens.canvas,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Container(
-                height: kBlinkWindowChromeHeaderHeight,
-                decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(color: tokens.borderHairline, width: 1),
-                  ),
-                ),
-                child: BlinkWindowDragArea(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      left: 16,
-                      right: trailingInset > 0 ? trailingInset : 12,
-                    ),
-                    child: Row(
-                      children: <Widget>[
-                        if (showExpandSidebarButton &&
-                            onExpandSidebar != null) ...<Widget>[
-                          IconButton(
-                            tooltip: '展开侧边栏',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: onExpandSidebar,
-                            icon: Icon(
-                              Icons.menu_open_rounded,
-                              size: 18,
-                              color: tokens.textSecondary,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                        ] else if (onOpenDrawer != null) ...<Widget>[
-                          IconButton(
-                            tooltip: '菜单',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: onOpenDrawer,
-                            icon: Icon(
-                              Icons.menu_rounded,
-                              size: 18,
-                              color: tokens.textSecondary,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        Expanded(
-                          child: IgnorePointer(
-                            child: Text(
-                              '待办 (${tasks.length})',
-                              style: BlinkTypography.heroHeading(tokens),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              Expanded(
-                child: tasks.isEmpty
-                    ? Center(
-                        child: Text(
-                          '在任意小记或笔记中写下 - [ ] 即可自动汇集到这里',
-                          style: BlinkTypography.body(
-                            tokens,
-                            color: tokens.textMuted,
-                          ),
-                        ),
-                      )
-                    : ListView.separated(
-                        padding: const EdgeInsets.all(20),
-                        itemCount: tasks.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 8),
-                        itemBuilder: (context, index) {
-                          final task = tasks[index];
-                          final isDone = task.status == TaskStatus.done;
-                          return Center(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 740),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 10,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: tokens.sidebar,
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(
-                                    color: tokens.borderHairline,
-                                    width: 1,
-                                  ),
-                                ),
-                                child: Row(
-                                  children: <Widget>[
-                                    InkWell(
-                                      key: Key(
-                                        'file_task_toggle_${task.fileId}_${task.lineIndex}',
-                                      ),
-                                      borderRadius: BorderRadius.circular(4),
-                                      onTap: () => unawaited(
-                                        fileWorkspace.updateTaskStatus(
-                                          task,
-                                          isDone
-                                              ? TaskStatus.open
-                                              : TaskStatus.done,
-                                        ),
-                                      ),
-                                      child: Icon(
-                                        isDone
-                                            ? Icons.check_box_rounded
-                                            : Icons
-                                                  .check_box_outline_blank_rounded,
-                                        size: 19,
-                                        color: isDone
-                                            ? tokens.statusOk
-                                            : tokens.accentPrimary,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 10),
-                                    Expanded(
-                                      child: InkWell(
-                                        onTap: () {
-                                          fileWorkspace.openFile(
-                                            task.fileId,
-                                            activate: true,
-                                            revealInTree: true,
-                                          );
-                                          workspace.setDestination(
-                                            BlinkNavDestination.explorer,
-                                          );
-                                        },
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: <Widget>[
-                                            Text(
-                                              task.title,
-                                              style:
-                                                  BlinkTypography.body(
-                                                    tokens,
-                                                    color: isDone
-                                                        ? tokens.textMuted
-                                                        : tokens.textPrimary,
-                                                  ).copyWith(
-                                                    decoration: isDone
-                                                        ? TextDecoration
-                                                              .lineThrough
-                                                        : null,
-                                                  ),
-                                            ),
-                                            const SizedBox(height: 2),
-                                            Text(
-                                              task.relPath,
-                                              style: BlinkTypography.metaLabel(
-                                                tokens,
-                                                color: tokens.textMuted,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                    if (task.isPrivate) ...<Widget>[
-                                      Icon(
-                                        Icons.lock_rounded,
-                                        size: 13,
-                                        color: tokens.privacyPrivate,
-                                      ),
-                                      const SizedBox(width: 4),
-                                    ],
-                                    PopupMenuButton<String>(
-                                      key: Key(
-                                        'file_task_more_${task.fileId}_${task.lineIndex}',
-                                      ),
-                                      tooltip: '更多操作',
-                                      padding: EdgeInsets.zero,
-                                      color: tokens.canvas,
-                                      surfaceTintColor: Colors.transparent,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(10),
-                                        side: BorderSide(
-                                          color: tokens.borderHairline,
-                                          width: 1,
-                                        ),
-                                      ),
-                                      style: IconButton.styleFrom(
-                                        minimumSize: const Size(26, 26),
-                                        fixedSize: const Size(26, 26),
-                                      ),
-                                      icon: Icon(
-                                        Icons.more_horiz_rounded,
-                                        size: 16,
-                                        color: tokens.textMuted,
-                                      ),
-                                      onSelected: (action) {
-                                        if (action == 'reveal_tree') {
-                                          workspace.revealFileInExplorerTree(
-                                            task.osRelPath,
-                                          );
-                                        }
-                                      },
-                                      itemBuilder: (_) =>
-                                          const <PopupMenuEntry<String>>[
-                                            PopupMenuItem<String>(
-                                              key: Key(
-                                                'mode_menu_reveal_in_tree',
-                                              ),
-                                              value: 'reveal_tree',
-                                              child: Text('在文件树中显示'),
-                                            ),
-                                          ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-              ),
-            ],
-          ),
-        );
-      },
+    return BlinkGlobalTasksPage(
+      workspace: workspace,
+      isMobile: isMobile,
+      onOpenDrawer: onOpenDrawer,
+      onExpandSidebar: onExpandSidebar,
+      showExpandSidebarButton: showExpandSidebarButton,
     );
   }
 }

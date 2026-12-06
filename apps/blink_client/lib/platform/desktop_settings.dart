@@ -81,6 +81,134 @@ enum NoteEditorMode {
   }
 }
 
+/// A registered portable vault entry stored in `<settingsDir>/desktop.json`.
+///
+/// Only non-secret registry metadata (path, display name, cached `vault_id`)
+/// lives here (`INV-08`).
+class RegisteredVaultEntry {
+  const RegisteredVaultEntry({
+    required this.id,
+    required this.path,
+    required this.displayName,
+    this.vaultId,
+    required this.createdAtUtc,
+  });
+
+  /// Stable local registry entry identifier.
+  final String id;
+
+  /// Filesystem path to the portable vault root directory.
+  final String path;
+
+  /// User-facing display name shown in vault switchers and global tasks.
+  final String displayName;
+
+  /// Cached `vault_id` last observed from the folder's `vault.json`, if known.
+  final String? vaultId;
+
+  /// UTC timestamp when this entry was registered.
+  final DateTime createdAtUtc;
+
+  RegisteredVaultEntry copyWith({
+    String? id,
+    String? path,
+    String? displayName,
+    String? vaultId,
+    bool clearVaultId = false,
+    DateTime? createdAtUtc,
+  }) {
+    return RegisteredVaultEntry(
+      id: id ?? this.id,
+      path: path ?? this.path,
+      displayName: displayName ?? this.displayName,
+      vaultId: clearVaultId ? null : (vaultId ?? this.vaultId),
+      createdAtUtc: createdAtUtc ?? this.createdAtUtc,
+    );
+  }
+
+  Map<String, Object?> toJson() {
+    final trimmedVaultId = vaultId?.trim();
+    return <String, Object?>{
+      'id': id.trim(),
+      'path': path.trim(),
+      'displayName': displayName.trim(),
+      if (trimmedVaultId != null && trimmedVaultId.isNotEmpty)
+        'vaultId': trimmedVaultId,
+      'createdAtUtc': createdAtUtc.toUtc().toIso8601String(),
+    };
+  }
+
+  /// Parses [raw] strictly; returns `null` if any required field is missing or
+  /// malformed so callers can preserve corrupt `desktop.json` (`INV-07`).
+  static RegisteredVaultEntry? tryFromJson(Object? raw) {
+    if (raw is! Map) {
+      return null;
+    }
+    final rawId = raw['id'];
+    final rawPath = raw['path'];
+    final rawDisplayName = raw['displayName'];
+    final rawCreatedAt = raw['createdAtUtc'];
+    if (rawId is! String ||
+        rawPath is! String ||
+        rawDisplayName is! String ||
+        rawCreatedAt is! String) {
+      return null;
+    }
+    final id = rawId.trim();
+    final path = rawPath.trim();
+    final displayName = rawDisplayName.trim();
+    final createdAt = DateTime.tryParse(rawCreatedAt)?.toUtc();
+    if (id.isEmpty ||
+        path.isEmpty ||
+        displayName.isEmpty ||
+        createdAt == null) {
+      return null;
+    }
+    String? vaultId;
+    if (raw.containsKey('vaultId') && raw['vaultId'] != null) {
+      final rawVaultId = raw['vaultId'];
+      if (rawVaultId is! String) {
+        return null;
+      }
+      final trimmed = rawVaultId.trim();
+      vaultId = trimmed.isEmpty ? null : trimmed;
+    }
+    return RegisteredVaultEntry(
+      id: id,
+      path: path,
+      displayName: displayName,
+      vaultId: vaultId,
+      createdAtUtc: createdAt,
+    );
+  }
+
+  /// Parses [json] or throws [FormatException] when malformed.
+  factory RegisteredVaultEntry.fromJson(Map<String, Object?> json) {
+    final parsed = tryFromJson(json);
+    if (parsed == null) {
+      throw const FormatException('Invalid RegisteredVaultEntry JSON payload.');
+    }
+    return parsed;
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) {
+      return true;
+    }
+    return other is RegisteredVaultEntry &&
+        other.id == id &&
+        other.path == path &&
+        other.displayName == displayName &&
+        other.vaultId == vaultId &&
+        other.createdAtUtc.toUtc() == createdAtUtc.toUtc();
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(id, path, displayName, vaultId, createdAtUtc.toUtc());
+}
+
 /// Persisted desktop shell settings stored at `<dataRoot>/settings/desktop.json`.
 class DesktopSettings {
   const DesktopSettings({
@@ -90,6 +218,9 @@ class DesktopSettings {
     this.windowMaximized,
     this.surfaceMode,
     this.customVaultPath,
+    this.registeredVaults = const <RegisteredVaultEntry>[],
+    this.activeVaultId,
+    this.defaultVaultId,
     this.defaultNoteEditorMode = NoteEditorMode.wysiwyg,
     this.blinksFolder = '小记',
     this.defaultNotesFolder = '笔记',
@@ -111,6 +242,38 @@ class DesktopSettings {
   /// Optional custom `<BLINK_VAULT_DIR>` path (`null` uses the channel's
   /// default portable vault directory under Documents or the active sandbox).
   final String? customVaultPath;
+
+  /// User-registered data folders (portable vaults) available for quick
+  /// switching and cross-vault global tasks (`INV-08`: metadata only).
+  final List<RegisteredVaultEntry> registeredVaults;
+
+  /// Registry entry ID (`RegisteredVaultEntry.id`) currently selected active.
+  final String? activeVaultId;
+
+  /// Registry entry ID (`RegisteredVaultEntry.id`) marked as default vault.
+  final String? defaultVaultId;
+
+  /// Finds a registered vault entry by its local registry [id], or `null`.
+  RegisteredVaultEntry? findRegisteredVaultById(String? id) {
+    final target = id?.trim();
+    if (target == null || target.isEmpty) {
+      return null;
+    }
+    for (final entry in registeredVaults) {
+      if (entry.id == target) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  /// Currently active registered vault entry, if [activeVaultId] resolves.
+  RegisteredVaultEntry? get activeRegisteredVault =>
+      findRegisteredVaultById(activeVaultId);
+
+  /// Default registered vault entry, if [defaultVaultId] resolves.
+  RegisteredVaultEntry? get defaultRegisteredVault =>
+      findRegisteredVaultById(defaultVaultId);
 
   /// Preferred default editor mode for long-form notes (`wysiwyg` or `source`).
   final NoteEditorMode defaultNoteEditorMode;
@@ -207,6 +370,11 @@ class DesktopSettings {
     bool clearSurfaceMode = false,
     String? customVaultPath,
     bool clearCustomVaultPath = false,
+    List<RegisteredVaultEntry>? registeredVaults,
+    String? activeVaultId,
+    bool clearActiveVaultId = false,
+    String? defaultVaultId,
+    bool clearDefaultVaultId = false,
     NoteEditorMode? defaultNoteEditorMode,
     String? blinksFolder,
     String? defaultNotesFolder,
@@ -225,6 +393,15 @@ class DesktopSettings {
       customVaultPath: clearCustomVaultPath
           ? null
           : (customVaultPath ?? this.customVaultPath),
+      registeredVaults: registeredVaults != null
+          ? List<RegisteredVaultEntry>.unmodifiable(registeredVaults)
+          : this.registeredVaults,
+      activeVaultId: clearActiveVaultId
+          ? null
+          : (activeVaultId ?? this.activeVaultId),
+      defaultVaultId: clearDefaultVaultId
+          ? null
+          : (defaultVaultId ?? this.defaultVaultId),
       defaultNoteEditorMode:
           defaultNoteEditorMode ?? this.defaultNoteEditorMode,
       blinksFolder: blinksFolder ?? this.blinksFolder,
@@ -247,6 +424,14 @@ class DesktopSettings {
       if (surfaceMode != null) 'surfaceMode': surfaceMode!.wireValue,
       if (customVaultPath != null && customVaultPath!.trim().isNotEmpty)
         'customVaultPath': customVaultPath!.trim(),
+      if (registeredVaults.isNotEmpty)
+        'registeredVaults': registeredVaults
+            .map((entry) => entry.toJson())
+            .toList(growable: false),
+      if (activeVaultId != null && activeVaultId!.trim().isNotEmpty)
+        'activeVaultId': activeVaultId!.trim(),
+      if (defaultVaultId != null && defaultVaultId!.trim().isNotEmpty)
+        'defaultVaultId': defaultVaultId!.trim(),
       'defaultNoteEditorMode': defaultNoteEditorMode.wireValue,
       'blinksFolder': blinksFolder,
       'defaultNotesFolder': defaultNotesFolder,
@@ -340,6 +525,45 @@ class DesktopSettings {
       }
       final trimmed = raw.trim();
       customVaultPath = trimmed.isEmpty ? null : trimmed;
+    }
+
+    var registeredVaults = const <RegisteredVaultEntry>[];
+    if (json.containsKey('registeredVaults') &&
+        json['registeredVaults'] != null) {
+      final rawList = json['registeredVaults'];
+      if (rawList is! List) {
+        return null;
+      }
+      final parsed = <RegisteredVaultEntry>[];
+      final seenIds = <String>{};
+      for (final item in rawList) {
+        final entry = RegisteredVaultEntry.tryFromJson(item);
+        if (entry == null || !seenIds.add(entry.id)) {
+          return null;
+        }
+        parsed.add(entry);
+      }
+      registeredVaults = List<RegisteredVaultEntry>.unmodifiable(parsed);
+    }
+
+    String? activeVaultId;
+    if (json.containsKey('activeVaultId') && json['activeVaultId'] != null) {
+      final raw = json['activeVaultId'];
+      if (raw is! String) {
+        return null;
+      }
+      final trimmed = raw.trim();
+      activeVaultId = trimmed.isEmpty ? null : trimmed;
+    }
+
+    String? defaultVaultId;
+    if (json.containsKey('defaultVaultId') && json['defaultVaultId'] != null) {
+      final raw = json['defaultVaultId'];
+      if (raw is! String) {
+        return null;
+      }
+      final trimmed = raw.trim();
+      defaultVaultId = trimmed.isEmpty ? null : trimmed;
     }
 
     NoteEditorMode defaultNoteEditorMode = NoteEditorMode.wysiwyg;
@@ -437,6 +661,9 @@ class DesktopSettings {
       windowMaximized: maximized,
       surfaceMode: surfaceMode,
       customVaultPath: customVaultPath,
+      registeredVaults: registeredVaults,
+      activeVaultId: activeVaultId,
+      defaultVaultId: defaultVaultId,
       defaultNoteEditorMode: defaultNoteEditorMode,
       blinksFolder: blinksFolder,
       defaultNotesFolder: defaultNotesFolder,
@@ -446,6 +673,24 @@ class DesktopSettings {
       showHiddenFiles: showHiddenFiles,
       showFolderNotesInTree: showFolderNotesInTree,
     );
+  }
+
+  static bool _vaultListsEqual(
+    List<RegisteredVaultEntry> a,
+    List<RegisteredVaultEntry> b,
+  ) {
+    if (identical(a, b)) {
+      return true;
+    }
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   @override
@@ -460,6 +705,9 @@ class DesktopSettings {
         other.windowMaximized == windowMaximized &&
         other.surfaceMode == surfaceMode &&
         other.customVaultPath == customVaultPath &&
+        _vaultListsEqual(other.registeredVaults, registeredVaults) &&
+        other.activeVaultId == activeVaultId &&
+        other.defaultVaultId == defaultVaultId &&
         other.defaultNoteEditorMode == defaultNoteEditorMode &&
         other.blinksFolder == blinksFolder &&
         other.defaultNotesFolder == defaultNotesFolder &&
@@ -478,6 +726,9 @@ class DesktopSettings {
     windowMaximized,
     surfaceMode,
     customVaultPath,
+    Object.hashAll(registeredVaults),
+    activeVaultId,
+    defaultVaultId,
     defaultNoteEditorMode,
     blinksFolder,
     defaultNotesFolder,
