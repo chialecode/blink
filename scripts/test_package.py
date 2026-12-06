@@ -1510,6 +1510,28 @@ class LicenseComplianceTests(unittest.TestCase):
                 "`--cli` packaging must call stage_license_files() to bundle LICENSE and THIRD-PARTY-NOTICES.txt",
             )
 
+    def test_invalidate_windows_cmake_version_cache_preserves_cmake_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="blink-cmake-cache-") as tmp:
+            client_dir = Path(tmp)
+            win_x64 = client_dir / "build" / "windows" / "x64"
+            runner_dir = win_x64 / "runner"
+            release_dir = runner_dir / "Release"
+            release_dir.mkdir(parents=True)
+
+            cmake_cache = win_x64 / "CMakeCache.txt"
+            version_h = runner_dir / "blink_version.h"
+            runner_res = runner_dir / "Runner.res"
+            exe = release_dir / "blink_client.exe"
+            for f in (cmake_cache, version_h, runner_res, exe):
+                f.write_text("stub\n", encoding="utf-8", newline="\n")
+
+            package.invalidate_windows_cmake_version_cache(client_dir)
+
+            self.assertTrue(cmake_cache.is_file(), "CMakeCache.txt should be preserved across builds")
+            self.assertFalse(version_h.exists())
+            self.assertFalse(runner_res.exists())
+            self.assertFalse(exe.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

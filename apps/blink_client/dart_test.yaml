@@ -1,0 +1,8 @@
+# Test tag definitions for selective local/CI runs (`flutter test -t <tag>` / `-x <tag>`).
+tags:
+  unit:
+  widget:
+  migration:
+  sync_loopback:
+  slow:
+  windows:

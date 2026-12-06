@@ -17,6 +17,9 @@ import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/ui/bfm_preview_view.dart';
 import 'package:blink_client/ui/markdown_editor.dart';
+
+import 'test_helpers.dart';
+
 import 'package:blink_client/ui/notes_page.dart';
 
 class _NoopWindowAdapter implements DesktopWindowAdapter {
@@ -77,15 +80,11 @@ class _FakeFilePicker implements BlinkFilePicker {
   }) async => null;
 }
 
-Future<void> _drainIo(WidgetTester tester, {int rounds = 15}) async {
-  for (var i = 0; i < rounds; i++) {
-    await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
-}
+Future<void> _drainIo(
+  WidgetTester tester, {
+  bool Function()? until,
+  Duration timeout = const Duration(seconds: 5),
+}) => drainRealIo(tester, until: until, timeout: timeout);
 
 void main() {
   group('WysiwygDocument lossless model & helpers', () {
@@ -861,7 +860,10 @@ void main() {
           selection: TextSelection.collapsed(offset: 7),
           composing: TextRange.empty,
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_autocomplete_overlay')),
+        );
         expect(
           find.byKey(const Key('note_autocomplete_overlay')),
           findsOneWidget,
@@ -928,7 +930,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('彻底删除这篇笔记？'), findsOneWidget);
         await tester.tap(find.byKey(const Key('trash_purge_cancel')));
-        await _drainIo(tester);
+        await tester.pumpAndSettle();
         final stillTrashed = await tester.runAsync(
           () =>
               fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
@@ -944,7 +946,10 @@ void main() {
 
         // Tapping restore restores the entry in the vault.
         await tester.tap(find.byKey(const Key('note_trash_restore_button')));
-        await _drainIo(tester);
+        await pumpUntilAsync(tester, () async {
+          final entry = await fixture.vault.raw.getEntryById(created.id);
+          return entry != null && !entry.isDeleted;
+        });
         final restored = await tester.runAsync(
           () => fixture.vault.raw.getEntryById(created.id),
         );
@@ -983,7 +988,15 @@ void main() {
       await tester.tap(find.byKey(const Key('note_trash_purge_button')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('trash_purge_confirm')));
-      await _drainIo(tester);
+      await pumpUntilAsync(
+        tester,
+        () async =>
+            (await fixture.vault.raw.getEntryById(
+              created.id,
+              includeDeleted: true,
+            )) ==
+            null,
+      );
 
       final purged = await tester.runAsync(
         () => fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
@@ -1070,7 +1083,10 @@ void main() {
         await tester.tap(find.byType(TextField));
         await tester.pump();
         await tester.enterText(find.byType(TextField), '/insight');
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_autocomplete_candidate_0')),
+        );
         expect(
           find.byKey(const Key('note_autocomplete_candidate_0')),
           findsOneWidget,
@@ -1100,7 +1116,10 @@ void main() {
         await tester.tap(find.byKey(const Key('wysiwyg_block_0')));
         await tester.pumpAndSettle();
         await tester.enterText(find.byType(TextField), '/fold');
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_autocomplete_candidate_0')),
+        );
         expect(
           find.byKey(const Key('note_autocomplete_candidate_0')),
           findsOneWidget,
@@ -1235,7 +1254,12 @@ void main() {
 
         // Toggle 私密 OFF -> strips `#private`, persists `isPrivate: false`, migrates FTS & tasks!
         await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
-        await _drainIo(tester);
+        await pumpUntilAsync(tester, () async {
+          final e = await fixture.vault.raw.getEntryById(note.id);
+          return e != null &&
+              !e.isPrivate &&
+              fixture.workspace.privateNoteCount == 0;
+        });
 
         final afterCancel = (await tester.runAsync(
           () => fixture.vault.raw.getEntryById(note.id),
@@ -1262,7 +1286,12 @@ void main() {
 
         // Toggle 私密 back ON (lock only, no `#private` token), then back OFF cleanly!
         await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
-        await _drainIo(tester);
+        await pumpUntilAsync(tester, () async {
+          final e = await fixture.vault.raw.getEntryById(note.id);
+          return e != null &&
+              e.isPrivate &&
+              fixture.workspace.privateNoteCount == 1;
+        });
         expect(
           (await tester.runAsync(
             () => fixture.vault.raw.getEntryById(note.id),
@@ -1272,7 +1301,12 @@ void main() {
         expect(fixture.workspace.privateNoteCount, 1);
 
         await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
-        await _drainIo(tester);
+        await pumpUntilAsync(tester, () async {
+          final e = await fixture.vault.raw.getEntryById(note.id);
+          return e != null &&
+              !e.isPrivate &&
+              fixture.workspace.privateNoteCount == 0;
+        });
         expect(
           (await tester.runAsync(
             () => fixture.vault.raw.getEntryById(note.id),

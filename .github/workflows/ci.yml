@@ -25,25 +25,66 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
+      - name: Detect change scope
+        id: scope
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python -B scripts/check.py --ci-scope
+
+      - name: Run docs-only quality gate
+        if: steps.scope.outputs.docs_only == 'true'
+        run: python -B scripts/check.py --ci --docs-only
+
       - name: Install native build packages for desktop plugins
+        if: steps.scope.outputs.docs_only != 'true'
         # The tray/window plugin compiles native code in its build hook and
         # needs the GTK 3, X11 and Xi headers on Linux.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends pkg-config libgtk-3-dev libx11-dev libxi-dev
 
+      - name: Cache pinned Linux Flutter SDK
+        id: flutter-cache
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/flutter
+          key: flutter-linux-${{ hashFiles('.flutter-version', 'scripts/flutter-checksums.json') }}
+
       - name: Download and verify pinned Flutter SDK
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
-          python -B scripts/check.py --install-linux-flutter "${RUNNER_TEMP}"
+          if [ "${{ steps.flutter-cache.outputs.cache-hit }}" != "true" ] || [ ! -x "${RUNNER_TEMP}/flutter/bin/flutter" ]; then
+            python -B scripts/check.py --install-linux-flutter "${RUNNER_TEMP}"
+          fi
           echo "${RUNNER_TEMP}/flutter/bin" >> "${GITHUB_PATH}"
 
+      - name: Cache pub dependencies
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pub-cache
+          key: pub-linux-${{ hashFiles('.flutter-version', 'pubspec.lock') }}
+          restore-keys: pub-linux-
+
+      - name: Cache native build hooks
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .dart_tool/hooks_runner
+          key: hooks-linux-${{ hashFiles('.flutter-version', 'pubspec.lock') }}
+          restore-keys: hooks-linux-
+
       - name: Configure Flutter and fetch dependencies
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           flutter --suppress-analytics --disable-analytics
           flutter --suppress-analytics config --no-cli-animations
@@ -51,4 +92,7 @@ jobs:
           (cd apps/blink_client && flutter --suppress-analytics pub get)
 
       - name: Run repository quality gate
+        if: steps.scope.outputs.docs_only != 'true'
+        env:
+          BLINK_SKIP_REAL_TOOLCHAIN_TESTS: ${{ steps.scope.outputs.scripts_changed == 'true' && '0' || '1' }}
         run: python -B scripts/check.py --ci

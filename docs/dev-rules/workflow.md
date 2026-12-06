@@ -30,9 +30,9 @@
 
 1. **开工**：`git status --short --branch`；从最新 `main` 切分支 `<type>/<issue号>-<简短描述>`（`feat`、`fix`、`chore`、`docs`、`refactor`、`test`、`ci`、`build`、`perf`）。跨模块或改公共契约（`packages/blink_core` 共享契约、同步与 MCP 协议、文档块 AST、数据库与同步结构）的改动，先在 issue 里写清方案再动手。
 2. **实现**：完整实现正常流程与关键失败恢复路径，严守原文层只读与 `#private` 零云端出境，同步更新受影响的文档正本。
-3. **验证**：跑[快速门禁](engineering.md#gates)；发布前以及改到打包、安装、更新、签名或发布链路时跑完整门禁。
+3. **验证**：日常编码与推送前跑[快速门禁](engineering.md#gates)（支持 `python -B scripts/check.py --quick --changed` 按变更收敛范围，且文档卫生与 `#private`/净化 P0 哨兵始终必跑）；发布前以及改到打包、安装、更新、签名或发布链路时跑完整门禁。
 4. **提交**：Conventional Commits（`feat: …`、`fix(tray): …`），每个提交 `git commit -s`。一个 PR 只做一件事；PR 合并时 squash 成一个提交，分支里提交几次都可以。
-5. **PR**：push 后建 PR，按模板写关联 issue、做了什么、验证（命令 / 结果 / 未运行项）、风险。碰了高风险清单就加 `risk:high` 标签。
+5. **PR**：push 后建 PR，按模板写关联 issue、做了什么、验证（命令 / 结果 / 未运行项）、风险。PR 正文中的验证项统一使用普通列表 `- `，**不使用 `- [ ]` 任务清单**（CI 状态由 GitHub Checks 原生跟踪；若历史上已存在显式任务清单项，收尾前用 `gh pr edit` 对齐）。碰了高风险清单就加 `risk:high` 标签。
 6. **审查**：CI `repository-quality` 通过后，由干净上下文的审查者（新开的子代理，或交给另一个 Agent）按 [REVIEW](../../REVIEW.md) 审查完整改动；作者不能自己审自己。阻塞项修完再审。
 7. **PR 审核前预装与合并**：低风险 PR 由 Agent 在 CI 与独立审查通过后用 `gh pr merge <号> --squash --match-head-commit <头提交>` 合并；凡需用户审核或实机测试的 PR（包括 `risk:high` 与界面/行为改动），在请用户审核前先从 PR 分支运行 `python -B scripts/package.py --install` 更新本机开发版，并在 PR 正文或评论记录回执，保持 PR 打开待用户测试通过后再合并。不轮询长挂命令（如 `gh pr checks --watch`）。
 8. **合并后**：本地 `git switch main && git pull --ff-only`，运行[开发版自动安装](engineering.md#dev-install)保持本机与 `main` 同步；在 issue 或对话里报告结果与一个首选下一步。

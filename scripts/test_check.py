@@ -540,6 +540,8 @@ class RealToolchainNegativeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        if os.environ.get("BLINK_SKIP_REAL_TOOLCHAIN_TESTS") == "1":
+            raise unittest.SkipTest("skipped via BLINK_SKIP_REAL_TOOLCHAIN_TESTS=1")
         cls.flutter_bin = check.find_tool("flutter")
         cls.dart_bin = check.find_tool("dart")
         if not cls.flutter_bin or not cls.dart_bin:
@@ -670,6 +672,315 @@ class RealToolchainNegativeTests(unittest.TestCase):
         res = check.check_flutter_version_step(self.root, check.default_runner, check.find_tool)
         self.assertEqual(res.status, "failed")
         self.assertIn("0.0.0-mismatch", res.detail)
+
+
+class ChangeScopeAndTieringTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="blink-scope-")
+        self.root = Path(self._tmp.name) / "repo"
+        (self.root / "scripts").mkdir(parents=True)
+        (self.root / "apps" / "blink_client").mkdir(parents=True)
+        (self.root / ".flutter-version").write_text("3.50.0\n", encoding="utf-8", newline="\n")
+        for script_name in ("check_docs.py", "deps.py", "package.py", "test_sample.py"):
+            (self.root / "scripts" / script_name).write_text("# stub\n", encoding="utf-8", newline="\n")
+        for pkg in ("blink_sanitizer", "blink_core", "blink_cli"):
+            pkg_dir = self.root / "packages" / pkg
+            (pkg_dir / "lib").mkdir(parents=True)
+            (pkg_dir / "pubspec.yaml").write_text(f"name: {pkg}\n", encoding="utf-8", newline="\n")
+            (pkg_dir / "lib" / f"{pkg}.dart").write_text("int ok() => 1;\n", encoding="utf-8", newline="\n")
+        core_test = self.root / "packages" / "blink_core" / "test"
+        (core_test / "files").mkdir(parents=True)
+        (core_test / "files" / "file_privacy_isolation_test.dart").write_text("// p0\n", encoding="utf-8", newline="\n")
+        (core_test / "vault_and_isolation_test.dart").write_text("// p0\n", encoding="utf-8", newline="\n")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_is_docs_only_path_strict_allowlist(self) -> None:
+        for allowed in (
+            "README.md",
+            "AGENTS.md",
+            "CHANGELOG.md",
+            "docs/dev-rules/workflow.md",
+            "docs/design/architecture.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/ISSUE_TEMPLATE/bug.yml",
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertTrue(check.is_docs_only_path(allowed))
+
+        for disallowed in (
+            "LICENSE",
+            "THIRD-PARTY-NOTICES.txt",
+            ".flutter-version",
+            "pubspec.yaml",
+            "pubspec.lock",
+            ".githooks/pre-push",
+            ".github/workflows/ci.yml",
+            ".github/actions-policy.json",
+            "scripts/check.py",
+            "packages/blink_core/README.md",
+            "apps/blink_client/lib/main.dart",
+        ):
+            with self.subTest(disallowed=disallowed):
+                self.assertFalse(check.is_docs_only_path(disallowed))
+
+    def test_classify_changed_paths_reverse_deps_and_escalation(self) -> None:
+        avail = ["blink_cli", "blink_core", "blink_sanitizer"]
+
+        docs_scope = check.classify_changed_paths(["docs/ui.md", "README.md"], available_packages=avail)
+        self.assertTrue(docs_scope.docs_only)
+        self.assertFalse(docs_scope.run_flutter)
+        self.assertEqual(docs_scope.dart_packages, ())
+
+        san_scope = check.classify_changed_paths(["packages/blink_sanitizer/lib/a.dart"], available_packages=avail)
+        self.assertFalse(san_scope.docs_only)
+        self.assertEqual(san_scope.dart_packages, ("blink_cli", "blink_core", "blink_sanitizer"))
+        self.assertTrue(san_scope.run_flutter)
+        self.assertTrue(san_scope.skip_real_toolchain_tests)
+
+        cli_scope = check.classify_changed_paths(["packages/blink_cli/bin/blink.dart"], available_packages=avail)
+        self.assertEqual(cli_scope.dart_packages, ("blink_cli",))
+        self.assertFalse(cli_scope.run_flutter)
+
+        client_scope = check.classify_changed_paths(["apps/blink_client/lib/main.dart"], available_packages=avail)
+        self.assertEqual(client_scope.dart_packages, ())
+        self.assertTrue(client_scope.run_flutter)
+        self.assertTrue(client_scope.skip_real_toolchain_tests)
+
+        esc_scope = check.classify_changed_paths(["pubspec.lock"], available_packages=avail)
+        self.assertTrue(esc_scope.full_escalation)
+        self.assertEqual(esc_scope.dart_packages, ("blink_cli", "blink_core", "blink_sanitizer"))
+        self.assertTrue(esc_scope.run_flutter)
+
+        check_py_scope = check.classify_changed_paths(["scripts/check.py"], available_packages=avail)
+        self.assertTrue(check_py_scope.full_escalation)
+        self.assertFalse(check_py_scope.skip_real_toolchain_tests)
+
+        fail_open = check.classify_changed_paths(None, available_packages=avail)
+        self.assertTrue(fail_open.full_escalation)
+        self.assertFalse(fail_open.skip_real_toolchain_tests)
+
+    def test_docs_only_gate_runs_docs_and_git_diff_only(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> check.CommandResult:
+            calls.append(cmd)
+            return check.CommandResult(0, "ok\n", "")
+
+        rc, results = check.run_gate(
+            self.root,
+            mode="ci",
+            docs_only=True,
+            platform="linux",
+            runner=runner,
+            tool_finder=lambda name: f"/mock/bin/{name}",
+        )
+        self.assertEqual(rc, 0)
+        by_name = {r.name: r for r in results}
+        self.assertEqual(by_name["docs"].status, "passed")
+        self.assertEqual(by_name["git-diff"].status, "passed")
+        for skipped in (
+            "flutter-version",
+            "python-tests",
+            "inv02-deps",
+            "dart-format",
+            "dart-analyze",
+            "dart-test",
+            "flutter-analyze",
+            "flutter-test",
+        ):
+            self.assertEqual(by_name[skipped].status, "not-run")
+        self.assertFalse(any("flutter" in c[0] or "dart" in c[0] for c in calls))
+
+    def test_changed_client_gate_keeps_p0_sentinels_and_skips_unrelated_packages(self) -> None:
+        calls: list[tuple[list[str], Path, dict[str, str]]] = []
+
+        def runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> check.CommandResult:
+            calls.append((cmd, cwd, dict(env)))
+            if "merge-base" in cmd:
+                return check.CommandResult(0, "abc1234\n", "")
+            if "diff" in cmd and "--name-only" in cmd and "abc1234" in cmd:
+                return check.CommandResult(0, "apps/blink_client/lib/main.dart\n", "")
+            if "--version" in cmd:
+                return check.CommandResult(0, "Flutter 3.50.0 \u2022 channel stable\n", "")
+            return check.CommandResult(0, "ok\n", "")
+
+        rc, results = check.run_gate(
+            self.root,
+            mode="quick",
+            changed=True,
+            platform="linux",
+            runner=runner,
+            tool_finder=lambda name: f"/mock/bin/{name}",
+        )
+        self.assertEqual(rc, 0)
+        by_name = {r.name: r for r in results}
+        self.assertEqual(by_name["dart-analyze"].status, "not-run")
+        self.assertEqual(by_name["dart-test"].status, "passed")
+        self.assertIn("blink_sanitizer", by_name["dart-test"].detail)
+        self.assertIn("blink_core(P0:2)", by_name["dart-test"].detail)
+        self.assertNotIn("blink_cli", by_name["dart-test"].detail)
+        self.assertEqual(by_name["flutter-analyze"].status, "passed")
+        self.assertEqual(by_name["flutter-test"].status, "passed")
+
+        py_calls = [env for cmd, _cwd, env in calls if any("test_sample.py" in arg for arg in cmd)]
+        self.assertEqual(len(py_calls), 1)
+        self.assertEqual(py_calls[0].get("BLINK_SKIP_REAL_TOOLCHAIN_TESTS"), "1")
+
+    def test_detect_ci_scope_and_fail_open_behavior(self) -> None:
+        docs_only, scripts_changed, _ = check.detect_ci_scope(
+            self.root,
+            event_name="workflow_dispatch",
+            base_sha="abc123",
+        )
+        self.assertFalse(docs_only)
+        self.assertTrue(scripts_changed)
+
+        docs_only, scripts_changed, _ = check.detect_ci_scope(
+            self.root,
+            event_name="pull_request",
+            base_sha="",
+        )
+        self.assertFalse(docs_only)
+        self.assertTrue(scripts_changed)
+
+        def _make_git_runner(output: str, rc: int = 0):
+            def runner(cmd: list[str], cwd: Path, env: dict[str, str]) -> check.CommandResult:
+                return check.CommandResult(rc, output, "" if rc == 0 else "git err")
+
+            return runner
+
+        docs_only, scripts_changed, _ = check.detect_ci_scope(
+            self.root,
+            event_name="pull_request",
+            base_sha="deadbeef",
+            runner=_make_git_runner("docs/ui.md\n.github/PULL_REQUEST_TEMPLATE.md\n"),
+            tool_finder=lambda name: f"/mock/{name}",
+        )
+        self.assertTrue(docs_only)
+        self.assertFalse(scripts_changed)
+
+        docs_only, scripts_changed, _ = check.detect_ci_scope(
+            self.root,
+            event_name="pull_request",
+            base_sha="deadbeef",
+            runner=_make_git_runner("LICENSE\ndocs/ui.md\n"),
+            tool_finder=lambda name: f"/mock/{name}",
+        )
+        self.assertFalse(docs_only)
+        self.assertFalse(scripts_changed)
+
+        docs_only, scripts_changed, _ = check.detect_ci_scope(
+            self.root,
+            event_name="pull_request",
+            base_sha="deadbeef",
+            runner=_make_git_runner("scripts/package.py\n"),
+            tool_finder=lambda name: f"/mock/{name}",
+        )
+        self.assertFalse(docs_only)
+        self.assertTrue(scripts_changed)
+
+        docs_only, scripts_changed, _ = check.detect_ci_scope(
+            self.root,
+            event_name="pull_request",
+            base_sha="deadbeef",
+            runner=_make_git_runner("", rc=128),
+            tool_finder=lambda name: f"/mock/{name}",
+        )
+        self.assertFalse(docs_only)
+        self.assertTrue(scripts_changed)
+
+    def test_decide_release_heavy_run_all_cases(self) -> None:
+        # 1. workflow_dispatch always runs heavy without API call.
+        called = False
+
+        def fail_if_called(url: str, token: str | None) -> dict[str, object]:
+            nonlocal called
+            called = True
+            return {}
+
+        run_heavy, _ = check.decide_release_heavy_run(
+            event_name="workflow_dispatch",
+            repo="chialecode/blink",
+            head_sha="aaa111",
+            run_id="99",
+            token="tok",
+            fetcher=fail_if_called,
+        )
+        self.assertTrue(run_heavy)
+        self.assertFalse(called)
+
+        # 2. schedule with unchanged HEAD skips heavy.
+        run_heavy, _ = check.decide_release_heavy_run(
+            event_name="schedule",
+            repo="chialecode/blink",
+            head_sha="aaa111",
+            run_id="100",
+            token="tok",
+            fetcher=lambda _u, _t: {
+                "workflow_runs": [
+                    {"id": 100, "conclusion": "success", "head_sha": "aaa111"},
+                    {"id": 98, "conclusion": "success", "head_sha": "aaa111"},
+                ]
+            },
+        )
+        self.assertFalse(run_heavy)
+
+        # 3. schedule with changed HEAD runs heavy.
+        run_heavy, _ = check.decide_release_heavy_run(
+            event_name="schedule",
+            repo="chialecode/blink",
+            head_sha="bbb222",
+            run_id="101",
+            token="tok",
+            fetcher=lambda _u, _t: {
+                "workflow_runs": [
+                    {"id": 98, "conclusion": "success", "head_sha": "aaa111"},
+                ]
+            },
+        )
+        self.assertTrue(run_heavy)
+
+        # 4. schedule where only current run ID exists runs heavy.
+        run_heavy, _ = check.decide_release_heavy_run(
+            event_name="schedule",
+            repo="chialecode/blink",
+            head_sha="aaa111",
+            run_id="100",
+            token="tok",
+            fetcher=lambda _u, _t: {
+                "workflow_runs": [
+                    {"id": 100, "conclusion": "success", "head_sha": "aaa111"},
+                ]
+            },
+        )
+        self.assertTrue(run_heavy)
+
+        # 5. schedule with empty prior runs runs heavy.
+        run_heavy, _ = check.decide_release_heavy_run(
+            event_name="schedule",
+            repo="chialecode/blink",
+            head_sha="aaa111",
+            run_id="100",
+            token="tok",
+            fetcher=lambda _u, _t: {"workflow_runs": []},
+        )
+        self.assertTrue(run_heavy)
+
+        # 6. schedule with API error fails open to heavy.
+        def raise_err(_u: str, _t: str | None) -> dict[str, object]:
+            raise OSError("network down")
+
+        run_heavy, _ = check.decide_release_heavy_run(
+            event_name="schedule",
+            repo="chialecode/blink",
+            head_sha="aaa111",
+            run_id="100",
+            token="tok",
+            fetcher=raise_err,
+        )
+        self.assertTrue(run_heavy)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ import 'package:blink_client/platform/secret_store.dart';
 import 'package:blink_client/ui/default_file_openers.dart';
 import 'package:blink_client/ui/mobile_files_page.dart';
 
+import 'test_helpers.dart';
+
 // ---------------------------------------------------------------------------
 // Quiet Test Doubles (zero OS side effects, zero host paths in UI)
 // ---------------------------------------------------------------------------
@@ -351,20 +353,9 @@ class _MobileTestFixture {
 
 Future<void> _drainIo(
   WidgetTester tester, {
-  int maxRounds = 50,
+  Duration timeout = const Duration(seconds: 5),
   bool Function()? until,
-}) async {
-  for (var i = 0; i < maxRounds; i++) {
-    await tester.pump();
-    if (until != null && until()) {
-      break;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 5)),
-    );
-  }
-  await tester.pumpAndSettle();
-}
+}) => drainRealIo(tester, until: until, timeout: timeout);
 
 const List<String> _forbiddenUiJargon = <String>[
   '采集流',
