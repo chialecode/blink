@@ -136,6 +136,7 @@ class FileWorkspaceController extends ChangeNotifier {
     this.onBanner,
   }) : explorer = FileExplorerController(
          showHiddenFiles: lifecycle.settings.showHiddenFiles,
+         showFolderNotesInTree: lifecycle.settings.showFolderNotesInTree,
        ) {
     lifecycle.addListener(_onLifecycleSettingsChanged);
   }
@@ -420,6 +421,7 @@ class FileWorkspaceController extends ChangeNotifier {
     explorer.bindVault(
       vault,
       showHiddenFiles: lifecycle.settings.showHiddenFiles,
+      showFolderNotesInTree: lifecycle.settings.showFolderNotesInTree,
     );
 
     _reconcileSub = vault.reconcileReports.listen(
@@ -467,6 +469,12 @@ class FileWorkspaceController extends ChangeNotifier {
     }
     if (explorer.showHiddenFiles != lifecycle.settings.showHiddenFiles) {
       explorer.setShowHiddenFiles(lifecycle.settings.showHiddenFiles);
+    }
+    if (explorer.showFolderNotesInTree !=
+        lifecycle.settings.showFolderNotesInTree) {
+      explorer.setShowFolderNotesInTree(
+        lifecycle.settings.showFolderNotesInTree,
+      );
     }
   }
 
@@ -1081,6 +1089,85 @@ class FileWorkspaceController extends ChangeNotifier {
     }
   }
 
+  /// Opens an existing same-name folder note (`X/X.md`) for [folderOsRelPath],
+  /// or creates it with default body `# X` when absent.
+  Future<VaultFileRecord?> createOrOpenFolderNote(
+    String folderOsRelPath, {
+    bool openInTab = true,
+  }) async {
+    final active = _vault;
+    if (active == null || !active.isOpen) {
+      _emitBanner('数据文件夹未就绪，无法创建文件夹笔记。', isError: true);
+      return null;
+    }
+    final norm = _normalizeRel(folderOsRelPath);
+    if (norm.isEmpty) {
+      _emitBanner('根目录不支持创建文件夹笔记。', isError: true);
+      return null;
+    }
+    final expectedRel = folderNotePathForFolder(norm);
+    if (expectedRel == null) {
+      _emitBanner('当前目录不支持创建文件夹笔记。', isError: true);
+      return null;
+    }
+    if (active.rulesMatcher.isIgnored(norm, isDirectory: true) ||
+        active.rulesMatcher.isIgnored(expectedRel, isDirectory: false)) {
+      _emitBanner(
+        '该文件夹笔记路径命中工作区完全忽略规则（$expectedRel），无法创建或打开；如需使用请在「设置 → 文件与文件夹」中停用对应忽略规则。',
+        isError: false,
+      );
+      return null;
+    }
+    try {
+      var record = active.repository.findFolderNote(norm);
+      if (record == null) {
+        final diskFolderNoteRel = resolveFolderNoteOsRelPath(active, norm);
+        if (diskFolderNoteRel != null &&
+            !active.rulesMatcher.isIgnored(
+              diskFolderNoteRel,
+              isDirectory: false,
+            )) {
+          record = active.index.activeByOsRelPath(diskFolderNoteRel);
+          if (record == null) {
+            final diskFile = active.layout.fileOf(diskFolderNoteRel);
+            if (diskFile.existsSync()) {
+              final stat = diskFile.statSync();
+              record = active.index.insert(
+                NewVaultFile(
+                  osRelPath: diskFolderNoteRel,
+                  byteSize: stat.size,
+                  mtimeMs: stat.modified.millisecondsSinceEpoch,
+                  contentSha256:
+                      active.rules.exceedsSyncFileSizeLimit(stat.size)
+                      ? null
+                      : sha256OfFileSync(diskFile),
+                ),
+              );
+              await active.derivations.deriveFile(record.fileId);
+              record = active.index.byId(record.fileId) ?? record;
+            }
+          }
+        }
+        if (record == null) {
+          record = await active.repository.createFolderNote(norm);
+          _checkWindowsPathBudget(active, record.osRelPath);
+        }
+      }
+      explorer.expandFolder(norm);
+      await refreshAll();
+      if (openInTab) {
+        openFile(record.fileId, activate: true, revealInTree: false);
+      }
+      return record;
+    } on BlinkException catch (error) {
+      _emitBanner('创建文件夹笔记失败：${error.message}', isError: true);
+      return null;
+    } catch (error) {
+      _emitBanner('创建文件夹笔记失败：$error', isError: true);
+      return null;
+    }
+  }
+
   Future<String?> createNewFolder({
     required String folderName,
     String? parentOsRelPath,
@@ -1193,7 +1280,11 @@ class FileWorkspaceController extends ChangeNotifier {
       );
       _lastMoveUndoHandle = handle;
       _checkWindowsPathBudget(active, plan.toOsRelPath);
-      explorer.remapMovedPrefix(plan.fromOsRelPath, plan.toOsRelPath);
+      explorer.remapMovedPrefix(
+        plan.fromOsRelPath,
+        plan.toOsRelPath,
+        movedFiles: handle.movedFiles,
+      );
       _bumpReloadVersionForRewrittenTabs(handle.rewrittenFiles);
       await refreshAll();
 
@@ -1226,7 +1317,21 @@ class FileWorkspaceController extends ChangeNotifier {
     try {
       await active.links.undoMove(handle);
       _lastMoveUndoHandle = null;
-      explorer.remapMovedPrefix(handle.toOsRelPath, handle.fromOsRelPath);
+      explorer.remapMovedPrefix(
+        handle.toOsRelPath,
+        handle.fromOsRelPath,
+        movedFiles: handle.movedFiles
+            .map(
+              (m) => PlannedFileMove(
+                fileId: m.fileId,
+                oldOsRelPath: m.newOsRelPath,
+                newOsRelPath: m.oldOsRelPath,
+                oldRelPath: m.newRelPath,
+                newRelPath: m.oldRelPath,
+              ),
+            )
+            .toList(growable: false),
+      );
       _bumpReloadVersionForRewrittenTabs(handle.rewrittenFiles);
       clearToast();
       await refreshAll();
@@ -1238,6 +1343,24 @@ class FileWorkspaceController extends ChangeNotifier {
     } catch (error) {
       _emitBanner('撤销失败：$error', isError: true);
       return false;
+    }
+  }
+
+  /// Syncs explorer state and clean open editor tabs after a move batch
+  /// executed by an auxiliary panel (such as External Changes folder-note sync).
+  void recordExternalMoveBatchResult(
+    MoveBatchUndoHandle handle, {
+    String? toastMessage,
+  }) {
+    _lastMoveUndoHandle = handle;
+    explorer.remapMovedPrefix(
+      handle.fromOsRelPath,
+      handle.toOsRelPath,
+      movedFiles: handle.movedFiles,
+    );
+    _bumpReloadVersionForRewrittenTabs(handle.rewrittenFiles);
+    if (toastMessage != null) {
+      showToast(toastMessage, actionLabel: '撤销', onAction: undoLastMove);
     }
   }
 

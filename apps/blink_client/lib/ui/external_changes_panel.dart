@@ -778,6 +778,33 @@ class _BlinkExternalChangesPanelState extends State<BlinkExternalChangesPanel> {
                     ),
                   ],
                 ),
+                if (item.folderNoteMismatch != null) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: Key(
+                        'external_change_sync_folder_note_${item.fileId}',
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        minimumSize: const Size(0, 26),
+                      ),
+                      onPressed: _ctrl.isBusy
+                          ? null
+                          : () => unawaited(_ctrl.syncFolderNoteRename(item)),
+                      icon: const Icon(
+                        Icons.drive_file_rename_outline_rounded,
+                        size: 14,
+                      ),
+                      label: const Text('同步改名文件夹笔记'),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -867,6 +894,21 @@ class _BlinkExternalChangesPanelState extends State<BlinkExternalChangesPanel> {
                 spacing: 6,
                 runSpacing: 4,
                 children: <Widget>[
+                  if (item.folderNoteMismatch != null)
+                    FilledButton.icon(
+                      key: const Key('external_change_detail_sync_folder_note'),
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: _ctrl.isBusy
+                          ? null
+                          : () => unawaited(_ctrl.syncFolderNoteRename(item)),
+                      icon: const Icon(
+                        Icons.drive_file_rename_outline_rounded,
+                        size: 15,
+                      ),
+                      label: const Text('同步改名文件夹笔记'),
+                    ),
                   if (item.kind != ExternalChangeKind.deleted &&
                       widget.onOpenFile != null)
                     OutlinedButton(

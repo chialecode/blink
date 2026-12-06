@@ -26,6 +26,7 @@ import 'file_vault_models.dart';
 import 'file_vault_repository.dart';
 import 'file_vault_schema.dart';
 import 'file_vault_search.dart';
+import 'folder_notes.dart';
 import 'history_store.dart';
 import 'path_rules.dart' as path_rules;
 import 'trash_store.dart';
@@ -61,6 +62,7 @@ final class FileVaultConfig {
     this.autoDeriveOnWatch = true,
     this.scannerConfig = const VaultScannerConfig(),
     this.watcherConfig = const VaultWatcherConfig(),
+    this.caseInsensitive,
     this.watchFactory,
     this.clock,
   });
@@ -76,6 +78,10 @@ final class FileVaultConfig {
   final bool autoDeriveOnWatch;
   final VaultScannerConfig scannerConfig;
   final VaultWatcherConfig watcherConfig;
+
+  /// Optional override for case-insensitive path matching (such as folder-note
+  /// recognition); defaults to platform convention (`Windows`/`macOS` = `true`).
+  final bool? caseInsensitive;
 
   /// Test hook forwarded to [DefaultVaultWatcher].
   final VaultWatchStreamFactory? watchFactory;
@@ -193,6 +199,7 @@ final class FileVault {
       pathLock: pathLock,
       bfm: bfm,
       rulesProvider: () => _rulesMatcher,
+      caseInsensitive: config.caseInsensitive,
       clock: clock,
     );
     links = linksImpl;
@@ -207,6 +214,7 @@ final class FileVault {
       search: search,
       resetSearchIndex: resetSearchIndex,
       rulesProvider: () => _rulesMatcher,
+      caseInsensitive: config.caseInsensitive,
     );
     privacyImpl.onContentRewritten = (fileId, content, allowDowngrade) async {
       await derivations.deriveFile(
@@ -235,6 +243,7 @@ final class FileVault {
       derivations: derivations,
       rulesProvider: () => _rulesMatcher,
       folders: config.folders,
+      caseInsensitive: config.caseInsensitive,
       clock: clock,
     );
     _externalAiNormal = DefaultFileVaultExternalAiRepository(
@@ -298,6 +307,9 @@ final class FileVault {
       StreamController<DerivationReport>.broadcast();
   final StreamController<ExternalMoveLinkNotice> _externalMoveNotices =
       StreamController<ExternalMoveLinkNotice>.broadcast();
+  final StreamController<ExternalFolderNoteMismatch>
+  _externalFolderNoteMismatches =
+      StreamController<ExternalFolderNoteMismatch>.broadcast();
   final StreamController<VaultRulesConfig> _rulesChanges =
       StreamController<VaultRulesConfig>.broadcast();
 
@@ -338,6 +350,11 @@ final class FileVault {
   /// Non-mutating advisories emitted when external renames/moves affect links.
   Stream<ExternalMoveLinkNotice> get externalMoveNotices =>
       _externalMoveNotices.stream;
+
+  /// Non-mutating advisories emitted when external folder renames break a
+  /// folder note's same-name relationship.
+  Stream<ExternalFolderNoteMismatch> get externalFolderNoteMismatches =>
+      _externalFolderNoteMismatches.stream;
 
   /// Creates a new format 2 vault in [FileVaultConfig.vaultDir] (the folder
   /// may already contain user files) and opens it.
@@ -491,6 +508,11 @@ final class FileVault {
             for (final notice in derived.externalMoveNotices) {
               if (!_externalMoveNotices.isClosed) {
                 _externalMoveNotices.add(notice);
+              }
+            }
+            for (final mismatch in derived.externalFolderNoteMismatches) {
+              if (!_externalFolderNoteMismatches.isClosed) {
+                _externalFolderNoteMismatches.add(mismatch);
               }
             }
           }
@@ -667,6 +689,10 @@ final class FileVault {
         ...scanDerivation.externalMoveNotices,
         ...scopeDerivation.externalMoveNotices,
       ],
+      externalFolderNoteMismatches: <ExternalFolderNoteMismatch>[
+        ...scanDerivation.externalFolderNoteMismatches,
+        ...scopeDerivation.externalFolderNoteMismatches,
+      ],
     );
     if (!_derivationReports.isClosed) {
       _derivationReports.add(combined);
@@ -674,6 +700,11 @@ final class FileVault {
     for (final notice in combined.externalMoveNotices) {
       if (!_externalMoveNotices.isClosed) {
         _externalMoveNotices.add(notice);
+      }
+    }
+    for (final mismatch in combined.externalFolderNoteMismatches) {
+      if (!_externalFolderNoteMismatches.isClosed) {
+        _externalFolderNoteMismatches.add(mismatch);
       }
     }
     if (!_rulesChanges.isClosed) {
@@ -722,6 +753,10 @@ final class FileVault {
           ...scanDerivation.externalMoveNotices,
           ...scopeDerivation.externalMoveNotices,
         ],
+        externalFolderNoteMismatches: <ExternalFolderNoteMismatch>[
+          ...scanDerivation.externalFolderNoteMismatches,
+          ...scopeDerivation.externalFolderNoteMismatches,
+        ],
       );
     } else {
       derivation = scanDerivation;
@@ -732,6 +767,11 @@ final class FileVault {
     for (final notice in derivation.externalMoveNotices) {
       if (!_externalMoveNotices.isClosed) {
         _externalMoveNotices.add(notice);
+      }
+    }
+    for (final mismatch in derivation.externalFolderNoteMismatches) {
+      if (!_externalFolderNoteMismatches.isClosed) {
+        _externalFolderNoteMismatches.add(mismatch);
       }
     }
     if ((rulesChanged || errorChanged) && !_rulesChanges.isClosed) {
@@ -766,6 +806,7 @@ final class FileVault {
       await _reports.close();
       await _derivationReports.close();
       await _externalMoveNotices.close();
+      await _externalFolderNoteMismatches.close();
       await _rulesChanges.close();
     }
   }

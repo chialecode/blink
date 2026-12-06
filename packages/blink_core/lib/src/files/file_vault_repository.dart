@@ -15,7 +15,9 @@ import 'file_link_service.dart';
 import 'file_privacy_service.dart';
 import 'file_vault_derivation_models.dart';
 import 'file_vault_layout.dart';
+import 'file_vault_meta.dart';
 import 'file_vault_models.dart';
+import 'folder_notes.dart';
 import 'path_rules.dart' as rules;
 import 'trash_store.dart';
 import 'vault_file_index.dart';
@@ -49,6 +51,21 @@ abstract interface class FileVaultRepository {
     String extension = 'md',
     bool privacyLocked = false,
     bool appendPrivateTag = true,
+    DateTime? createdAt,
+  });
+
+  /// Returns the active same-name folder note (`X/X.md`) of non-root folder
+  /// [folderOsRelPath], or `null` when absent (pure derived lookup; honors
+  /// [scope] so private folder notes stay hidden under [PrivacyScope.normalOnly]).
+  VaultFileRecord? findFolderNote(
+    String folderOsRelPath, {
+    PrivacyScope scope = PrivacyScope.localWithPrivate,
+  });
+
+  /// Creates the same-name folder note (`X/X.md`) inside an existing non-root
+  /// folder [folderOsRelPath] with default body `# X` (`docs/design/file-vault.md` §2).
+  Future<VaultFileRecord> createFolderNote(
+    String folderOsRelPath, {
     DateTime? createdAt,
   });
 
@@ -226,6 +243,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
     required this.derivations,
     this.rulesProvider,
     this._folders = const FileVaultFolderSettings(),
+    this._caseInsensitive,
     VaultClock? clock,
   }) : clock = clock ?? DateTime.now;
 
@@ -240,6 +258,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
   final FileLinkService links;
   final FileDerivationEngine derivations;
   final VaultRulesMatcher Function()? rulesProvider;
+  final bool? _caseInsensitive;
   final VaultClock clock;
 
   VaultRulesMatcher? get _rulesMatcher => rulesProvider?.call();
@@ -355,6 +374,144 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       content: prepared.body,
       forcePrivateSticky: prepared.forcePrivateSticky,
     );
+    return index.byId(written.fileId!)!;
+  }
+
+  @override
+  VaultFileRecord? findFolderNote(
+    String folderOsRelPath, {
+    PrivacyScope scope = PrivacyScope.localWithPrivate,
+  }) {
+    final expectedRel = folderNotePathForFolder(folderOsRelPath);
+    if (expectedRel == null) {
+      return null;
+    }
+    final matcher = _rulesMatcher;
+    final normDir = expectedRel.substring(0, expectedRel.lastIndexOf('/'));
+    if (matcher != null &&
+        (matcher.isIgnored(normDir, isDirectory: true) ||
+            matcher.isIgnored(expectedRel, isDirectory: false))) {
+      return null;
+    }
+    final List<VaultFileRecord> candidates;
+    if (scope == PrivacyScope.normalOnly) {
+      final key = rules.canonicalKey(rules.toLogicalRelPath(expectedRel));
+      final rows = db().select(
+        'SELECT $_fileColumns FROM v_normal_vault_files '
+        'WHERE canonical_key = ? ORDER BY file_id',
+        <Object?>[key],
+      );
+      candidates = rows.map(_recordFromRow).toList(growable: false);
+    } else {
+      candidates = index.activeByCanonicalKeyOf(expectedRel);
+    }
+    final visibleCandidates = matcher == null
+        ? candidates
+        : candidates
+              .where(
+                (c) =>
+                    !FileVaultLayout.isRulesFilePath(c.osRelPath) &&
+                    !matcher.isIgnored(c.osRelPath, isDirectory: false),
+              )
+              .toList(growable: false);
+    if (visibleCandidates.isEmpty) {
+      return null;
+    }
+    return findFolderNoteRecord(
+      folderOsRelPath,
+      visibleCandidates,
+      caseInsensitive: _caseInsensitive,
+    );
+  }
+
+  @override
+  Future<VaultFileRecord> createFolderNote(
+    String folderOsRelPath, {
+    DateTime? createdAt,
+  }) async {
+    final normDir = _normalizeOptionalDir(folderOsRelPath);
+    final targetOsRel = folderNotePathForFolder(normDir);
+    if (normDir.isEmpty || targetOsRel == null) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message: 'Folder note cannot be created at vault root or reserved path',
+      );
+    }
+    final matcher = _rulesMatcher;
+    if (matcher != null &&
+        (matcher.isIgnored(normDir, isDirectory: true) ||
+            matcher.isIgnored(targetOsRel, isDirectory: false))) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message:
+            'Folder note path is excluded by workspace ignore rules: '
+            '$targetOsRel',
+      );
+    }
+
+    // Reject symlinks and nested vaults along the folder path.
+    final segments = normDir.split('/');
+    var walk = '';
+    for (final segment in segments) {
+      walk = walk.isEmpty ? segment : '$walk/$segment';
+      final walkAbs = layout.absolutePathOf(walk);
+      if (FileSystemEntity.isLinkSync(walkAbs)) {
+        throw BlinkException(
+          code: BlinkErrorCode.invalidArgument,
+          message: 'Folder path traverses a symbolic link: $walk',
+        );
+      }
+      final probe = await FileVaultMetaStore.probe(
+        File(p.join(walkAbs, FileVaultLayout.vaultJsonFileName)),
+      );
+      if (probe.marksVaultRoot) {
+        throw BlinkException(
+          code: BlinkErrorCode.invalidArgument,
+          message: 'Refusing to create folder note inside nested vault: $walk',
+        );
+      }
+    }
+
+    final dirType = FileSystemEntity.typeSync(
+      layout.absolutePathOf(normDir),
+      followLinks: false,
+    );
+    if (dirType != FileSystemEntityType.directory) {
+      throw BlinkException(
+        code: BlinkErrorCode.notFound,
+        message: 'Folder does not exist: $normDir',
+      );
+    }
+
+    if (findFolderNote(normDir) != null ||
+        FileSystemEntity.typeSync(
+              layout.absolutePathOf(targetOsRel),
+              followLinks: false,
+            ) !=
+            FileSystemEntityType.notFound) {
+      throw BlinkException(
+        code: BlinkErrorCode.conflictPreserved,
+        message: 'Folder note already exists: $targetOsRel',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: FileVaultDiagnosticCodes.moveTargetOccupied,
+            message: 'folder note already exists',
+            path: targetOsRel,
+          ),
+        ],
+      );
+    }
+
+    final body = folderNoteInitialBody(normDir);
+    final instant = createdAt ?? clock();
+    final written = await writer.writeString(
+      targetOsRel,
+      body,
+      mustNotExist: true,
+      origin: RevisionOrigin.app,
+      createdAt: formatOffsetTimestamp(instant),
+    );
+    await derivations.deriveFile(written.fileId!, content: body);
     return index.byId(written.fileId!)!;
   }
 

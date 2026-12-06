@@ -568,6 +568,7 @@ class ExternalFileChangeItem {
     this.beforeSha256,
     this.afterSha256,
     this.moveLinkNotice,
+    this.folderNoteMismatch,
   });
 
   final String id;
@@ -580,6 +581,7 @@ class ExternalFileChangeItem {
   final String? beforeSha256;
   final String? afterSha256;
   final ExternalMoveLinkNotice? moveLinkNotice;
+  final ExternalFolderNoteMismatch? folderNoteMismatch;
 
   ExternalFileChangeItem copyWith({
     ExternalChangeKind? kind,
@@ -590,6 +592,8 @@ class ExternalFileChangeItem {
     String? beforeSha256,
     String? afterSha256,
     ExternalMoveLinkNotice? moveLinkNotice,
+    ExternalFolderNoteMismatch? folderNoteMismatch,
+    bool clearFolderNoteMismatch = false,
   }) => ExternalFileChangeItem(
     id: id,
     fileId: fileId,
@@ -601,6 +605,9 @@ class ExternalFileChangeItem {
     beforeSha256: beforeSha256 ?? this.beforeSha256,
     afterSha256: afterSha256 ?? this.afterSha256,
     moveLinkNotice: moveLinkNotice ?? this.moveLinkNotice,
+    folderNoteMismatch: clearFolderNoteMismatch
+        ? null
+        : (folderNoteMismatch ?? this.folderNoteMismatch),
   );
 }
 
@@ -705,6 +712,7 @@ class BlinkExternalChangesController extends ChangeNotifier {
   StreamSubscription<ScanReport>? _reconcileSub;
   StreamSubscription<DerivationReport>? _derivationSub;
   StreamSubscription<ExternalMoveLinkNotice>? _moveNoticeSub;
+  StreamSubscription<ExternalFolderNoteMismatch>? _folderNoteMismatchSub;
 
   final List<ExternalFileChangeItem> _fileChanges = <ExternalFileChangeItem>[];
   List<PendingBulkDeleteBatch> _bulkDeleteBatches =
@@ -763,9 +771,11 @@ class BlinkExternalChangesController extends ChangeNotifier {
     await _reconcileSub?.cancel();
     await _derivationSub?.cancel();
     await _moveNoticeSub?.cancel();
+    await _folderNoteMismatchSub?.cancel();
     _reconcileSub = null;
     _derivationSub = null;
     _moveNoticeSub = null;
+    _folderNoteMismatchSub = null;
     _fileWorkspace?.removeListener(_onHostFileWorkspaceChanged);
 
     _vault = vault;
@@ -798,6 +808,10 @@ class BlinkExternalChangesController extends ChangeNotifier {
       _attachMoveLinkNotice,
       onError: (_) {},
     );
+    _folderNoteMismatchSub = vault.externalFolderNoteMismatches.listen(
+      _attachFolderNoteMismatch,
+      onError: (_) {},
+    );
 
     _emitUnreadAndNotify();
   }
@@ -816,6 +830,9 @@ class BlinkExternalChangesController extends ChangeNotifier {
       ingestScanReport(result.scan);
       for (final notice in result.derivation.externalMoveNotices) {
         _attachMoveLinkNotice(notice);
+      }
+      for (final mismatch in result.derivation.externalFolderNoteMismatches) {
+        _attachFolderNoteMismatch(mismatch);
       }
       await _refreshHostWorkspace();
       return result.scan;
@@ -959,11 +976,15 @@ class BlinkExternalChangesController extends ChangeNotifier {
       final linkHint = notice != null && notice.totalAffectedCount > 0
           ? '（检测到 ${notice.totalAffectedCount} 处笔记链接可能受影响）'
           : '';
+      final mismatch = item.folderNoteMismatch;
+      final mismatchHint = mismatch != null
+          ? '\n检测到原文件夹笔记与新文件夹不同名，可点击“同步改名文件夹笔记”同步改名为：${mismatch.suggestedOsRelPath}'
+          : '';
       return ExternalChangeDiffPreview(
         item: item,
         isTextual: false,
         summaryMessage:
-            '路径已由外部更改：${item.previousOsRelPath ?? ''} → ${item.osRelPath}$linkHint',
+            '路径已由外部更改：${item.previousOsRelPath ?? ''} → ${item.osRelPath}$linkHint$mismatchHint',
       );
     }
 
@@ -1123,6 +1144,54 @@ class BlinkExternalChangesController extends ChangeNotifier {
     final before = _fileChanges.length;
     _fileChanges.removeWhere((item) => item.id == changeId);
     if (_fileChanges.length != before) {
+      _emitUnreadAndNotify();
+    }
+  }
+
+  /// User-confirmed one-click action in External Changes: renames a mismatched
+  /// folder note to match its externally renamed enclosing folder (e.g.
+  /// `书单/读书.md` -> `书单/书单.md`) and updates affected Markdown links.
+  Future<bool> syncFolderNoteRename(ExternalFileChangeItem item) async {
+    final active = _vault;
+    final mismatch = item.folderNoteMismatch;
+    if (active == null || !active.isOpen || _isDisposed || mismatch == null) {
+      return false;
+    }
+    _selfActionDepth++;
+    _isBusy = true;
+    _safeNotify();
+    try {
+      final handle = await active.links.syncExternalFolderNoteRename(
+        mismatch,
+        updateLinks: true,
+        priorExternalMoveNotice: item.moveLinkNotice,
+      );
+      _fileChanges.removeWhere((c) => c.id == item.id);
+      for (final m in handle.movedFiles) {
+        _knownInAppMovedTargets[m.fileId] = m.newOsRelPath;
+      }
+      final linkMsg = handle.rewrittenFiles.isNotEmpty
+          ? '，已同步更新 ${handle.rewrittenFiles.length} 篇笔记里的链接'
+          : '';
+      final bannerMessage = '已同步改名文件夹笔记：${mismatch.suggestedOsRelPath}$linkMsg';
+      _fileWorkspace?.recordExternalMoveBatchResult(
+        handle,
+        toastMessage: bannerMessage,
+      );
+      _snapshotVaultBaseline(active);
+      _refreshPersistentQueues(active);
+      await _refreshHostWorkspace();
+      onBanner?.call(bannerMessage);
+      return true;
+    } on BlinkException catch (error) {
+      onBanner?.call('同步改名文件夹笔记失败：${error.message}', isError: true);
+      return false;
+    } catch (error) {
+      onBanner?.call('同步改名文件夹笔记失败：$error', isError: true);
+      return false;
+    } finally {
+      _selfActionDepth--;
+      _isBusy = false;
       _emitUnreadAndNotify();
     }
   }
@@ -1533,7 +1602,44 @@ class BlinkExternalChangesController extends ChangeNotifier {
     for (final notice in report.externalMoveNotices) {
       _attachMoveLinkNotice(notice);
     }
+    for (final mismatch in report.externalFolderNoteMismatches) {
+      _attachFolderNoteMismatch(mismatch);
+    }
     _refreshPersistentQueues(active);
+    _emitUnreadAndNotify();
+  }
+
+  void _attachFolderNoteMismatch(ExternalFolderNoteMismatch mismatch) {
+    if (_isDisposed) {
+      return;
+    }
+    final idx = _fileChanges.indexWhere(
+      (c) => c.fileId == mismatch.fileId && c.kind == ExternalChangeKind.moved,
+    );
+    if (idx >= 0) {
+      if (_fileChanges[idx].folderNoteMismatch != mismatch) {
+        _fileChanges[idx] = _fileChanges[idx].copyWith(
+          folderNoteMismatch: mismatch,
+        );
+        _safeNotify();
+      }
+      return;
+    }
+    final active = _vault;
+    if (active == null || !active.isOpen || _selfActionDepth > 0) {
+      return;
+    }
+    final record = active.index.byId(mismatch.fileId);
+    _upsertFileChange(
+      fileId: mismatch.fileId,
+      kind: ExternalChangeKind.moved,
+      osRelPath: mismatch.currentOsRelPath,
+      previousOsRelPath: mismatch.previousOsRelPath,
+      afterSha256: record?.contentSha256,
+      isTextual: true,
+      detectedAtUtc: DateTime.now().toUtc(),
+      folderNoteMismatch: mismatch,
+    );
     _emitUnreadAndNotify();
   }
 
@@ -1749,6 +1855,25 @@ class BlinkExternalChangesController extends ChangeNotifier {
     _privacyReviews = List<ExternalPrivacyReviewItem>.unmodifiable(reviews);
   }
 
+  ExternalFolderNoteMismatch? _filterIgnoredMismatch(
+    ExternalFolderNoteMismatch? mismatch,
+  ) {
+    if (mismatch == null) {
+      return null;
+    }
+    final active = _vault;
+    if (active == null || !active.isOpen) {
+      return mismatch;
+    }
+    final matcher = active.rulesMatcher;
+    if (matcher.isIgnored(mismatch.currentOsRelPath, isDirectory: false) ||
+        matcher.isIgnored(mismatch.currentFolderOsRelPath, isDirectory: true) ||
+        matcher.isIgnored(mismatch.suggestedOsRelPath, isDirectory: false)) {
+      return null;
+    }
+    return mismatch;
+  }
+
   void _upsertFileChange({
     required String fileId,
     required ExternalChangeKind kind,
@@ -1759,7 +1884,22 @@ class BlinkExternalChangesController extends ChangeNotifier {
     String? beforeSha256,
     String? afterSha256,
     ExternalMoveLinkNotice? moveLinkNotice,
+    ExternalFolderNoteMismatch? folderNoteMismatch,
   }) {
+    final derivedMismatch = _filterIgnoredMismatch(
+      folderNoteMismatch ??
+          (kind == ExternalChangeKind.moved && previousOsRelPath != null
+              ? detectExternalFolderNoteMismatch(
+                  ScannedFileMove(
+                    fileId: fileId,
+                    fromOsRelPath: previousOsRelPath,
+                    toOsRelPath: osRelPath,
+                  ),
+                  caseInsensitive: _vault?.config.caseInsensitive,
+                )
+              : null),
+    );
+
     final existingIdx = _fileChanges.indexWhere((c) => c.fileId == fileId);
     if (existingIdx >= 0) {
       final existing = _fileChanges[existingIdx];
@@ -1769,9 +1909,11 @@ class BlinkExternalChangesController extends ChangeNotifier {
           existing.afterSha256 == afterSha256 &&
           existing.previousOsRelPath ==
               (previousOsRelPath ?? existing.previousOsRelPath)) {
-        if (moveLinkNotice != null && existing.moveLinkNotice == null) {
+        if ((moveLinkNotice != null && existing.moveLinkNotice == null) ||
+            (derivedMismatch != null && existing.folderNoteMismatch == null)) {
           _fileChanges[existingIdx] = existing.copyWith(
-            moveLinkNotice: moveLinkNotice,
+            moveLinkNotice: moveLinkNotice ?? existing.moveLinkNotice,
+            folderNoteMismatch: derivedMismatch ?? existing.folderNoteMismatch,
           );
         }
         return;
@@ -1801,12 +1943,28 @@ class BlinkExternalChangesController extends ChangeNotifier {
 
       if (existing.kind == ExternalChangeKind.moved &&
           kind == ExternalChangeKind.moved) {
+        final effectivePrev = existing.previousOsRelPath ?? previousOsRelPath;
+        final updatedMismatch = _filterIgnoredMismatch(
+          derivedMismatch ??
+              (effectivePrev != null
+                  ? detectExternalFolderNoteMismatch(
+                      ScannedFileMove(
+                        fileId: fileId,
+                        fromOsRelPath: effectivePrev,
+                        toOsRelPath: osRelPath,
+                      ),
+                      caseInsensitive: _vault?.config.caseInsensitive,
+                    )
+                  : null),
+        );
         _fileChanges[existingIdx] = existing.copyWith(
           osRelPath: osRelPath,
-          previousOsRelPath: existing.previousOsRelPath ?? previousOsRelPath,
+          previousOsRelPath: effectivePrev,
           afterSha256: afterSha256 ?? existing.afterSha256,
           detectedAtUtc: detectedAtUtc,
           moveLinkNotice: moveLinkNotice ?? existing.moveLinkNotice,
+          folderNoteMismatch: updatedMismatch,
+          clearFolderNoteMismatch: updatedMismatch == null,
         );
         return;
       }
@@ -1821,6 +1979,8 @@ class BlinkExternalChangesController extends ChangeNotifier {
         isTextual: isTextual,
         detectedAtUtc: detectedAtUtc,
         moveLinkNotice: moveLinkNotice ?? existing.moveLinkNotice,
+        folderNoteMismatch: derivedMismatch,
+        clearFolderNoteMismatch: derivedMismatch == null,
       );
       return;
     }
@@ -1838,6 +1998,7 @@ class BlinkExternalChangesController extends ChangeNotifier {
         detectedAtUtc: detectedAtUtc,
         isTextual: isTextual,
         moveLinkNotice: moveLinkNotice,
+        folderNoteMismatch: derivedMismatch,
       ),
     );
   }
@@ -1910,9 +2071,11 @@ class BlinkExternalChangesController extends ChangeNotifier {
     unawaited(_reconcileSub?.cancel());
     unawaited(_derivationSub?.cancel());
     unawaited(_moveNoticeSub?.cancel());
+    unawaited(_folderNoteMismatchSub?.cancel());
     _reconcileSub = null;
     _derivationSub = null;
     _moveNoticeSub = null;
+    _folderNoteMismatchSub = null;
     super.dispose();
   }
 }

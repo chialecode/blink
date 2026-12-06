@@ -14,6 +14,7 @@ import 'file_hashing.dart';
 import 'file_vault_derivation_models.dart';
 import 'file_vault_layout.dart';
 import 'file_vault_models.dart';
+import 'folder_notes.dart';
 import 'history_store.dart';
 import 'path_rules.dart' as rules;
 import 'vault_file_index.dart';
@@ -294,6 +295,20 @@ abstract interface class FileLinkService {
   Future<MoveBatchUndoHandle> applyExternalMoveNotice(
     ExternalMoveLinkNotice notice,
   );
+
+  /// Executes a user-confirmed one-click folder-note rename after an external
+  /// folder rename broke same-name status (e.g. `书单/读书.md` -> `书单/书单.md`).
+  ///
+  /// When [updateLinks] is `true`, updates both links currently pointing to
+  /// [ExternalFolderNoteMismatch.currentOsRelPath] and any links broken when
+  /// the folder was renamed from
+  /// [ExternalFolderNoteMismatch.previousOsRelPath], returning a single-step
+  /// undo handle.
+  Future<MoveBatchUndoHandle> syncExternalFolderNoteRename(
+    ExternalFolderNoteMismatch mismatch, {
+    bool updateLinks = true,
+    ExternalMoveLinkNotice? priorExternalMoveNotice,
+  });
 }
 
 /// Callback invoked after [DefaultFileLinkService] completes a move/undo/rewrite.
@@ -316,6 +331,7 @@ final class DefaultFileLinkService implements FileLinkService {
     required this.bfm,
     this.rulesProvider,
     VaultClock? clock,
+    this._caseInsensitive,
     this._onAfterMove,
   }) : clock = clock ?? DateTime.now;
 
@@ -330,7 +346,9 @@ final class DefaultFileLinkService implements FileLinkService {
   final BfmEngine bfm;
   final VaultRulesMatcher Function()? rulesProvider;
   final VaultClock clock;
+  final bool? _caseInsensitive;
   final VaultPathLock _batchLock = VaultPathLock();
+  int _renameTempSeq = 0;
   PostMoveReconcileCallback? _onAfterMove;
 
   VaultRulesMatcher? get _rulesMatcher => rulesProvider?.call();
@@ -646,10 +664,60 @@ final class DefaultFileLinkService implements FileLinkService {
 
     final movedFiles = <PlannedFileMove>[];
     final movedIds = <String>{};
+    final companionRenames = <CompanionFileRename>[];
     if (isDirectory) {
-      for (final record in index.activeUnder(from)) {
+      final activeChildren = index.activeUnder(from);
+      final oldFolderName = _baseName(from);
+      final newFolderName = _baseName(to);
+      CompanionFileRename? folderNoteCompanion;
+      if (oldFolderName != newFolderName) {
+        final matcher = _rulesMatcher;
+        final visibleChildren = matcher == null
+            ? activeChildren
+            : activeChildren
+                  .where(
+                    (c) => !matcher.isIgnored(c.osRelPath, isDirectory: false),
+                  )
+                  .toList(growable: false);
+        final folderNote = findFolderNoteRecord(
+          from,
+          visibleChildren,
+          caseInsensitive: _caseInsensitive,
+        );
+        if (folderNote != null) {
+          final intermediateOs =
+              '$to${folderNote.osRelPath.substring(from.length)}';
+          final finalOs = '$to/$newFolderName.md';
+          if (intermediateOs != finalOs &&
+              !(matcher?.isIgnored(to, isDirectory: true) ?? false) &&
+              !(matcher?.isIgnored(finalOs, isDirectory: false) ?? false)) {
+            _assertCompanionTargetFree(
+              fromDir: from,
+              toDir: to,
+              folderNote: folderNote,
+              activeChildren: activeChildren,
+              intermediateOs: intermediateOs,
+              finalOs: finalOs,
+              newFolderName: newFolderName,
+            );
+            folderNoteCompanion = CompanionFileRename(
+              fileId: folderNote.fileId,
+              oldOsRelPath: folderNote.osRelPath,
+              intermediateOsRelPath: intermediateOs,
+              finalOsRelPath: finalOs,
+            );
+            companionRenames.add(folderNoteCompanion);
+          }
+        }
+      }
+
+      for (final record in activeChildren) {
         final suffix = record.osRelPath.substring(from.length);
-        final newOs = '$to$suffix';
+        final newOs =
+            folderNoteCompanion != null &&
+                record.fileId == folderNoteCompanion.fileId
+            ? folderNoteCompanion.finalOsRelPath
+            : '$to$suffix';
         movedIds.add(record.fileId);
         movedFiles.add(
           PlannedFileMove(
@@ -855,6 +923,7 @@ final class DefaultFileLinkService implements FileLinkService {
       isDirectory: isDirectory,
       movedFiles: movedFiles,
       rewrites: rewrites,
+      companionRenames: companionRenames,
     );
   }
 
@@ -957,13 +1026,19 @@ final class DefaultFileLinkService implements FileLinkService {
         toOsRelPath: to,
         isDirectory: plan.isDirectory,
         movedFiles: plan.movedFiles,
+        companionRenames: plan.companionRenames,
       );
 
-      if (plan.isDirectory) {
-        index.movePrefix(from, to);
-      } else if (plan.movedFiles.isNotEmpty) {
-        index.move(plan.movedFiles.single.fileId, to);
-      }
+      runWriteTx<void>((_) {
+        if (plan.isDirectory) {
+          index.movePrefix(from, to);
+          for (final companion in plan.companionRenames) {
+            index.move(companion.fileId, companion.finalOsRelPath);
+          }
+        } else if (plan.movedFiles.isNotEmpty) {
+          index.move(plan.movedFiles.single.fileId, to);
+        }
+      });
     });
 
     // Apply all Markdown link rewrites atomically; roll back on error.
@@ -1015,12 +1090,19 @@ final class DefaultFileLinkService implements FileLinkService {
                   ),
                 )
                 .toList(growable: false),
+            companionRenames: plan.companionRenames,
+            reverseCompanions: true,
           );
-          if (plan.isDirectory) {
-            index.movePrefix(to, from);
-          } else if (plan.movedFiles.isNotEmpty) {
-            index.move(plan.movedFiles.single.fileId, from);
-          }
+          runWriteTx<void>((_) {
+            if (plan.isDirectory) {
+              for (final companion in plan.companionRenames.reversed) {
+                index.move(companion.fileId, companion.intermediateOsRelPath);
+              }
+              index.movePrefix(to, from);
+            } else if (plan.movedFiles.isNotEmpty) {
+              index.move(plan.movedFiles.single.fileId, from);
+            }
+          });
         });
       } catch (_) {}
       rethrow;
@@ -1040,6 +1122,7 @@ final class DefaultFileLinkService implements FileLinkService {
       movedFiles: plan.movedFiles,
       rewrittenFiles: writtenSnapshots,
       executedAtUtc: clock().toUtc(),
+      companionRenames: plan.companionRenames,
     );
   }
 
@@ -1088,6 +1171,52 @@ final class DefaultFileLinkService implements FileLinkService {
             ),
           ],
         );
+      }
+      for (final companion in handle.companionRenames) {
+        final finalAbs = layout.absolutePathOf(companion.finalOsRelPath);
+        if (FileSystemEntity.typeSync(finalAbs, followLinks: false) ==
+            FileSystemEntityType.notFound) {
+          throw BlinkException(
+            code: BlinkErrorCode.conflictPreserved,
+            message:
+                'Cannot undo move: companion folder note missing at '
+                '${companion.finalOsRelPath}',
+            diagnostics: <BlinkDiagnostic>[
+              BlinkDiagnostic(
+                code: FileVaultDiagnosticCodes.moveUndoConflict,
+                message: 'companion folder note missing',
+                path: companion.finalOsRelPath,
+              ),
+            ],
+          );
+        }
+        final isCompanionCaseOnly =
+            rules.canonicalKey(
+              rules.toLogicalRelPath(companion.finalOsRelPath),
+            ) ==
+            rules.canonicalKey(
+              rules.toLogicalRelPath(companion.intermediateOsRelPath),
+            );
+        if (!isCompanionCaseOnly &&
+            FileSystemEntity.typeSync(
+                  layout.absolutePathOf(companion.intermediateOsRelPath),
+                  followLinks: false,
+                ) !=
+                FileSystemEntityType.notFound) {
+          throw BlinkException(
+            code: BlinkErrorCode.conflictPreserved,
+            message:
+                'Cannot undo move: original folder note slot occupied at '
+                '${companion.intermediateOsRelPath}',
+            diagnostics: <BlinkDiagnostic>[
+              BlinkDiagnostic(
+                code: FileVaultDiagnosticCodes.moveUndoConflict,
+                message: 'companion folder note path occupied',
+                path: companion.intermediateOsRelPath,
+              ),
+            ],
+          );
+        }
       }
     }
 
@@ -1173,12 +1302,19 @@ final class DefaultFileLinkService implements FileLinkService {
           toOsRelPath: handle.fromOsRelPath,
           isDirectory: handle.isDirectory,
           movedFiles: reversedMoves,
+          companionRenames: handle.companionRenames,
+          reverseCompanions: true,
         );
-        if (handle.isDirectory) {
-          index.movePrefix(handle.toOsRelPath, handle.fromOsRelPath);
-        } else if (handle.movedFiles.isNotEmpty) {
-          index.move(handle.movedFiles.single.fileId, handle.fromOsRelPath);
-        }
+        runWriteTx<void>((_) {
+          if (handle.isDirectory) {
+            for (final companion in handle.companionRenames.reversed) {
+              index.move(companion.fileId, companion.intermediateOsRelPath);
+            }
+            index.movePrefix(handle.toOsRelPath, handle.fromOsRelPath);
+          } else if (handle.movedFiles.isNotEmpty) {
+            index.move(handle.movedFiles.single.fileId, handle.fromOsRelPath);
+          }
+        });
       });
     }
 
@@ -1210,6 +1346,7 @@ final class DefaultFileLinkService implements FileLinkService {
     final preSnapshot = VaultFileLookupSnapshot.fromRecords(
       postMoveSnapshot.byFileId.values,
       relPathOverridesById: <String, String>{move.fileId: move.fromOsRelPath},
+      rulesMatcher: _rulesMatcher,
     );
 
     final suggested = <PlannedLinkRewrite>[];
@@ -1431,6 +1568,222 @@ final class DefaultFileLinkService implements FileLinkService {
         executedAtUtc: clock().toUtc(),
       );
     });
+  }
+
+  @override
+  Future<MoveBatchUndoHandle> syncExternalFolderNoteRename(
+    ExternalFolderNoteMismatch mismatch, {
+    bool updateLinks = true,
+    ExternalMoveLinkNotice? priorExternalMoveNotice,
+  }) async {
+    final currentRecord = index.byId(mismatch.fileId);
+    if (currentRecord == null ||
+        currentRecord.isDeleted ||
+        rules.toLogicalRelPath(currentRecord.osRelPath) !=
+            rules.toLogicalRelPath(mismatch.currentOsRelPath)) {
+      throw BlinkException(
+        code: BlinkErrorCode.notFound,
+        message:
+            'Folder note is no longer at ${mismatch.currentOsRelPath}; '
+            'cannot sync rename',
+      );
+    }
+
+    final matcher = _rulesMatcher;
+    if (matcher != null &&
+        (matcher.isIgnored(mismatch.currentOsRelPath, isDirectory: false) ||
+            matcher.isIgnored(
+              mismatch.currentFolderOsRelPath,
+              isDirectory: true,
+            ) ||
+            matcher.isIgnored(
+              mismatch.suggestedOsRelPath,
+              isDirectory: false,
+            ))) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message:
+            'Folder note sync path is excluded by workspace ignore rules: '
+            '${mismatch.suggestedOsRelPath}',
+      );
+    }
+
+    final basePlan = await planMove(
+      fromOsRelPath: mismatch.currentOsRelPath,
+      toOsRelPath: mismatch.suggestedOsRelPath,
+    );
+    if (!updateLinks) {
+      return executeMove(basePlan, updateLinks: false);
+    }
+
+    // Also rescue links that already broke during the external folder rename
+    // (e.g. `[[旧目录/旧目录]]` or `[导读](旧目录/旧目录.md)`) so one click
+    // brings both still-resolved and broken references up to the synced path.
+    final allActive = index.activeUnder('');
+    final currentSnapshot = VaultFileLookupSnapshot.fromRecords(
+      allActive,
+      rulesMatcher: matcher,
+    );
+    final preExternalSnapshot = VaultFileLookupSnapshot.fromRecords(
+      allActive,
+      relPathOverridesById: <String, String>{
+        mismatch.fileId: mismatch.previousOsRelPath,
+      },
+      rulesMatcher: matcher,
+    );
+    final postSyncSnapshot = VaultFileLookupSnapshot.fromRecords(
+      allActive,
+      relPathOverridesById: <String, String>{
+        mismatch.fileId: mismatch.suggestedOsRelPath,
+      },
+      rulesMatcher: matcher,
+    );
+    final postTargetRel = rules.toLogicalRelPath(mismatch.suggestedOsRelPath);
+
+    final candidateSourceIds = <String>{
+      for (final row in db().select(
+        'SELECT DISTINCT source_file_id FROM file_links '
+        "WHERE resolution_status IN ('broken', 'ambiguous')",
+      ))
+        row['source_file_id'] as String,
+      if (priorExternalMoveNotice != null)
+        for (final rw in priorExternalMoveNotice.suggestedRewrites)
+          rw.sourceFileId,
+    };
+
+    final existingSpansByFile = <String, Set<(int, int)>>{};
+    for (final rw in basePlan.rewrites) {
+      existingSpansByFile
+          .putIfAbsent(rw.sourceFileId, () => <(int, int)>{})
+          .add((rw.startOffset, rw.endOffset));
+    }
+
+    final rescuedByFile = <String, List<PlannedLinkRewrite>>{};
+    final sortedCandidates = candidateSourceIds.toList()..sort();
+    for (final srcId in sortedCandidates) {
+      final srcRecord = currentSnapshot.byFileId[srcId];
+      if (srcRecord == null || srcRecord.kind != VaultFileKind.markdown) {
+        continue;
+      }
+      final srcFile = layout.fileOf(srcRecord.osRelPath);
+      if (!srcFile.existsSync()) {
+        continue;
+      }
+      final body = await srcFile.readAsString();
+      final extracted = bfm.extractForIndex(body);
+      final isSelf = srcId == mismatch.fileId;
+      final postSourceRel = isSelf ? postTargetRel : srcRecord.relPath;
+      final postSourceOsRel = isSelf
+          ? mismatch.suggestedOsRelPath
+          : srcRecord.osRelPath;
+      final existingSpans = existingSpansByFile[srcId] ?? const <(int, int)>{};
+
+      // If `srcRecord` lives inside the renamed folder, also test pre-external
+      // relative path resolution from its previous folder location.
+      String? srcPreExternalRel;
+      if (isSelf) {
+        srcPreExternalRel = rules.toLogicalRelPath(mismatch.previousOsRelPath);
+      } else if (srcRecord.osRelPath.startsWith(
+        '${mismatch.currentFolderOsRelPath}/',
+      )) {
+        final suffix = srcRecord.osRelPath.substring(
+          mismatch.currentFolderOsRelPath.length,
+        );
+        srcPreExternalRel = rules.toLogicalRelPath(
+          '${mismatch.previousFolderOsRelPath}$suffix',
+        );
+      }
+
+      for (final occ in extracted.linkOccurrences) {
+        if (existingSpans.contains((occ.startOffset, occ.endOffset))) {
+          continue;
+        }
+        final currentRes = resolveOccurrence(
+          occ,
+          sourceRelPath: srcRecord.relPath,
+          snapshot: currentSnapshot,
+        );
+        if (currentRes.status == FileLinkResolutionStatus.resolved) {
+          // Already resolves to an active file (either handled by basePlan or
+          // intentionally targeting another note).
+          continue;
+        }
+        var preRes = resolveOccurrence(
+          occ,
+          sourceRelPath: srcRecord.relPath,
+          snapshot: preExternalSnapshot,
+        );
+        if ((preRes.status != FileLinkResolutionStatus.resolved ||
+                preRes.targetFileId != mismatch.fileId) &&
+            srcPreExternalRel != null) {
+          preRes = resolveOccurrence(
+            occ,
+            sourceRelPath: srcPreExternalRel,
+            snapshot: preExternalSnapshot,
+          );
+        }
+        if (preRes.status != FileLinkResolutionStatus.resolved ||
+            preRes.targetFileId != mismatch.fileId) {
+          continue;
+        }
+        final newRawLink = _computeRewrittenRawLink(
+          occ,
+          postSourceRelPath: postSourceRel,
+          postTargetRelPath: postTargetRel,
+          postSnapshot: postSyncSnapshot,
+        );
+        if (newRawLink == null || newRawLink == occ.rawMatch) {
+          continue;
+        }
+        rescuedByFile
+            .putIfAbsent(srcId, () => <PlannedLinkRewrite>[])
+            .add(
+              PlannedLinkRewrite(
+                sourceFileId: srcId,
+                sourceOsRelPath: srcRecord.osRelPath,
+                postMoveSourceOsRelPath: postSourceOsRel,
+                lineIndex: occ.lineIndex,
+                startOffset: occ.startOffset,
+                endOffset: occ.endOffset,
+                syntaxKind: occ.kind,
+                direction: LinkRewriteDirection.incoming,
+                oldRawLink: occ.rawMatch,
+                newRawLink: newRawLink,
+              ),
+            );
+      }
+    }
+
+    if (rescuedByFile.isEmpty) {
+      return executeMove(basePlan, updateLinks: true);
+    }
+
+    final mergedByFile = <String, List<PlannedLinkRewrite>>{};
+    for (final rw in basePlan.rewrites) {
+      mergedByFile
+          .putIfAbsent(rw.sourceFileId, () => <PlannedLinkRewrite>[])
+          .add(rw);
+    }
+    for (final entry in rescuedByFile.entries) {
+      mergedByFile
+          .putIfAbsent(entry.key, () => <PlannedLinkRewrite>[])
+          .addAll(entry.value);
+    }
+    final mergedRewrites = <PlannedLinkRewrite>[];
+    final sortedKeys = mergedByFile.keys.toList()..sort();
+    for (final key in sortedKeys) {
+      mergedRewrites.addAll(_coalesceNestedRewrites(mergedByFile[key]!));
+    }
+
+    final effectivePlan = RenameMovePlan(
+      fromOsRelPath: basePlan.fromOsRelPath,
+      toOsRelPath: basePlan.toOsRelPath,
+      isDirectory: basePlan.isDirectory,
+      movedFiles: basePlan.movedFiles,
+      rewrites: mergedRewrites,
+      companionRenames: basePlan.companionRenames,
+    );
+    return executeMove(effectivePlan, updateLinks: true);
   }
 
   // ---------------------------------------------------------------------------
@@ -1887,12 +2240,16 @@ final class DefaultFileLinkService implements FileLinkService {
     required String toOsRelPath,
     required bool isDirectory,
     required List<PlannedFileMove> movedFiles,
+    List<CompanionFileRename> companionRenames = const <CompanionFileRename>[],
+    bool reverseCompanions = false,
   }) async {
-    final fromAbs = layout.absolutePathOf(fromOsRelPath);
     final toAbs = layout.absolutePathOf(toOsRelPath);
     await Directory(p.dirname(toAbs)).create(recursive: true);
 
     echo.expectAbsent(fromOsRelPath);
+    for (final companion in companionRenames) {
+      echo.expectAbsent(companion.intermediateOsRelPath);
+    }
     final tickets = <SelfWriteTicket>[];
     for (final m in movedFiles) {
       if (m.oldOsRelPath != fromOsRelPath) {
@@ -1911,28 +2268,72 @@ final class DefaultFileLinkService implements FileLinkService {
       }
     }
 
-    final isCaseOnly =
-        rules.canonicalKey(rules.toLogicalRelPath(fromOsRelPath)) ==
-        rules.canonicalKey(rules.toLogicalRelPath(toOsRelPath));
     try {
-      if (isCaseOnly && fromOsRelPath != toOsRelPath) {
-        // Two-step rename through a `.blink-tmp` sibling so case-only renames
-        // succeed reliably on case-insensitive Windows NTFS and macOS APFS.
-        final tempName =
-            '.rename.${DateTime.now().toUtc().microsecondsSinceEpoch}'
-            '${FileVaultLayout.tempFileSuffix}';
-        final tempAbs = p.join(p.dirname(fromAbs), tempName);
-        await _renameWithRetry(fromAbs, tempAbs, isDirectory: isDirectory);
+      if (reverseCompanions && companionRenames.isNotEmpty) {
+        final reversedCompanions = <CompanionFileRename>[];
         try {
-          await _renameWithRetry(tempAbs, toAbs, isDirectory: isDirectory);
+          for (final companion in companionRenames.reversed) {
+            await _renamePathCaseSafe(
+              fromOsRelPath: companion.finalOsRelPath,
+              toOsRelPath: companion.intermediateOsRelPath,
+              isDirectory: false,
+            );
+            reversedCompanions.add(companion);
+          }
+          await _renamePathCaseSafe(
+            fromOsRelPath: fromOsRelPath,
+            toOsRelPath: toOsRelPath,
+            isDirectory: isDirectory,
+          );
         } catch (_) {
-          try {
-            await _renameWithRetry(tempAbs, fromAbs, isDirectory: isDirectory);
-          } catch (_) {}
+          for (final companion in reversedCompanions.reversed) {
+            try {
+              await _renamePathCaseSafe(
+                fromOsRelPath: companion.intermediateOsRelPath,
+                toOsRelPath: companion.finalOsRelPath,
+                isDirectory: false,
+              );
+            } catch (_) {}
+          }
           rethrow;
         }
       } else {
-        await _renameWithRetry(fromAbs, toAbs, isDirectory: isDirectory);
+        await _renamePathCaseSafe(
+          fromOsRelPath: fromOsRelPath,
+          toOsRelPath: toOsRelPath,
+          isDirectory: isDirectory,
+        );
+        if (companionRenames.isNotEmpty) {
+          final completedCompanions = <CompanionFileRename>[];
+          try {
+            for (final companion in companionRenames) {
+              await _renamePathCaseSafe(
+                fromOsRelPath: companion.intermediateOsRelPath,
+                toOsRelPath: companion.finalOsRelPath,
+                isDirectory: false,
+              );
+              completedCompanions.add(companion);
+            }
+          } catch (_) {
+            for (final companion in completedCompanions.reversed) {
+              try {
+                await _renamePathCaseSafe(
+                  fromOsRelPath: companion.finalOsRelPath,
+                  toOsRelPath: companion.intermediateOsRelPath,
+                  isDirectory: false,
+                );
+              } catch (_) {}
+            }
+            try {
+              await _renamePathCaseSafe(
+                fromOsRelPath: toOsRelPath,
+                toOsRelPath: fromOsRelPath,
+                isDirectory: isDirectory,
+              );
+            } catch (_) {}
+            rethrow;
+          }
+        }
       }
     } catch (_) {
       for (final t in tickets) {
@@ -1943,6 +2344,128 @@ final class DefaultFileLinkService implements FileLinkService {
     for (final t in tickets) {
       echo.commitSelfWrite(t);
     }
+  }
+
+  Future<void> _renamePathCaseSafe({
+    required String fromOsRelPath,
+    required String toOsRelPath,
+    required bool isDirectory,
+  }) async {
+    if (fromOsRelPath == toOsRelPath) {
+      return;
+    }
+    final fromAbs = layout.absolutePathOf(fromOsRelPath);
+    final toAbs = layout.absolutePathOf(toOsRelPath);
+    final isCaseOnly =
+        rules.canonicalKey(rules.toLogicalRelPath(fromOsRelPath)) ==
+        rules.canonicalKey(rules.toLogicalRelPath(toOsRelPath));
+    if (isCaseOnly) {
+      // Two-step rename through a `.blink-tmp` sibling so case-only renames
+      // succeed reliably on case-insensitive Windows NTFS and macOS APFS.
+      final tempName =
+          '.rename.${DateTime.now().toUtc().microsecondsSinceEpoch}'
+          '.${++_renameTempSeq}${FileVaultLayout.tempFileSuffix}';
+      final tempAbs = p.join(p.dirname(fromAbs), tempName);
+      await _renameWithRetry(fromAbs, tempAbs, isDirectory: isDirectory);
+      try {
+        await _renameWithRetry(tempAbs, toAbs, isDirectory: isDirectory);
+      } catch (_) {
+        try {
+          await _renameWithRetry(tempAbs, fromAbs, isDirectory: isDirectory);
+        } catch (_) {}
+        rethrow;
+      }
+    } else {
+      await _renameWithRetry(fromAbs, toAbs, isDirectory: isDirectory);
+    }
+  }
+
+  void _assertCompanionTargetFree({
+    required String fromDir,
+    required String toDir,
+    required VaultFileRecord folderNote,
+    required List<VaultFileRecord> activeChildren,
+    required String intermediateOs,
+    required String finalOs,
+    required String newFolderName,
+  }) {
+    final finalKey = rules.canonicalKey(rules.toLogicalRelPath(finalOs));
+    for (final sibling in activeChildren) {
+      if (sibling.fileId == folderNote.fileId) {
+        continue;
+      }
+      final siblingAfterDirMove =
+          '$toDir${sibling.osRelPath.substring(fromDir.length)}';
+      if (rules.canonicalKey(rules.toLogicalRelPath(siblingAfterDirMove)) ==
+          finalKey) {
+        throw BlinkException(
+          code: BlinkErrorCode.conflictPreserved,
+          message:
+              'Cannot auto-rename folder note: destination already exists '
+              '($finalOs)',
+          diagnostics: <BlinkDiagnostic>[
+            BlinkDiagnostic(
+              code: FileVaultDiagnosticCodes.moveTargetOccupied,
+              message: 'companion folder note destination occupied',
+              path: finalOs,
+            ),
+          ],
+        );
+      }
+    }
+
+    final isCompanionCaseOnly =
+        rules.canonicalKey(rules.toLogicalRelPath(intermediateOs)) == finalKey;
+    final currentNoteBase = _baseName(folderNote.osRelPath);
+    final desiredNoteBase = '$newFolderName.md';
+    if (!isCompanionCaseOnly) {
+      final siblingDiskAbs = layout.absolutePathOf('$fromDir/$desiredNoteBase');
+      if (FileSystemEntity.typeSync(siblingDiskAbs, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        throw BlinkException(
+          code: BlinkErrorCode.conflictPreserved,
+          message:
+              'Cannot auto-rename folder note: destination already exists '
+              '($finalOs)',
+          diagnostics: <BlinkDiagnostic>[
+            BlinkDiagnostic(
+              code: FileVaultDiagnosticCodes.moveTargetOccupied,
+              message: 'companion folder note destination occupied on disk',
+              path: finalOs,
+            ),
+          ],
+        );
+      }
+    } else {
+      // On case-sensitive filesystems, ensure no distinct sibling file already
+      // occupies `desiredNoteBase`.
+      final dir = layout.directoryOf(fromDir);
+      if (dir.existsSync()) {
+        for (final entity in dir.listSync(followLinks: false)) {
+          final entryName = p.basename(entity.path);
+          if (entryName == desiredNoteBase && entryName != currentNoteBase) {
+            throw BlinkException(
+              code: BlinkErrorCode.conflictPreserved,
+              message:
+                  'Cannot auto-rename folder note: destination already exists '
+                  '($finalOs)',
+              diagnostics: <BlinkDiagnostic>[
+                BlinkDiagnostic(
+                  code: FileVaultDiagnosticCodes.moveTargetOccupied,
+                  message: 'companion folder note destination occupied on disk',
+                  path: finalOs,
+                ),
+              ],
+            );
+          }
+        }
+      }
+    }
+  }
+
+  static String _baseName(String osRelPath) {
+    final slash = osRelPath.lastIndexOf('/');
+    return slash < 0 ? osRelPath : osRelPath.substring(slash + 1);
   }
 
   static Future<void> _renameWithRetry(

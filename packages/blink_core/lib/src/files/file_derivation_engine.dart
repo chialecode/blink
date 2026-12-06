@@ -11,6 +11,7 @@ import 'file_vault_layout.dart';
 import 'file_vault_models.dart';
 import 'file_vault_schema.dart';
 import 'file_vault_search.dart';
+import 'folder_notes.dart';
 import 'path_rules.dart' as rules;
 import 'vault_file_index.dart';
 import 'vault_rules.dart';
@@ -77,6 +78,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     required this.search,
     required this._resetSearchIndex,
     this.rulesProvider,
+    this._caseInsensitive,
   });
 
   final FileVaultLayout layout;
@@ -89,6 +91,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
   final FileVaultSearchService search;
   final Future<void> Function() _resetSearchIndex;
   final VaultRulesMatcher Function()? rulesProvider;
+  final bool? _caseInsensitive;
 
   VaultRulesMatcher? get _rulesMatcher => rulesProvider?.call();
 
@@ -109,8 +112,11 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     final snapshot = links.buildLookupSnapshot();
     final reviewEvents = <PrivacyReviewEvent>[];
 
-    // Root `.blink-rules.json` is declarative config, not a user note/doc.
-    if (FileVaultLayout.isRulesFilePath(record.osRelPath)) {
+    // Root `.blink-rules.json` is declarative config, and Layer 1 ignored
+    // files are never derived or indexed into FTS (`docs/design/file-vault.md` §13).
+    if (FileVaultLayout.isRulesFilePath(record.osRelPath) ||
+        (_rulesMatcher?.isIgnored(record.osRelPath, isDirectory: false) ??
+            false)) {
       _clearDerivedTablesForFile(fileId);
       search.removeFileSync(fileId);
       return DerivationReport();
@@ -183,6 +189,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     final postSnapshot = links.buildLookupSnapshot();
     final reviewEvents = <PrivacyReviewEvent>[];
     final moveNotices = <ExternalMoveLinkNotice>[];
+    final folderNoteMismatches = <ExternalFolderNoteMismatch>[];
     var derivedCount = 0;
     var removedCount = 0;
 
@@ -217,6 +224,26 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
       );
       if (notice != null) {
         moveNotices.add(notice);
+      }
+      if (postSnapshot.byFileId.containsKey(move.fileId)) {
+        final mismatch = detectExternalFolderNoteMismatch(
+          move,
+          caseInsensitive: _caseInsensitive,
+        );
+        final matcher = _rulesMatcher;
+        if (mismatch != null &&
+            !(matcher?.isIgnored(
+                  mismatch.currentFolderOsRelPath,
+                  isDirectory: true,
+                ) ??
+                false) &&
+            !(matcher?.isIgnored(
+                  mismatch.suggestedOsRelPath,
+                  isDirectory: false,
+                ) ??
+                false)) {
+          folderNoteMismatches.add(mismatch);
+        }
       }
     }
 
@@ -375,6 +402,7 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
       removedFiles: removedCount,
       privacyReviewEvents: reviewEvents,
       externalMoveNotices: moveNotices,
+      externalFolderNoteMismatches: folderNoteMismatches,
     );
   }
 
@@ -516,7 +544,9 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     // to Pass 2 so `file_links` is complete before checking `referenced` state
     // (avoiding spurious `sticky` transitions & `privacy_review_events`).
     for (final record in active) {
-      if (FileVaultLayout.isRulesFilePath(record.osRelPath)) {
+      if (FileVaultLayout.isRulesFilePath(record.osRelPath) ||
+          (_rulesMatcher?.isIgnored(record.osRelPath, isDirectory: false) ??
+              false)) {
         continue;
       }
       if (privacy.isPrivateMarkerPath(record.osRelPath)) {
@@ -721,7 +751,9 @@ final class DefaultFileDerivationEngine implements FileDerivationEngine {
     bool forcePrivateSticky = false,
     PrivacyReviewReason? externalChangeReason,
   }) async {
-    if (FileVaultLayout.isRulesFilePath(record.osRelPath)) {
+    if (FileVaultLayout.isRulesFilePath(record.osRelPath) ||
+        (_rulesMatcher?.isIgnored(record.osRelPath, isDirectory: false) ??
+            false)) {
       _clearDerivedTablesForFile(record.fileId);
       search.removeFileSync(record.fileId);
       return (reviewEvent: null);

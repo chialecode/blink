@@ -49,6 +49,7 @@ export 'src/files/file_vault.dart'
 export 'src/files/file_vault_derivation_models.dart'
     show
         AttachmentPlacement,
+        CompanionFileRename,
         DerivationReport,
         DerivedFileTask,
         ExternalMoveLinkNotice,
@@ -129,6 +130,18 @@ export 'src/files/file_vault_search.dart'
         FileVaultFtsBatch,
         FileVaultSearchService,
         SqliteFileVaultSearchService;
+export 'src/files/folder_notes.dart'
+    show
+        ExternalFolderNoteMismatch,
+        defaultFolderNoteCaseInsensitive,
+        detectExternalFolderNoteMismatch,
+        doesRenameBreakFolderNote,
+        findFolderNoteRecord,
+        folderNoteInitialBody,
+        folderNoteOwnerFolder,
+        folderNotePathForFolder,
+        isFolderNoteOf,
+        isFolderNotePath;
 export 'src/files/history_store.dart' show DefaultHistoryStore, HistoryStore;
 export 'src/files/path_rules.dart'
     show

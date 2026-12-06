@@ -97,6 +97,7 @@ class DesktopSettings {
     this.attachmentPlacement = AttachmentPlacement.vaultByMonth,
     this.attachmentLinkStyle = MarkdownLinkStyle.wikilink,
     this.showHiddenFiles = false,
+    this.showFolderNotesInTree = false,
   });
 
   final CloseButtonBehavior closeButtonBehavior;
@@ -131,6 +132,11 @@ class DesktopSettings {
 
   /// Whether dot-prefixed hidden files and folders are shown in the File Explorer.
   final bool showHiddenFiles;
+
+  /// Whether same-name folder notes (`X/X.md`) are also listed as child items
+  /// inside their folder in the File Explorer tree (default `false`: hidden
+  /// from child items and opened via clicking the folder name).
+  final bool showFolderNotesInTree;
 
   /// Converts persisted folder preferences into [FileVaultFolderSettings].
   FileVaultFolderSettings get fileVaultFolders => FileVaultFolderSettings(
@@ -208,6 +214,7 @@ class DesktopSettings {
     AttachmentPlacement? attachmentPlacement,
     MarkdownLinkStyle? attachmentLinkStyle,
     bool? showHiddenFiles,
+    bool? showFolderNotesInTree,
   }) {
     return DesktopSettings(
       closeButtonBehavior: closeButtonBehavior ?? this.closeButtonBehavior,
@@ -226,6 +233,8 @@ class DesktopSettings {
       attachmentPlacement: attachmentPlacement ?? this.attachmentPlacement,
       attachmentLinkStyle: attachmentLinkStyle ?? this.attachmentLinkStyle,
       showHiddenFiles: showHiddenFiles ?? this.showHiddenFiles,
+      showFolderNotesInTree:
+          showFolderNotesInTree ?? this.showFolderNotesInTree,
     );
   }
 
@@ -245,6 +254,7 @@ class DesktopSettings {
       'attachmentPlacement': attachmentPlacement.wireValue,
       'attachmentLinkStyle': attachmentLinkStyle.wireValue,
       'showHiddenFiles': showHiddenFiles,
+      'showFolderNotesInTree': showFolderNotesInTree,
     };
   }
 
@@ -410,6 +420,16 @@ class DesktopSettings {
       showHiddenFiles = raw;
     }
 
+    var showFolderNotesInTree = false;
+    if (json.containsKey('showFolderNotesInTree') &&
+        json['showFolderNotesInTree'] != null) {
+      final raw = json['showFolderNotesInTree'];
+      if (raw is! bool) {
+        return null;
+      }
+      showFolderNotesInTree = raw;
+    }
+
     return DesktopSettings(
       closeButtonBehavior: behavior,
       windowWidth: width,
@@ -424,6 +444,7 @@ class DesktopSettings {
       attachmentPlacement: attachmentPlacement,
       attachmentLinkStyle: attachmentLinkStyle,
       showHiddenFiles: showHiddenFiles,
+      showFolderNotesInTree: showFolderNotesInTree,
     );
   }
 
@@ -445,7 +466,8 @@ class DesktopSettings {
         other.attachmentsFolder == attachmentsFolder &&
         other.attachmentPlacement == attachmentPlacement &&
         other.attachmentLinkStyle == attachmentLinkStyle &&
-        other.showHiddenFiles == showHiddenFiles;
+        other.showHiddenFiles == showHiddenFiles &&
+        other.showFolderNotesInTree == showFolderNotesInTree;
   }
 
   @override
@@ -463,6 +485,7 @@ class DesktopSettings {
     attachmentPlacement,
     attachmentLinkStyle,
     showHiddenFiles,
+    showFolderNotesInTree,
   );
 }
 

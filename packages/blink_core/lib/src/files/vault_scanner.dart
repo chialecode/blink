@@ -643,6 +643,10 @@ final class DefaultVaultScanner implements VaultScanner {
       runWriteTx<void>((_) {
         for (final row in chunk) {
           index.deleteForIgnored(row.fileId);
+          // Clear any completed self-write echo for the pruned path so
+          // un-ignoring the file within the 5 s echo TTL still re-derives
+          // its FTS/links/tasks rather than suppressing it as an echo.
+          echo.consumeIfEcho(row.osRelPath, diskSha256: null);
           pass.prunedIgnored++;
           pass.prunedIgnoredFileIds.add(row.fileId);
         }
