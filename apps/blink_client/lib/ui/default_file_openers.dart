@@ -33,6 +33,11 @@ FileOpenerRegistry createDefaultFileOpenerRegistry({
       final tab = workspace.fileWorkspace.openTabs
           .where((t) => t.fileId == openerContext.file.fileId)
           .firstOrNull;
+      final targetLineIndex =
+          openerContext.targetLineIndex ?? tab?.pendingJumpLineIndex;
+      final jumpRequestVersion = openerContext.targetLineIndex != null
+          ? openerContext.jumpRequestVersion
+          : (tab?.jumpRequestVersion ?? 0);
       return BlinkMarkdownEditor(
         key: ValueKey<String>('file_md_${openerContext.file.fileId}'),
         workspace: workspace,
@@ -41,6 +46,8 @@ FileOpenerRegistry createDefaultFileOpenerRegistry({
         externalReloadNotice: tab?.externalReloadNotice,
         onDismissExternalNotice: () => workspace.fileWorkspace
             .dismissTabExternalNotice(openerContext.file.fileId),
+        targetLineIndex: targetLineIndex,
+        jumpRequestVersion: jumpRequestVersion,
       );
     },
     imageBuilder: (BuildContext context, FileOpenerContext openerContext) {

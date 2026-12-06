@@ -35,6 +35,8 @@ class BlinkMarkdownEditor extends StatefulWidget {
     this.externalReloadVersion = 0,
     this.externalReloadNotice,
     this.onDismissExternalNotice,
+    this.targetLineIndex,
+    this.jumpRequestVersion = 0,
     this.isMobile = false,
     this.onOpenEntry,
     this.onBack,
@@ -53,6 +55,13 @@ class BlinkMarkdownEditor extends StatefulWidget {
   final int externalReloadVersion;
   final String? externalReloadNotice;
   final VoidCallback? onDismissExternalNotice;
+
+  /// Optional 0-based Markdown line index to jump and scroll to.
+  final int? targetLineIndex;
+
+  /// Monotonic counter bumped per explicit jump request so re-jumping on an
+  /// already-open file or the same line triggers reliably.
+  final int jumpRequestVersion;
   final bool isMobile;
   final ValueChanged<String>? onOpenEntry;
   final VoidCallback? onBack;
@@ -100,6 +109,11 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
   final Map<String, BlinkSyntaxTextController> _blockControllers =
       <String, BlinkSyntaxTextController>{};
   final Map<String, FocusNode> _blockFocusNodes = <String, FocusNode>{};
+  final Map<String, GlobalKey> _blockKeys = <String, GlobalKey>{};
+
+  int _lastHandledJumpVersion = 0;
+  int? _deferredJumpLineIndex;
+  int? _deferredJumpVersion;
 
   String? _loadedEntryId;
   String? _loadedFileOsRelPath;
@@ -204,6 +218,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     } else {
       _loadEntry(widget.entry);
     }
+    _schedulePendingJumpIfNeeded();
   }
 
   void _bindFileVaultStreams(FileVault? vault) {
@@ -302,6 +317,9 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
             );
           }
         }
+        _lastHandledJumpVersion = 0;
+        _deferredJumpLineIndex = null;
+        _deferredJumpVersion = null;
         _loadFile(nextCtx);
       } else {
         if (_desiredEditorMode != _syncedMode) {
@@ -310,6 +328,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         if (!_isDirty &&
             !_isSaving &&
             !_resolvingExternalConflict &&
+            !_isAnyControllerComposing &&
             (widget.externalReloadVersion != oldWidget.externalReloadVersion ||
                 nextCtx.file.osRelPath != _loadedFileOsRelPath ||
                 nextCtx.file.contentSha256 != _loadedFileBaseSha256 ||
@@ -339,6 +358,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
           _checkDiskForExternalModification(fromExternalSignal: true);
         }
       }
+      _schedulePendingJumpIfNeeded();
       return;
     }
     _bindFileVaultStreams(null);
@@ -395,8 +415,14 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
           );
         }
       }
+      _lastHandledJumpVersion = 0;
+      _deferredJumpLineIndex = null;
+      _deferredJumpVersion = null;
       _loadEntry(nextEntry);
-    } else if (nextEntry != null && !_isDirty && !_isSaving) {
+    } else if (nextEntry != null &&
+        !_isDirty &&
+        !_isSaving &&
+        !_isAnyControllerComposing) {
       final current = _currentSerializedMarkdown();
       if (nextEntry.bodyMd != current ||
           nextEntry.isPrivate != _privacyLocked ||
@@ -404,6 +430,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         _loadEntry(nextEntry, preserveActiveIndex: true);
       }
     }
+    _schedulePendingJumpIfNeeded();
   }
 
   @override
@@ -504,7 +531,11 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       node.dispose();
     }
     _blockFocusNodes.clear();
+    _blockKeys.clear();
   }
+
+  GlobalKey _blockKeyFor(WysiwygBlock block) =>
+      _blockKeys.putIfAbsent(block.id, GlobalKey.new);
 
   void _loadFile(
     FileOpenerContext ctx, {
@@ -778,6 +809,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
   void _removeBlockResources(String blockId) {
     final ctrl = _blockControllers.remove(blockId);
     final node = _blockFocusNodes.remove(blockId);
+    _blockKeys.remove(blockId);
     if (node != null) {
       node.onKeyEvent = null;
       WidgetsBinding.instance.addPostFrameCallback((_) => node.dispose());
@@ -785,6 +817,146 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     if (ctrl != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => ctrl.dispose());
     }
+  }
+
+  void _schedulePendingJumpIfNeeded() {
+    final targetLine = widget.targetLineIndex;
+    final version = widget.jumpRequestVersion;
+    if (targetLine == null ||
+        version == 0 ||
+        version == _lastHandledJumpVersion ||
+        _fileReadError != null) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _fileReadError != null) {
+        return;
+      }
+      final latestLine = widget.targetLineIndex;
+      final latestVersion = widget.jumpRequestVersion;
+      if (latestLine == null ||
+          latestVersion == 0 ||
+          latestVersion == _lastHandledJumpVersion) {
+        return;
+      }
+      _performLineJump(latestLine, latestVersion);
+    });
+  }
+
+  void _flushDeferredJumpIfReady() {
+    final deferredLine = _deferredJumpLineIndex;
+    final deferredVersion = _deferredJumpVersion;
+    if (deferredLine == null ||
+        deferredVersion == null ||
+        deferredVersion == _lastHandledJumpVersion ||
+        _isAnyControllerComposing) {
+      return;
+    }
+    _deferredJumpLineIndex = null;
+    _deferredJumpVersion = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _fileReadError != null ||
+          deferredVersion == _lastHandledJumpVersion) {
+        return;
+      }
+      _performLineJump(deferredLine, deferredVersion);
+    });
+  }
+
+  void _performLineJump(int targetLineIndex, int requestVersion) {
+    if (!mounted || _fileReadError != null) {
+      return;
+    }
+    // SPK-02 Rule 1: never mutate TextEditingValue or hijack focus while any
+    // controller has an active CJK IME composition range. Defer cleanly until
+    // composition finishes.
+    final sourceComposing =
+        _sourceController.value.composing.isValid &&
+        !_sourceController.value.composing.isCollapsed;
+    if (_isAnyControllerComposing || sourceComposing) {
+      _deferredJumpLineIndex = targetLineIndex;
+      _deferredJumpVersion = requestVersion;
+      return;
+    }
+
+    _lastHandledJumpVersion = requestVersion;
+    _deferredJumpLineIndex = null;
+    _deferredJumpVersion = null;
+    _dismissAutocomplete(notify: false);
+
+    if (!_isWysiwyg) {
+      final text = _sourceController.text;
+      final offset = WysiwygDocument.charOffsetForLine(text, targetLineIndex);
+      if (!_isTrashed) {
+        _suppressListeners = true;
+        try {
+          _sourceController.value = TextEditingValue(
+            text: text,
+            selection: TextSelection.collapsed(offset: offset),
+            composing: TextRange.empty,
+          );
+        } finally {
+          _suppressListeners = false;
+        }
+        _effectiveSourceFocusNode.requestFocus();
+      }
+      _scrollSourceToLine(text, targetLineIndex);
+      return;
+    }
+
+    if (_blocks.isEmpty) {
+      return;
+    }
+    final lookupMarkdown = _isDirty
+        ? _currentSerializedMarkdown()
+        : _lastPersistedBodyMd;
+    final target = WysiwygDocument.locateBlockTargetForLine(
+      lookupMarkdown,
+      targetLineIndex,
+    );
+    final blockIdx = target.blockIndex.clamp(0, _blocks.length - 1);
+    final targetBlock = _blocks[blockIdx];
+    if (!_isTrashed && targetBlock.type != WysiwygBlockType.aiEmbed) {
+      _focusBlock(blockIdx, caretOffset: target.caretOffset);
+    }
+    final targetBlockId = targetBlock.id;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      final blockContext = _blockKeys[targetBlockId]?.currentContext;
+      if (blockContext != null && blockContext.mounted) {
+        unawaited(
+          Scrollable.ensureVisible(
+            blockContext,
+            alignment: 0.3,
+            duration: Duration.zero,
+          ),
+        );
+      }
+    });
+  }
+
+  void _scrollSourceToLine(String text, int targetLineIndex) {
+    if (!_scrollController.hasClients) {
+      return;
+    }
+    final position = _scrollController.position;
+    final maxExtent = position.maxScrollExtent;
+    if (maxExtent <= 0) {
+      return;
+    }
+    final normalized = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    final totalLines = normalized.isEmpty ? 1 : normalized.split('\n').length;
+    final clampedLine = targetLineIndex.clamp(0, totalLines - 1);
+    final contentHeight = maxExtent + position.viewportDimension;
+    final estimatedLineY = totalLines <= 1
+        ? 0.0
+        : (clampedLine / totalLines) * contentHeight;
+    final desiredOffset = (estimatedLineY - position.viewportDimension * 0.3)
+        .clamp(0.0, maxExtent);
+    _scrollController.jumpTo(desiredOffset);
   }
 
   void _focusBlock(int index, {int? caretOffset}) {
@@ -809,6 +981,11 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
 
     final ctrl = _controllerForBlock(block);
     final node = _focusNodeForBlock(block);
+
+    // SPK-02 Rule 1: never overwrite TextEditingValue during IME composition.
+    if (BlinkSyntaxTextController.isValueComposing(ctrl.value)) {
+      return;
+    }
 
     _suppressListeners = true;
     try {
@@ -1285,6 +1462,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
     }
     _markDirtyAndScheduleSave();
     _updateAutocompleteFor(_sourceController);
+    _flushDeferredJumpIfReady();
   }
 
   void _onBlockTextChanged(String blockId) {
@@ -1372,6 +1550,7 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
       _markDirtyAndScheduleSave();
     }
     _updateAutocompleteFor(ctrl);
+    _flushDeferredJumpIfReady();
   }
 
   void _applyAtomicBlockTransform(
@@ -4091,7 +4270,10 @@ class _BlinkMarkdownEditorState extends State<BlinkMarkdownEditor> {
         ? CompositedTransformTarget(link: _autocompleteLink, child: body)
         : body;
 
-    return KeyedSubtree(key: Key('wysiwyg_block_$index'), child: wrapped);
+    return KeyedSubtree(
+      key: Key('wysiwyg_block_$index'),
+      child: KeyedSubtree(key: _blockKeyFor(block), child: wrapped),
+    );
   }
 
   Widget _buildActiveBlock(

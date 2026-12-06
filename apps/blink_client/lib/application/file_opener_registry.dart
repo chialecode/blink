@@ -43,6 +43,8 @@ class FileOpenerContext {
     required this.onNotifyBanner,
     this.onCopyImageFile,
     this.onOpenHistory,
+    this.targetLineIndex,
+    this.jumpRequestVersion = 0,
   });
 
   final VaultFileRecord file;
@@ -74,6 +76,13 @@ class FileOpenerContext {
 
   /// Extension hook reserved for `#75` file version history panel.
   final ValueChanged<VaultFileRecord>? onOpenHistory;
+
+  /// Optional 0-based Markdown line index to jump and scroll to.
+  final int? targetLineIndex;
+
+  /// Monotonic counter bumped per explicit jump request so re-jumping on an
+  /// already-open editor triggers reliably.
+  final int jumpRequestVersion;
 }
 
 /// Extensible file-viewer / editor contract (`docs/design/file-vault.md` §11).

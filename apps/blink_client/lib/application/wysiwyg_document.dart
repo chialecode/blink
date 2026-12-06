@@ -255,20 +255,142 @@ abstract final class WysiwygDocument {
   /// An empty or whitespace-only input produces a single empty `paragraph`
   /// block so the WYSIWYG canvas always has an editable target.
   static List<WysiwygBlock> parse(String markdown) {
+    final spans = _parseWithLineSpans(markdown, allocateIds: true);
+    return spans.map((span) => span.block).toList(growable: true);
+  }
+
+  /// Returns the UTF-16 start character offset of 0-based [lineIndex] inside
+  /// the original [markdown] string, preserving `\r\n`, `\n`, and `\r` line
+  /// breaks without stripping characters.
+  ///
+  /// Out-of-range indices are safely clamped to `[0, lastLineIndex]` (so
+  /// negative values return `0` and values past the end return the start offset
+  /// of the final line, always within `[0, markdown.length]`).
+  static int charOffsetForLine(String markdown, int lineIndex) {
+    if (markdown.isEmpty || lineIndex <= 0) {
+      return 0;
+    }
+    var currentLine = 0;
+    var lastLineStart = 0;
+    var i = 0;
+    while (i < markdown.length) {
+      final unit = markdown.codeUnitAt(i);
+      if (unit == 0x0D) {
+        // CR or CRLF
+        if (i + 1 < markdown.length && markdown.codeUnitAt(i + 1) == 0x0A) {
+          i += 2;
+        } else {
+          i += 1;
+        }
+        currentLine++;
+        lastLineStart = i;
+        if (currentLine == lineIndex) {
+          return i;
+        }
+      } else if (unit == 0x0A) {
+        // LF
+        i += 1;
+        currentLine++;
+        lastLineStart = i;
+        if (currentLine == lineIndex) {
+          return i;
+        }
+      } else {
+        i++;
+      }
+    }
+    return lastLineStart;
+  }
+
+  /// Resolves the 0-based [WysiwygBlock] index corresponding to 0-based
+  /// Markdown [lineIndex] (matching `BfmEngine.parse` / `DerivedFileTask.lineIndex`).
+  ///
+  /// Handles both `\r\n` and `\n` line endings and safely clamps out-of-range
+  /// lines into `[0, blocks.length - 1]`. Does not allocate block IDs or mutate
+  /// global state.
+  static int findBlockIndexForLine(String markdown, int lineIndex) {
+    final spans = _parseWithLineSpans(markdown, allocateIds: false);
+    if (spans.isEmpty || lineIndex <= 0) {
+      return 0;
+    }
+    for (var b = 0; b < spans.length; b++) {
+      final span = spans[b];
+      if (lineIndex >= span.startLine && lineIndex <= span.endLine) {
+        return b;
+      }
+      if (lineIndex < span.startLine) {
+        return b;
+      }
+    }
+    return spans.length - 1;
+  }
+
+  /// Resolves both the 0-based [WysiwygBlock] index and the intra-block UTF-16
+  /// caret offset for 0-based Markdown [lineIndex].
+  static ({int blockIndex, int caretOffset}) locateBlockTargetForLine(
+    String markdown,
+    int lineIndex,
+  ) {
+    final spans = _parseWithLineSpans(markdown, allocateIds: false);
+    if (spans.isEmpty) {
+      return (blockIndex: 0, caretOffset: 0);
+    }
+    final clampedTarget = lineIndex < 0 ? 0 : lineIndex;
+    for (var b = 0; b < spans.length; b++) {
+      final span = spans[b];
+      if (clampedTarget < span.startLine) {
+        return (blockIndex: b, caretOffset: 0);
+      }
+      if (clampedTarget <= span.endLine) {
+        final delta = clampedTarget - span.startLine;
+        final block = span.block;
+        final int offset;
+        switch (block.type) {
+          case WysiwygBlockType.codeBlock:
+            final codeLine = delta <= 1 ? 0 : delta - 1;
+            offset = charOffsetForLine(block.text, codeLine);
+          case WysiwygBlockType.paragraph:
+          case WysiwygBlockType.blockquote:
+          case WysiwygBlockType.callout:
+          case WysiwygBlockType.table:
+          case WysiwygBlockType.fold:
+            offset = charOffsetForLine(block.text, delta);
+          case WysiwygBlockType.heading:
+          case WysiwygBlockType.bulletList:
+          case WysiwygBlockType.orderedList:
+          case WysiwygBlockType.taskItem:
+          case WysiwygBlockType.divider:
+          case WysiwygBlockType.aiEmbed:
+            offset = 0;
+        }
+        return (blockIndex: b, caretOffset: offset);
+      }
+    }
+    return (blockIndex: spans.length - 1, caretOffset: 0);
+  }
+
+  static List<({WysiwygBlock block, int startLine, int endLine})>
+  _parseWithLineSpans(String markdown, {required bool allocateIds}) {
+    String blockId() => allocateIds ? nextBlockId() : '';
+
     final normalized = markdown.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
     if (normalized.isEmpty) {
-      return <WysiwygBlock>[
-        WysiwygBlock(id: nextBlockId(), type: WysiwygBlockType.paragraph),
+      return <({WysiwygBlock block, int startLine, int endLine})>[
+        (
+          block: WysiwygBlock(id: blockId(), type: WysiwygBlockType.paragraph),
+          startLine: 0,
+          endLine: 0,
+        ),
       ];
     }
 
     final lines = normalized.split('\n');
-    final blocks = <WysiwygBlock>[];
+    final spans = <({WysiwygBlock block, int startLine, int endLine})>[];
     var i = 0;
     var pendingBlankLines = 0;
 
     int? consumeBlankLines() {
-      if (blocks.isEmpty) {
+      if (spans.isEmpty) {
         pendingBlankLines = 0;
         return null;
       }
@@ -285,6 +407,8 @@ abstract final class WysiwygDocument {
         continue;
       }
 
+      final startLine = i;
+
       // 1. Fenced code block.
       final fenceMatch = _fenceOpenRe.firstMatch(line);
       if (fenceMatch != null) {
@@ -298,15 +422,17 @@ abstract final class WysiwygDocument {
         if (i < lines.length) {
           i++;
         }
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.codeBlock,
             text: codeLines.join('\n'),
             codeLanguage: lang,
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: i - 1,
+        ));
         continue;
       }
 
@@ -322,14 +448,16 @@ abstract final class WysiwygDocument {
           rawLines.add(lines[i]);
           i++;
         }
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.fold,
             text: rawLines.join('\n'),
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: i - 1,
+        ));
         continue;
       }
 
@@ -350,15 +478,17 @@ abstract final class WysiwygDocument {
         final combinedText = bodyLines.isEmpty
             ? title
             : '$title\n${bodyLines.join('\n')}';
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.callout,
             text: combinedText,
             calloutKind: kind,
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: i - 1,
+        ));
         continue;
       }
 
@@ -373,27 +503,31 @@ abstract final class WysiwygDocument {
           quoteLines.add(_blockquoteRe.firstMatch(lines[i])!.group(1)!);
           i++;
         }
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.blockquote,
             text: quoteLines.join('\n'),
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: i - 1,
+        ));
         continue;
       }
 
       // 5. Standalone ![[ai:...]] read-only embed slot.
       if (_aiEmbedLineRe.hasMatch(line)) {
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.aiEmbed,
             text: line.trim(),
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: startLine,
+        ));
         i++;
         continue;
       }
@@ -401,15 +535,17 @@ abstract final class WysiwygDocument {
       // 6. Horizontal rule (--- or ***).
       final dividerMatch = _dividerRe.firstMatch(line);
       if (dividerMatch != null) {
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.divider,
             text: '',
             dividerMarker: dividerMatch.group(1)!,
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: startLine,
+        ));
         i++;
         continue;
       }
@@ -417,15 +553,17 @@ abstract final class WysiwygDocument {
       // 7. Heading (# .. ######).
       final headingMatch = _headingRe.firstMatch(line);
       if (headingMatch != null) {
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.heading,
             level: headingMatch.group(1)!.length,
             text: headingMatch.group(2)!,
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: startLine,
+        ));
         i++;
         continue;
       }
@@ -435,9 +573,9 @@ abstract final class WysiwygDocument {
       if (taskMatch != null) {
         final status =
             TaskStatus.fromBfmMarker(taskMatch.group(3)!) ?? TaskStatus.open;
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.taskItem,
             indentPrefix: taskMatch.group(1)!,
             listMarker: taskMatch.group(2)!,
@@ -445,7 +583,9 @@ abstract final class WysiwygDocument {
             text: taskMatch.group(4) ?? '',
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: startLine,
+        ));
         i++;
         continue;
       }
@@ -453,16 +593,18 @@ abstract final class WysiwygDocument {
       // 9. Unordered bullet list item (- / *).
       final bulletMatch = _bulletRe.firstMatch(line);
       if (bulletMatch != null) {
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.bulletList,
             indentPrefix: bulletMatch.group(1)!,
             listMarker: bulletMatch.group(2)!,
             text: bulletMatch.group(3)!,
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: startLine,
+        ));
         i++;
         continue;
       }
@@ -470,16 +612,18 @@ abstract final class WysiwygDocument {
       // 10. Ordered list item (1. / 2. ...).
       final orderedMatch = _orderedRe.firstMatch(line);
       if (orderedMatch != null) {
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.orderedList,
             indentPrefix: orderedMatch.group(1)!,
             orderNumber: int.tryParse(orderedMatch.group(2)!) ?? 1,
             text: orderedMatch.group(3)!,
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: startLine,
+        ));
         i++;
         continue;
       }
@@ -496,14 +640,16 @@ abstract final class WysiwygDocument {
           rawLines.add(lines[i]);
           i++;
         }
-        blocks.add(
-          WysiwygBlock(
-            id: nextBlockId(),
+        spans.add((
+          block: WysiwygBlock(
+            id: blockId(),
             type: WysiwygBlockType.table,
             text: rawLines.join('\n'),
             blankLinesBefore: consumeBlankLines(),
           ),
-        );
+          startLine: startLine,
+          endLine: i - 1,
+        ));
         continue;
       }
 
@@ -517,22 +663,28 @@ abstract final class WysiwygDocument {
         paraLines.add(lines[i]);
         i++;
       }
-      blocks.add(
-        WysiwygBlock(
-          id: nextBlockId(),
+      spans.add((
+        block: WysiwygBlock(
+          id: blockId(),
           type: WysiwygBlockType.paragraph,
           text: paraLines.join('\n'),
           blankLinesBefore: leadingBlanks,
         ),
-      );
+        startLine: startLine,
+        endLine: i - 1,
+      ));
     }
 
-    if (blocks.isEmpty) {
-      return <WysiwygBlock>[
-        WysiwygBlock(id: nextBlockId(), type: WysiwygBlockType.paragraph),
+    if (spans.isEmpty) {
+      return <({WysiwygBlock block, int startLine, int endLine})>[
+        (
+          block: WysiwygBlock(id: blockId(), type: WysiwygBlockType.paragraph),
+          startLine: 0,
+          endLine: lines.length - 1,
+        ),
       ];
     }
-    return blocks;
+    return spans;
   }
 
   static bool _startsStructuredBlock(List<String> lines, int index) {
