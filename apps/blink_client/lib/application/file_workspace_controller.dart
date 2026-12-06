@@ -152,8 +152,11 @@ class FileWorkspaceController extends ChangeNotifier {
 
   FileVault? _vault;
   bool _isDisposed = false;
+  bool _savingVaultRules = false;
+  int _vaultRulesRevision = 0;
   StreamSubscription<ScanReport>? _reconcileSub;
   StreamSubscription<DerivationReport>? _derivationSub;
+  StreamSubscription<VaultRulesConfig>? _rulesSub;
 
   // Multi-tab & Recent Files state (preserved across left-rail mode switches).
   final List<OpenFileTab> _openTabs = <OpenFileTab>[];
@@ -167,6 +170,7 @@ class FileWorkspaceController extends ChangeNotifier {
   List<VaultFileRecord> _allMedia = const <VaultFileRecord>[];
   Set<String> _unreferencedMediaIds = const <String>{};
   List<TrashItem> _trashItems = const <TrashItem>[];
+  List<VaultFileRecord> _workspaceMetaDocs = const <VaultFileRecord>[];
 
   // Media mode filters.
   FileMediaFilter _mediaFilter = FileMediaFilter.all;
@@ -225,6 +229,63 @@ class FileWorkspaceController extends ChangeNotifier {
   List<VaultFileRecord> get allMedia => _allMedia;
   Set<String> get unreferencedMediaIds => _unreferencedMediaIds;
   List<TrashItem> get trashItems => _trashItems;
+
+  /// Active Layer 2 workspace meta docs / AI-rule files present in the vault.
+  List<VaultFileRecord> get workspaceMetaDocs => _workspaceMetaDocs;
+
+  /// Active declarative rules loaded from `<BLINK_VAULT_DIR>/.blink-rules.json`.
+  VaultRulesConfig get vaultRules =>
+      _vault?.rules ?? VaultRulesConfig.defaults();
+
+  /// Non-null when `.blink-rules.json` on disk was unreadable or invalid.
+  String? get vaultRulesLoadError => _vault?.rulesLoadError;
+
+  /// `true` while [saveVaultRules] is saving and incrementally reconciling.
+  bool get isSavingVaultRules => _savingVaultRules;
+
+  /// Monotonically incremented each time [saveVaultRules] completes.
+  int get vaultRulesRevision => _vaultRulesRevision;
+
+  /// Evaluates effective Layer 1 / Layer 2 scope flags for [relPath].
+  VaultFileScope scopeForPath(String relPath, {bool isDirectory = false}) {
+    final active = _vault;
+    if (active == null || !active.isOpen) {
+      return VaultFileScope.normal;
+    }
+    return active.rulesMatcher.scopeForPath(relPath, isDirectory: isDirectory);
+  }
+
+  /// Atomically saves [next] to `<BLINK_VAULT_DIR>/.blink-rules.json` and
+  /// triggers incremental convergence across tree, modes, search, links, and
+  /// sync without touching user files on disk (`INV-01`, `INV-07`).
+  Future<bool> saveVaultRules(VaultRulesConfig next) async {
+    final active = _vault;
+    if (active == null || !active.isOpen) {
+      _emitBanner('请先打开文件即正本数据文件夹后再修改工作区规则。', isError: true);
+      return false;
+    }
+    if (_savingVaultRules) {
+      return false;
+    }
+    _savingVaultRules = true;
+    _safeNotify();
+    try {
+      await active.saveRules(next);
+      await refreshAll();
+      _vaultRulesRevision += 1;
+      showToast('已保存工作区规则（${FileVaultLayout.rulesFileName}）');
+      return true;
+    } on BlinkException catch (error) {
+      _emitBanner(error.message, isError: true);
+      return false;
+    } catch (error) {
+      _emitBanner('保存工作区规则失败：$error', isError: true);
+      return false;
+    } finally {
+      _savingVaultRules = false;
+      _safeNotify();
+    }
+  }
 
   FileMediaFilter get mediaFilter => _mediaFilter;
   String? get mediaFolderFilter => _mediaFolderFilter;
@@ -320,8 +381,10 @@ class FileWorkspaceController extends ChangeNotifier {
   Future<void> attachVault(FileVault? vault, {bool startWatcher = true}) async {
     await _reconcileSub?.cancel();
     await _derivationSub?.cancel();
+    await _rulesSub?.cancel();
     _reconcileSub = null;
     _derivationSub = null;
+    _rulesSub = null;
 
     _vault = vault;
     _openTabs.clear();
@@ -344,6 +407,7 @@ class FileWorkspaceController extends ChangeNotifier {
       _allMedia = const <VaultFileRecord>[];
       _unreferencedMediaIds = const <String>{};
       _trashItems = const <TrashItem>[];
+      _workspaceMetaDocs = const <VaultFileRecord>[];
       explorer.bindVault(null);
       _safeNotify();
       return;
@@ -363,6 +427,10 @@ class FileWorkspaceController extends ChangeNotifier {
       onError: (_) {},
     );
     _derivationSub = vault.derivationReports.listen(
+      (_) => unawaited(refreshAll()),
+      onError: (_) {},
+    );
+    _rulesSub = vault.rulesChanges.listen(
       (_) => unawaited(refreshAll()),
       onError: (_) {},
     );
@@ -641,6 +709,9 @@ class FileWorkspaceController extends ChangeNotifier {
     // Trash
     final trash = active.trash.listItems();
 
+    // Workspace meta docs / AI rules
+    final metaDocs = active.repository.listWorkspaceMetaDocs();
+
     if (_isDisposed || !identical(_vault, active) || !active.isOpen) {
       return;
     }
@@ -652,6 +723,7 @@ class FileWorkspaceController extends ChangeNotifier {
       unrefMedia.map((r) => r.fileId),
     );
     _trashItems = List<TrashItem>.unmodifiable(trash);
+    _workspaceMetaDocs = List<VaultFileRecord>.unmodifiable(metaDocs);
     _safeNotify();
   }
 
@@ -1993,6 +2065,7 @@ class FileWorkspaceController extends ChangeNotifier {
     lifecycle.removeListener(_onLifecycleSettingsChanged);
     unawaited(_reconcileSub?.cancel());
     unawaited(_derivationSub?.cancel());
+    unawaited(_rulesSub?.cancel());
     explorer.dispose();
     super.dispose();
   }

@@ -20,6 +20,10 @@ final class FileVaultLayout {
   /// Root `vault.json` (BLINK-reserved: hidden, not indexed, not synced).
   File get vaultJsonFile => File(p.join(root.path, vaultJsonFileName));
 
+  /// Root `.blink-rules.json` (declarative vault ignore & scope rules:
+  /// hidden from default file tree, indexed and synced across devices).
+  File get rulesFile => File(p.join(root.path, rulesFileName));
+
   /// `.blink/`.
   Directory get internalDir => Directory(p.join(root.path, internalDirName));
 
@@ -148,8 +152,30 @@ final class FileVaultLayout {
   /// Private-folder marker: hidden from the tree, but indexed and synced.
   static const String privateFolderMarker = '.blink-private';
 
+  /// Vault-root declarative rules file: hidden from the default tree, indexed
+  /// and synced across devices, never treated as a user note or derived doc.
+  static const String rulesFileName = '.blink-rules.json';
+
   /// Suffix of BLINK atomic-write temp files `.<name>.<micros>.<nonce>.blink-tmp`.
   static const String tempFileSuffix = '.blink-tmp';
+
+  /// `true` for the vault-root declarative rules file `.blink-rules.json`.
+  static bool isRulesFilePath(String osRelPath) {
+    final segments = osRelPath
+        .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    return segments.length == 1 && segments.first == rulesFileName;
+  }
+
+  /// `true` for a `.blink-private` folder privacy marker at root or any folder.
+  static bool isPrivateMarkerPath(String osRelPath) {
+    final segments = osRelPath
+        .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    return segments.isNotEmpty && segments.last == privateFolderMarker;
+  }
 
   /// Root-level entries that are BLINK-reserved (never indexed / synced /
   /// deletable in-app).
@@ -178,9 +204,18 @@ final class FileVaultLayout {
     if (isReservedRootEntry(osRelPath)) {
       return false;
     }
-    final segments = osRelPath.split('/').where((s) => s.isNotEmpty).toList();
+    final segments = osRelPath
+        .split(Platform.isWindows ? RegExp(r'[\\/]') : '/')
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (segments.isEmpty) {
+      return false;
+    }
     if (isBlinkTempName(segments.last)) {
       return false;
+    }
+    if (segments.length == 1 && segments.first == rulesFileName) {
+      return true;
     }
     if (!includeHidden) {
       for (final segment in segments) {

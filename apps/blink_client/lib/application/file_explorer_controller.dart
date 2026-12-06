@@ -521,6 +521,9 @@ class FileExplorerController extends ChangeNotifier {
         if (!_showHiddenFiles && FileVaultLayout.isHiddenName(name)) {
           continue;
         }
+        if (active.rulesMatcher.isIgnored(childRel, isDirectory: true)) {
+          continue;
+        }
         final nestedProbe = FileVaultMetaStore.probeSync(
           File(pathJoin(entity.path, FileVaultLayout.vaultJsonFileName)),
         );
@@ -635,11 +638,14 @@ class FileExplorerController extends ChangeNotifier {
           name == FileVaultLayout.privateFolderMarker) {
         continue;
       }
+      final isDir = entity is Directory;
+      if (active.rulesMatcher.isIgnored(childRel, isDirectory: isDir)) {
+        continue;
+      }
       final isHidden = name.startsWith('.');
       if (isHidden && !_showHiddenFiles) {
         continue;
       }
-      final isDir = entity is Directory;
       FileStat stat;
       try {
         stat = entity.statSync();

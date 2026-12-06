@@ -502,6 +502,10 @@ class BlinkSyncController extends ChangeNotifier {
   Future<void>? _pendingFileVaultAttach;
   FileVault? _pendingTargetFileVault;
   StreamSubscription<int>? _fileSeqSub;
+  StreamSubscription<VaultRulesConfig>? _fileRulesSub;
+  StreamSubscription<ScanReport>? _fileReconcileSub;
+  List<OversizedSyncSkippedFile> _oversizedSkippedFiles =
+      const <OversizedSyncSkippedFile>[];
   final Map<String, FileContentTransferState> _fileTransferStates =
       <String, FileContentTransferState>{};
   final Map<String, Future<VaultFileRecord?>> _inFlightFileDownloads =
@@ -564,6 +568,35 @@ class BlinkSyncController extends ChangeNotifier {
   int get mobileOnDemandThresholdBytes =>
       _fileSyncEngine?.config.mobileOnDemandThresholdBytes ??
       const FileSyncConfig().mobileOnDemandThresholdBytes;
+
+  /// Effective single-file sync size protection limit in bytes (`0` = unlimited).
+  int get syncMaxFileSizeBytes =>
+      _fileSyncEngine?.effectiveMaxFileSizeBytes ??
+      _fileVault?.rules.syncMaxFileSizeBytes ??
+      defaultSyncMaxFileSizeBytes;
+
+  /// Honest list of local/remote files skipped for sync due to the single-file
+  /// size limit (`INV-11`).
+  List<OversizedSyncSkippedFile> get oversizedSkippedFiles =>
+      _oversizedSkippedFiles;
+
+  int get oversizedSkippedCount => _oversizedSkippedFiles.length;
+
+  /// Refreshes [oversizedSkippedFiles] from the attached [FileSyncEngine].
+  void refreshOversizedSkippedFiles() {
+    final engine = _fileSyncEngine;
+    final vault = _fileVault;
+    if (engine == null || vault == null || !vault.isOpen) {
+      if (_oversizedSkippedFiles.isNotEmpty) {
+        _oversizedSkippedFiles = const <OversizedSyncSkippedFile>[];
+        _safeNotify();
+      }
+      return;
+    }
+    _oversizedSkippedFiles = engine.listOversizedSkippedFiles();
+    _safeNotify();
+  }
+
   bool get recoveredCorruptSyncSettings => _recoveredCorruptSyncSettings;
   BlinkSyncUiStatus get uiStatus => _uiStatus;
   int get pendingOutboxCount => _pendingOutboxCount;
@@ -751,6 +784,7 @@ class BlinkSyncController extends ChangeNotifier {
     _lastSyncedAtUtc = snapshot.lastSyncedAtUtc;
     _openConflicts = conflicts;
     _pairedDevices = devices;
+    _oversizedSkippedFiles = nextEngine.listOversizedSkippedFiles();
 
     _fileSeqSub = nextEngine.seqStream.listen((_) {
       if (_isDisposed ||
@@ -765,7 +799,32 @@ class BlinkSyncController extends ChangeNotifier {
       _openConflictCount = next.openConflictCount;
       _lastObservedSeqId = next.latestSeqId;
       _lastSyncedAtUtc = next.lastSyncedAtUtc;
+      _oversizedSkippedFiles = nextEngine.listOversizedSkippedFiles();
       _recomputeBaselineStatus();
+      _safeNotify();
+    }, onError: (_) {});
+
+    _fileRulesSub = vault.rulesChanges.listen((_) {
+      if (_isDisposed ||
+          generation != _attachGeneration ||
+          !identical(_fileSyncEngine, nextEngine) ||
+          _fileVault == null ||
+          !_fileVault!.isOpen) {
+        return;
+      }
+      _oversizedSkippedFiles = nextEngine.listOversizedSkippedFiles();
+      _safeNotify();
+    }, onError: (_) {});
+
+    _fileReconcileSub = vault.reconcileReports.listen((_) {
+      if (_isDisposed ||
+          generation != _attachGeneration ||
+          !identical(_fileSyncEngine, nextEngine) ||
+          _fileVault == null ||
+          !_fileVault!.isOpen) {
+        return;
+      }
+      _oversizedSkippedFiles = nextEngine.listOversizedSkippedFiles();
       _safeNotify();
     }, onError: (_) {});
 
@@ -2794,6 +2853,11 @@ class BlinkSyncController extends ChangeNotifier {
   Future<void> _detachFileSyncEngine() async {
     await _fileSeqSub?.cancel();
     _fileSeqSub = null;
+    await _fileRulesSub?.cancel();
+    _fileRulesSub = null;
+    await _fileReconcileSub?.cancel();
+    _fileReconcileSub = null;
+    _oversizedSkippedFiles = const <OversizedSyncSkippedFile>[];
     final engine = _fileSyncEngine;
     final owned = _ownsFileSyncEngine;
     _fileSyncEngine = null;

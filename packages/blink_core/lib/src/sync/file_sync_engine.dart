@@ -242,6 +242,106 @@ final class FileSyncEngine implements SyncStateStore {
     return result;
   }
 
+  /// Notice kind persisted in `sync_notices` when a file is skipped for sync
+  /// because its size exceeds [effectiveMaxFileSizeBytes] (`INV-11`).
+  static const String oversizedSkippedNoticeKind = 'oversized_file_skipped';
+
+  /// Effective single-file sync size protection limit in bytes (`0` = unlimited).
+  int get effectiveMaxFileSizeBytes =>
+      config.maxFileSizeBytesOverride ?? vault.rules.syncMaxFileSizeBytes;
+
+  bool _exceedsMaxFileSize(int byteSize, {String? relPath}) {
+    if (relPath != null && FileVaultLayout.isRulesFilePath(relPath)) {
+      return false;
+    }
+    final limit = effectiveMaxFileSizeBytes;
+    return limit > 0 && byteSize > limit;
+  }
+
+  /// Lists all currently active local files exceeding [effectiveMaxFileSizeBytes]
+  /// plus any unacknowledged `oversized_file_skipped` sync notices (`INV-11`).
+  List<OversizedSyncSkippedFile> listOversizedSkippedFiles({
+    bool includeAcknowledgedNotices = false,
+  }) {
+    final limit = effectiveMaxFileSizeBytes;
+    final byCanonicalPath = <String, OversizedSyncSkippedFile>{};
+
+    // 1. Persisted sync notices (covers both skipped uploads and skipped remote downloads).
+    for (final notice in listNotices(
+      onlyUnacknowledged: !includeAcknowledgedNotices,
+    )) {
+      if (notice.kind != oversizedSkippedNoticeKind) {
+        continue;
+      }
+      final relPath = notice.relPath;
+      if (relPath == null || relPath.isEmpty) {
+        continue;
+      }
+      if (vault.rulesMatcher.isIgnored(relPath)) {
+        continue;
+      }
+      final byteSize = (notice.detail['byte_size'] as num?)?.toInt() ?? 0;
+      final recordedLimit =
+          (notice.detail['limit_bytes'] as num?)?.toInt() ?? limit;
+      // If the user raised or disabled the limit and this file now fits, omit stale notices.
+      if (limit == 0 || (byteSize > 0 && byteSize <= limit)) {
+        continue;
+      }
+      final direction = (notice.detail['direction'] as String?) ?? 'upload';
+      final key = rules.canonicalKey(relPath);
+      byCanonicalPath[key] = OversizedSyncSkippedFile(
+        fileId: notice.fileId,
+        relPath: relPath,
+        byteSize: byteSize,
+        limitBytes: limit > 0 ? limit : recordedLimit,
+        direction: direction,
+        detectedAtUtc: notice.createdAtUtc,
+      );
+    }
+
+    // 2. Active indexed local files currently exceeding the configured threshold.
+    if (limit > 0) {
+      final rows = vault.mainDatabase.select(
+        'SELECT file_id, rel_path, os_rel_path, byte_size, mtime '
+        'FROM vault_files '
+        'WHERE deleted_at IS NULL AND byte_size > ? '
+        'ORDER BY byte_size DESC, rel_path ASC',
+        <Object?>[limit],
+      );
+      for (final row in rows) {
+        final relPath = row['rel_path'] as String;
+        final osRelPath = row['os_rel_path'] as String;
+        if (FileVaultLayout.isRulesFilePath(osRelPath) ||
+            FileVaultLayout.isPrivateMarkerPath(osRelPath) ||
+            vault.rulesMatcher.isIgnored(osRelPath)) {
+          continue;
+        }
+        final key = rules.canonicalKey(relPath);
+        byCanonicalPath.putIfAbsent(
+          key,
+          () => OversizedSyncSkippedFile(
+            fileId: row['file_id'] as String,
+            relPath: relPath,
+            byteSize: row['byte_size'] as int,
+            limitBytes: limit,
+            direction: 'local',
+            detectedAtUtc: DateTime.fromMillisecondsSinceEpoch(
+              row['mtime'] as int,
+              isUtc: true,
+            ),
+          ),
+        );
+      }
+    }
+
+    final result = byCanonicalPath.values.toList(growable: false)
+      ..sort((a, b) {
+        final sizeCmp = b.byteSize.compareTo(a.byteSize);
+        return sizeCmp != 0 ? sizeCmp : a.relPath.compareTo(b.relPath);
+      });
+    return List<OversizedSyncSkippedFile>.unmodifiable(result);
+  }
+
   List<FileSyncNotice> listNotices({bool onlyUnacknowledged = false}) {
     final rows = onlyUnacknowledged
         ? vault.mainDatabase.select(
@@ -610,6 +710,41 @@ final class FileSyncEngine implements SyncStateStore {
         message: 'File content missing on disk at ${record.osRelPath}',
       );
     }
+
+    if (vault.rulesMatcher.isIgnored(record.osRelPath)) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message:
+            'File "${record.relPath}" matches a vault ignore rule and cannot be synced',
+      );
+    }
+
+    final actualSize = knownBytes?.length ?? await diskFile.length();
+    if (_exceedsMaxFileSize(actualSize, relPath: record.relPath)) {
+      _upsertOversizedNotice(
+        fileId: record.fileId,
+        relPath: record.relPath,
+        localRelPath: record.localRelPath,
+        byteSize: actualSize,
+        direction: 'upload',
+      );
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message:
+            'File "${record.relPath}" ($actualSize bytes) exceeds single-file sync limit ($effectiveMaxFileSizeBytes bytes)',
+        diagnostics: <BlinkDiagnostic>[
+          BlinkDiagnostic(
+            code: FileSyncDiagnosticCodes.fileSizeLimitExceeded,
+            message: 'File exceeds configured single-file sync size limit',
+            path: record.relPath,
+          ),
+        ],
+      );
+    }
+    _acknowledgeOversizedNoticesFor(
+      fileId: record.fileId,
+      relPath: record.relPath,
+    );
 
     // Backfill lazy Stage 3 media hash before pushing (`SPK-FV-02` / `SPK-FV-05`).
     var sha = record.contentSha256;
@@ -1417,12 +1552,20 @@ final class FileSyncEngine implements SyncStateStore {
     final allowDeletes = vaultAlive && !hasPendingBulkExternalDeletes();
 
     final rows = vault.mainDatabase.select(
-      'SELECT file_id FROM vault_files ORDER BY first_seen_at ASC, file_id ASC',
+      'SELECT file_id FROM vault_files '
+      'ORDER BY CASE WHEN os_rel_path = ? THEN 0 ELSE 1 END, '
+      'first_seen_at ASC, file_id ASC',
+      <Object?>[FileVaultLayout.rulesFileName],
     );
     for (final row in rows) {
       final fileId = row['file_id'] as String;
       final record = vault.index.byId(fileId);
       if (record == null) {
+        continue;
+      }
+      // Layer 1 complete ignore: never emit `file.put`, `file.move`, or
+      // `file.delete` for ignored paths (`INV-01`).
+      if (vault.rulesMatcher.isIgnored(record.osRelPath)) {
         continue;
       }
       final meta = _readFileSyncMeta(fileId);
@@ -1457,6 +1600,25 @@ final class FileSyncEngine implements SyncStateStore {
         // File vanished externally without yet being confirmed deleted; do not emit.
         continue;
       }
+
+      // Single-file size protection (`INV-11`): check size BEFORE hashing so
+      // oversized local files stay intact on disk, never block sync, and are
+      // honestly surfaced via `sync_notices`.
+      final diskStat = diskFile.statSync();
+      if (_exceedsMaxFileSize(diskStat.size, relPath: record.relPath)) {
+        _upsertOversizedNotice(
+          fileId: record.fileId,
+          relPath: record.relPath,
+          localRelPath: record.localRelPath,
+          byteSize: diskStat.size,
+          direction: 'upload',
+        );
+        continue;
+      }
+      _acknowledgeOversizedNoticesFor(
+        fileId: record.fileId,
+        relPath: record.relPath,
+      );
 
       // Brand-new file not yet recorded in sync metadata.
       if (meta == null) {
@@ -1882,16 +2044,37 @@ final class FileSyncEngine implements SyncStateStore {
         // validation and application succeed so transient failures remain
         // cleanly retryable and never silently drop updates.
         _ApplyOpOutcome outcome = const _ApplyOpOutcome();
+        var reloadRulesNow = false;
         if (supersededIndices.contains(i)) {
           await _recordIntermediateHistoryIfAvailable(op);
+        } else if (_isOpIgnoredForSync(op)) {
+          outcome = const _ApplyOpOutcome(skippedIgnored: true);
         } else {
-          outcome = await _applySingleRemoteOp(
-            op,
-            overrideBaseSha256: effectiveBaseByIndex.containsKey(i)
-                ? effectiveBaseByIndex[i]
-                : null,
-            hasOverrideBase: effectiveBaseByIndex.containsKey(i),
-          );
+          final oversizedInfo = _oversizedRemotePutInfo(op);
+          if (oversizedInfo != null) {
+            final created = _upsertOversizedNotice(
+              fileId: oversizedInfo.fileId,
+              relPath: oversizedInfo.relPath,
+              byteSize: oversizedInfo.byteSize,
+              direction: 'download',
+            );
+            outcome = _ApplyOpOutcome(
+              noticesCreated: created ? 1 : 0,
+              skippedOversized: true,
+            );
+          } else {
+            final touchesRules = _opTouchesRulesFile(op);
+            outcome = await _applySingleRemoteOp(
+              op,
+              overrideBaseSha256: effectiveBaseByIndex.containsKey(i)
+                  ? effectiveBaseByIndex[i]
+                  : null,
+              hasOverrideBase: effectiveBaseByIndex.containsKey(i),
+            );
+            if (touchesRules) {
+              reloadRulesNow = true;
+            }
+          }
         }
 
         final inserted = _recordRemoteOpInOplog(op);
@@ -1912,6 +2095,11 @@ final class FileSyncEngine implements SyncStateStore {
         noticesCreated += outcome.noticesCreated;
         if (outcome.missingSha256 != null) {
           missingContentSha256s.add(outcome.missingSha256!);
+        }
+        // Reload `.blink-rules.json` immediately so later ops in the same sync
+        // batch evaluate against the newly synced ignore rules & size limit.
+        if (reloadRulesNow) {
+          await vault.reloadRulesFromDisk();
         }
       }
     } finally {
@@ -2026,12 +2214,54 @@ final class FileSyncEngine implements SyncStateStore {
     final doneSeqs = Set<int>.of(alreadySentSeqs);
     var skippedPrivateOps = 0;
     var skippedBlockedDeleteOps = 0;
+    var skippedIgnoredOps = 0;
+    var skippedOversizedOps = 0;
+    final skippedOversizedByPath = <String, OversizedSyncSkippedFile>{};
+
+    // Surface local oversized files skipped before oplog capture as well.
+    for (final localOversized in listOversizedSkippedFiles()) {
+      skippedOversizedByPath[rules.canonicalKey(localOversized.relPath)] =
+          localOversized;
+    }
 
     for (final op in candidateOps) {
       final seq = op.seqId ?? 0;
       final isPriv = _isOpOrEntityPrivate(op);
       opIsPrivateByClientId[op.clientOpId] = isPriv;
       candidateEntries.add((op: op, seq: seq, isPriv: isPriv));
+
+      if (_isOpIgnoredForSync(op)) {
+        doneSeqs.add(seq);
+        skippedIgnoredOps += 1;
+        continue;
+      }
+
+      final oversizedPush = _oversizedRemotePutInfo(op);
+      if (oversizedPush != null) {
+        final alreadySent = isPriv
+            ? (seq <= lastPrivateSeq || alreadySentSeqs.contains(seq))
+            : (seq <= lastNormalSeq || alreadySentSeqs.contains(seq));
+        if (!alreadySent) {
+          skippedOversizedOps += 1;
+          _upsertOversizedNotice(
+            fileId: oversizedPush.fileId,
+            relPath: oversizedPush.relPath,
+            byteSize: oversizedPush.byteSize,
+            direction: 'upload',
+          );
+          skippedOversizedByPath[rules.canonicalKey(
+            oversizedPush.relPath,
+          )] = OversizedSyncSkippedFile(
+            fileId: oversizedPush.fileId,
+            relPath: oversizedPush.relPath,
+            byteSize: oversizedPush.byteSize,
+            limitBytes: effectiveMaxFileSizeBytes,
+            direction: 'upload',
+            detectedAtUtc: _now().toUtc(),
+          );
+        }
+        continue;
+      }
 
       if (isPriv) {
         if (effectiveExcludePrivate) {
@@ -2236,67 +2466,117 @@ final class FileSyncEngine implements SyncStateStore {
           ..sort(SyncOpEnvelope.compareCausalOrder);
         final (:supersededIndices, effectiveBaseByIndex: _) =
             _analyzeSupersededPutChains(sortedPull);
+
+        // Segment around unseen `.blink-rules.json` updates so newly synced
+        // ignore rules / size limits take effect before pre-fetching blobs for
+        // subsequent ops in the same pull batch while preserving causal order.
+        final segments = <List<int>>[];
+        var currentSegment = <int>[];
         for (var i = 0; i < sortedPull.length; i++) {
           final op = sortedPull[i];
-          if (op.entityType != FileSyncEntityTypes.vaultFile ||
-              op.opType != FileSyncOpTypes.filePut) {
-            continue;
-          }
-          if (_hasOpBeenSeen(op.deviceId, op.clientOpId)) {
-            continue;
-          }
-          final sha = op.payload['sha256'] as String?;
-          if (sha == null || !isLowerHexSha256(sha)) {
-            continue;
-          }
-          final relPath = op.payload['rel_path'] as String? ?? '';
-          final byteSize = (op.payload['byte_size'] as int?) ?? 0;
-          final kind =
-              VaultFileKind.tryParse(op.payload['kind'] as String?) ??
-              VaultFileKind.fromExtension(vaultFileExtension(relPath));
-          if (_shouldDeferAsMobilePlaceholder(
-            relPath: relPath,
-            kind: kind,
-            byteSize: byteSize,
-          )) {
-            // Mobile mode: skip downloading large binary/ebook content!
-            continue;
-          }
-          if (downloadedThisRun.contains(sha) ||
-              (await resolveContentFile(sha)) != null) {
-            continue;
-          }
-          final isOptionalInBatch =
-              supersededIndices.contains(i) ||
-              _isSupersededByDeleteInBatch(sortedPull, i, sha);
-          if (!await transport.hasBlob(sha)) {
-            if (isOptionalInBatch) {
-              continue;
+          final isUnseenRulesUpdate =
+              _opTouchesRulesFile(op) &&
+              !_hasOpBeenSeen(op.deviceId, op.clientOpId);
+          if (isUnseenRulesUpdate) {
+            if (currentSegment.isNotEmpty) {
+              segments.add(currentSegment);
+              currentSegment = <int>[];
             }
-            // INV-11: Never advance `pullCursor` or silently degrade a required
-            // non-placeholder file to placeholder when its content blob is missing!
-            throw BlinkException(
-              code: BlinkErrorCode.ioError,
-              retryable: true,
-              message:
-                  'Required file content blob $sha for "$relPath" is missing on peer/relay; retry sync later',
-            );
+            segments.add(<int>[i]);
+          } else {
+            currentSegment.add(i);
           }
-          final downloaded = await _downloadVerifiedBlob(
-            transport,
-            sha256: sha,
-            chunkSize: chunkSize,
-          );
-          await stageIncomingContent(sha, downloaded.bytes);
-          downloadedThisRun.add(sha);
-          blobsDownloaded += 1;
+        }
+        if (currentSegment.isNotEmpty) {
+          segments.add(currentSegment);
         }
 
-        final ingestRes = await ingestRemoteOps(pullRes.ops);
-        appliedOps += ingestRes.acceptedCount;
-        conflictsCreated += ingestRes.conflictsCreated;
-        placeholdersCreated += ingestRes.placeholdersCreated;
-        noticesCreated += ingestRes.noticesCreated;
+        for (final segment in segments) {
+          for (final i in segment) {
+            final op = sortedPull[i];
+            if (op.entityType != FileSyncEntityTypes.vaultFile ||
+                op.opType != FileSyncOpTypes.filePut) {
+              continue;
+            }
+            if (_hasOpBeenSeen(op.deviceId, op.clientOpId)) {
+              continue;
+            }
+            final sha = op.payload['sha256'] as String?;
+            if (sha == null || !isLowerHexSha256(sha)) {
+              continue;
+            }
+            final relPath = op.payload['rel_path'] as String? ?? '';
+            final byteSize = (op.payload['byte_size'] as int?) ?? 0;
+            if (relPath.isNotEmpty && vault.rulesMatcher.isIgnored(relPath)) {
+              skippedIgnoredOps += 1;
+              continue;
+            }
+            if (_exceedsMaxFileSize(byteSize, relPath: relPath)) {
+              skippedOversizedOps += 1;
+              if (relPath.isNotEmpty) {
+                skippedOversizedByPath[rules.canonicalKey(
+                  relPath,
+                )] = OversizedSyncSkippedFile(
+                  fileId: op.entityId,
+                  relPath: relPath,
+                  byteSize: byteSize,
+                  limitBytes: effectiveMaxFileSizeBytes,
+                  direction: 'download',
+                  detectedAtUtc: _now().toUtc(),
+                );
+              }
+              continue;
+            }
+            final kind =
+                VaultFileKind.tryParse(op.payload['kind'] as String?) ??
+                VaultFileKind.fromExtension(vaultFileExtension(relPath));
+            if (_shouldDeferAsMobilePlaceholder(
+              relPath: relPath,
+              kind: kind,
+              byteSize: byteSize,
+            )) {
+              // Mobile mode: skip downloading large binary/ebook content!
+              continue;
+            }
+            if (downloadedThisRun.contains(sha) ||
+                (await resolveContentFile(sha)) != null) {
+              continue;
+            }
+            final isOptionalInBatch =
+                supersededIndices.contains(i) ||
+                _isSupersededByDeleteInBatch(sortedPull, i, sha);
+            if (!await transport.hasBlob(sha)) {
+              if (isOptionalInBatch) {
+                continue;
+              }
+              // INV-11: Never advance `pullCursor` or silently degrade a required
+              // non-placeholder file to placeholder when its content blob is missing!
+              throw BlinkException(
+                code: BlinkErrorCode.ioError,
+                retryable: true,
+                message:
+                    'Required file content blob $sha for "$relPath" is missing on peer/relay; retry sync later',
+              );
+            }
+            final downloaded = await _downloadVerifiedBlob(
+              transport,
+              sha256: sha,
+              chunkSize: chunkSize,
+            );
+            await stageIncomingContent(sha, downloaded.bytes);
+            downloadedThisRun.add(sha);
+            blobsDownloaded += 1;
+          }
+
+          final segmentOps = <SyncOpEnvelope>[
+            for (final idx in segment) sortedPull[idx],
+          ];
+          final ingestRes = await ingestRemoteOps(segmentOps);
+          appliedOps += ingestRes.acceptedCount;
+          conflictsCreated += ingestRes.conflictsCreated;
+          placeholdersCreated += ingestRes.placeholdersCreated;
+          noticesCreated += ingestRes.noticesCreated;
+        }
       }
 
       if (pullRes.nextCursorSeq > pullCursor) {
@@ -2317,6 +2597,10 @@ final class FileSyncEngine implements SyncStateStore {
     // any format 2 sync completes.
     markFormat2SyncOccurred(atUtc: completedAtUtc);
 
+    final skippedOversizedList = skippedOversizedByPath.values.toList(
+      growable: false,
+    )..sort((a, b) => a.relPath.compareTo(b.relPath));
+
     return FileSyncRunResult(
       pushedOps: pushedOps,
       duplicateOps: duplicateOps,
@@ -2324,6 +2608,11 @@ final class FileSyncEngine implements SyncStateStore {
       appliedOps: appliedOps,
       skippedPrivateOps: skippedPrivateOps,
       skippedBlockedDeleteOps: skippedBlockedDeleteOps,
+      skippedIgnoredOps: skippedIgnoredOps,
+      skippedOversizedOps: skippedOversizedOps,
+      skippedOversizedFiles: List<OversizedSyncSkippedFile>.unmodifiable(
+        skippedOversizedList,
+      ),
       conflictsCreated: conflictsCreated,
       placeholdersCreated: placeholdersCreated,
       noticesCreated: noticesCreated,
@@ -5123,7 +5412,8 @@ final class FileSyncEngine implements SyncStateStore {
       return false;
     }
     if (relPath == FileVaultLayout.privateFolderMarker ||
-        relPath.endsWith('/${FileVaultLayout.privateFolderMarker}')) {
+        relPath.endsWith('/${FileVaultLayout.privateFolderMarker}') ||
+        FileVaultLayout.isRulesFilePath(relPath)) {
       return false;
     }
     return byteSize > config.mobileOnDemandThresholdBytes;
@@ -5326,6 +5616,187 @@ final class FileSyncEngine implements SyncStateStore {
         }
       }
     });
+  }
+
+  bool _isOpIgnoredForSync(SyncOpEnvelope op) {
+    final matcher = vault.rulesMatcher;
+    if (matcher.config.ignoreRules.every((r) => !r.enabled)) {
+      return false;
+    }
+    switch (op.opType) {
+      case FileSyncOpTypes.filePut:
+      case FileSyncOpTypes.fileDelete:
+        final rel = op.payload['rel_path'] as String?;
+        if (rel != null && rel.isNotEmpty) {
+          return matcher.isIgnored(rel, isDirectory: false);
+        }
+        final existing = vault.index.byId(op.entityId);
+        if (existing != null) {
+          return matcher.isIgnored(existing.relPath, isDirectory: false);
+        }
+        return false;
+      case FileSyncOpTypes.fileMove:
+        final newRel = op.payload['new_rel_path'] as String?;
+        if (newRel != null && newRel.isNotEmpty) {
+          return matcher.isIgnored(newRel, isDirectory: false);
+        }
+        final oldRel = op.payload['old_rel_path'] as String?;
+        return oldRel != null &&
+            oldRel.isNotEmpty &&
+            matcher.isIgnored(oldRel, isDirectory: false);
+      case FileSyncOpTypes.folderCreate:
+      case FileSyncOpTypes.folderDelete:
+        final rel = (op.payload['rel_path'] as String?) ?? op.entityId;
+        return rel.isNotEmpty && matcher.isIgnored(rel, isDirectory: true);
+      case FileSyncOpTypes.folderMove:
+        final newRel = op.payload['new_rel_path'] as String?;
+        if (newRel != null && newRel.isNotEmpty) {
+          return matcher.isIgnored(newRel, isDirectory: true);
+        }
+        return false;
+      default:
+        final fileId = (op.payload['file_id'] as String?) ?? '';
+        if (fileId.isNotEmpty) {
+          final rec = vault.index.byId(fileId);
+          if (rec != null &&
+              matcher.isIgnored(rec.relPath, isDirectory: false)) {
+            return true;
+          }
+        }
+        return false;
+    }
+  }
+
+  ({String fileId, String relPath, int byteSize})? _oversizedRemotePutInfo(
+    SyncOpEnvelope op,
+  ) {
+    if (op.entityType != FileSyncEntityTypes.vaultFile ||
+        op.opType != FileSyncOpTypes.filePut) {
+      return null;
+    }
+    final relPath = op.payload['rel_path'] as String? ?? '';
+    final byteSize = (op.payload['byte_size'] as num?)?.toInt() ?? 0;
+    if (relPath.isEmpty || !_exceedsMaxFileSize(byteSize, relPath: relPath)) {
+      return null;
+    }
+    return (fileId: op.entityId, relPath: relPath, byteSize: byteSize);
+  }
+
+  bool _opTouchesRulesFile(SyncOpEnvelope op) {
+    if (op.entityType != FileSyncEntityTypes.vaultFile) {
+      return false;
+    }
+    for (final key in const <String>[
+      'rel_path',
+      'new_rel_path',
+      'old_rel_path',
+    ]) {
+      final value = op.payload[key] as String?;
+      if (value != null && FileVaultLayout.isRulesFilePath(value)) {
+        return true;
+      }
+    }
+    final existing = vault.index.byId(op.entityId);
+    return existing != null &&
+        FileVaultLayout.isRulesFilePath(existing.osRelPath);
+  }
+
+  /// Inserts or refreshes a deduplicated `oversized_file_skipped` notice for
+  /// [relPath]. Returns `true` when a new notice row was created.
+  bool _upsertOversizedNotice({
+    String? fileId,
+    required String relPath,
+    String? localRelPath,
+    required int byteSize,
+    required String direction,
+  }) {
+    final limit = effectiveMaxFileSizeBytes;
+    final nowUtc = _now().toUtc();
+    final nowIso = nowUtc.toIso8601String();
+    final sizeLabel = _formatBytesCompact(byteSize);
+    final limitLabel = _formatBytesCompact(limit);
+    final message = direction == 'download'
+        ? '已跳过拉取超大文件 "$relPath"（$sizeLabel，超过单文件同步上限 $limitLabel）；本地原有文件未受影响。'
+        : '已跳过同步超大文件 "$relPath"（$sizeLabel，超过单文件同步上限 $limitLabel）；文件完整保留在本地。';
+    final detailJson = jsonEncode(<String, Object?>{
+      'byte_size': byteSize,
+      'limit_bytes': limit,
+      'direction': direction,
+    });
+    return vault.writeTransaction<bool>((db) {
+      final existing = db.select(
+        'SELECT id FROM sync_notices '
+        'WHERE kind = ? AND rel_path = ? AND acknowledged = 0 LIMIT 1',
+        <Object?>[oversizedSkippedNoticeKind, relPath],
+      );
+      if (existing.isNotEmpty) {
+        db.execute(
+          'UPDATE sync_notices SET file_id = COALESCE(?, file_id), '
+          'local_rel_path = COALESCE(?, local_rel_path), '
+          'message = ?, detail_json = ?, created_at = ? '
+          'WHERE id = ?',
+          <Object?>[
+            fileId,
+            localRelPath,
+            message,
+            detailJson,
+            nowIso,
+            existing.first['id'] as String,
+          ],
+        );
+        return false;
+      }
+      db.execute(
+        'INSERT INTO sync_notices '
+        '(id, kind, file_id, rel_path, local_rel_path, message, detail_json, acknowledged, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)',
+        <Object?>[
+          generateUuidV7(timestamp: nowUtc),
+          oversizedSkippedNoticeKind,
+          fileId,
+          relPath,
+          localRelPath,
+          message,
+          detailJson,
+          nowIso,
+        ],
+      );
+      return true;
+    });
+  }
+
+  void _acknowledgeOversizedNoticesFor({
+    String? fileId,
+    required String relPath,
+  }) {
+    vault.writeTransaction<void>((db) {
+      if (fileId != null && fileId.isNotEmpty) {
+        db.execute(
+          'UPDATE sync_notices SET acknowledged = 1 '
+          'WHERE kind = ? AND acknowledged = 0 AND (file_id = ? OR rel_path = ?)',
+          <Object?>[oversizedSkippedNoticeKind, fileId, relPath],
+        );
+      } else {
+        db.execute(
+          'UPDATE sync_notices SET acknowledged = 1 '
+          'WHERE kind = ? AND acknowledged = 0 AND rel_path = ?',
+          <Object?>[oversizedSkippedNoticeKind, relPath],
+        );
+      }
+    });
+  }
+
+  static String _formatBytesCompact(int bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+    }
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    return '$bytes B';
   }
 
   void _recordNotice({
@@ -6452,12 +6923,16 @@ final class _ApplyOpOutcome {
     this.placeholderCreated = false,
     this.noticesCreated = 0,
     this.missingSha256,
+    this.skippedIgnored = false,
+    this.skippedOversized = false,
   });
 
   final bool conflictCreated;
   final bool placeholderCreated;
   final int noticesCreated;
   final String? missingSha256;
+  final bool skippedIgnored;
+  final bool skippedOversized;
 }
 
 final class _FileSyncMetaRow {

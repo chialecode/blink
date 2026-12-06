@@ -19,6 +19,7 @@ import 'package:blink_client/ui/migration_page.dart';
 import 'package:blink_client/ui/sync_conflict_dialog.dart';
 import 'package:blink_client/ui/sync_settings_section.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
+import 'package:blink_client/ui/vault_rules_settings_section.dart';
 
 /// Opens `#71` [BlinkMigrationPage] inside a responsive modal dialog wired to
 /// [BlinkWorkspaceController]'s pause/close and format-reload lifecycle hooks
@@ -886,6 +887,8 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                   isMobilePlatform: isMobilePlatform,
                   compactPadding: isCompactWidth,
                   labelWidth: labelWidth,
+                  onOpenFilesAndFoldersSettings: () => workspace
+                      .selectSettingsCategory(SettingsCategory.filesAndFolders),
                   onOpenConflicts: () {
                     showDialog<void>(
                       context: context,
@@ -1871,6 +1874,10 @@ class _FilesAndFoldersSettingsSectionState
               ),
             ],
           ),
+          const SizedBox(height: 18),
+          Divider(height: 1, color: tokens.borderHairline),
+          const SizedBox(height: 16),
+          BlinkVaultRulesSettingsSection(workspace: widget.workspace),
         ],
       ),
     );

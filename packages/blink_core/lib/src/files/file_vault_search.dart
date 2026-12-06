@@ -4,8 +4,10 @@ import 'package:sqlite3/sqlite3.dart';
 import '../models/blink_models.dart';
 import '../search/fts_search_service.dart';
 import 'file_vault_derivation_models.dart';
+import 'file_vault_layout.dart';
 import 'file_vault_models.dart';
 import 'path_rules.dart' as rules;
+import 'vault_rules.dart';
 
 /// Format 2 isolated CJK FTS5 search service backed by `.blink/index/fts.db`
 /// (`INV-03`, `INV-09`, `SPK-FV-02` `fts_doc_map` O(1) `rowid` deletion).
@@ -28,11 +30,17 @@ abstract interface class FileVaultSearchService {
   /// Searches `fts_normal` (and `fts_private` only when [scope] is
   /// [PrivacyScope.localWithPrivate]), validating hits against active files
   /// (`v_normal_vault_files` under [PrivacyScope.normalOnly]).
+  ///
+  /// Workspace meta docs and directories configured with
+  /// `excludeFromDefaultSearchAndLinks` are omitted unless [includeExcluded]
+  /// is `true`. [includeExcluded] NEVER bypasses [PrivacyScope.normalOnly]
+  /// (`INV-03`).
   Future<List<FileSearchHit>> search(
     String query, {
     PrivacyScope scope = PrivacyScope.localWithPrivate,
     List<String>? docKinds,
     FileVaultMode? mode,
+    bool includeExcluded = false,
     int limit = 50,
   });
 }
@@ -164,11 +172,13 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
     required this._mainDb,
     required this._ftsDb,
     required this._foldersProvider,
+    this._rulesProvider,
   });
 
   final MainDbProvider _mainDb;
   final MainDbProvider _ftsDb;
   final FileVaultFolderSettings Function() _foldersProvider;
+  final VaultRulesMatcher Function()? _rulesProvider;
   final Expando<bool> _docMapVerified = Expando<bool>(
     'fv_fts_doc_map_verified',
   );
@@ -223,6 +233,7 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
     PrivacyScope scope = PrivacyScope.localWithPrivate,
     List<String>? docKinds,
     FileVaultMode? mode,
+    bool includeExcluded = false,
     int limit = 50,
   }) async {
     if (limit <= 0) {
@@ -236,7 +247,8 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
     final ftsDb = _ftsDb();
     final mainDb = _mainDb();
     final folders = _foldersProvider();
-    final pageSize = mode == null
+    final rulesMatcher = _rulesProvider?.call();
+    final pageSize = (mode == null && includeExcluded)
         ? limit.clamp(16, 256)
         : (limit * 4).clamp(64, 256);
 
@@ -311,7 +323,23 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
       if (scope == PrivacyScope.normalOnly && meta.isPrivate) {
         continue;
       }
+      if (FileVaultLayout.isRulesFilePath(meta.osRelPath)) {
+        continue;
+      }
+      final fileScope =
+          rulesMatcher?.scopeForPath(meta.relPath) ?? VaultFileScope.normal;
+      if (fileScope.isIgnored) {
+        continue;
+      }
+      if (!includeExcluded && fileScope.excludeFromDefaultSearch) {
+        continue;
+      }
       if (mode != null && !_matchesMode(meta, mode, folders)) {
+        continue;
+      }
+      if (mode == FileVaultMode.notes &&
+          !includeExcluded &&
+          fileScope.excludeFromNotes) {
         continue;
       }
       results.add(
@@ -327,6 +355,8 @@ final class SqliteFileVaultSearchService implements FileVaultSearchService {
               ? PrivacyLevel.private
               : PrivacyLevel.normal,
           updatedAtUtc: hit.updatedAtUtc,
+          isWorkspaceMetaDoc: fileScope.isWorkspaceMetaDoc,
+          isExcludedScope: fileScope.isExcludedByDirectoryScope,
         ),
       );
     }

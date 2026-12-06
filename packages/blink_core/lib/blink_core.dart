@@ -44,7 +44,8 @@ export 'src/files/file_link_service.dart'
         VaultFileLookupSnapshot;
 export 'src/files/file_privacy_service.dart'
     show DefaultFilePrivacyService, FilePrivacyService;
-export 'src/files/file_vault.dart' show FileVault, FileVaultConfig;
+export 'src/files/file_vault.dart'
+    show FileVault, FileVaultConfig, VaultRulesApplyResult;
 export 'src/files/file_vault_derivation_models.dart'
     show
         AttachmentPlacement,
@@ -151,6 +152,20 @@ export 'src/files/trash_store.dart' show DefaultTrashStore, TrashStore;
 export 'src/files/vault_file_index.dart' show VaultFileIndex;
 export 'src/files/vault_file_writer.dart'
     show DefaultVaultFileWriter, VaultFileWriter;
+export 'src/files/vault_rules.dart'
+    show
+        VaultDirectoryScopeRule,
+        VaultFileScope,
+        VaultIgnoreRule,
+        VaultIgnoreRuleKind,
+        VaultRulesConfig,
+        VaultRulesLoadResult,
+        VaultRulesMatcher,
+        VaultRulesStore,
+        WorkspaceMetaDocRule,
+        WorkspaceMetaDocRuleKind,
+        defaultSyncMaxFileSizeBytes,
+        vaultRulesSchemaVersion;
 export 'src/files/vault_scanner.dart'
     show DefaultVaultScanner, VaultScanner, VaultScannerConfig;
 export 'src/files/vault_watcher.dart'
@@ -252,6 +267,7 @@ export 'src/sync/file_sync_models.dart'
         FileSyncRowEntityHandler,
         FileSyncRunResult,
         LegacyEntryFileMatch,
+        OversizedSyncSkippedFile,
         SyncTargetPlatformCapabilities;
 export 'src/sync/file_sync_path_mapper.dart'
     show

@@ -228,6 +228,12 @@ abstract final class FileVaultDiagnosticCodes {
 
   /// Batch move undo refused because a rewritten file changed after the batch.
   static const String moveUndoConflict = 'move_undo_conflict';
+
+  /// `.blink-rules.json` is invalid or contains an unsafe rule pattern.
+  static const String rulesInvalid = 'vault_rules_invalid';
+
+  /// File exceeds the configured single-file sync size limit (`INV-11`).
+  static const String fileSizeLimitExceeded = 'vault_file_size_limit_exceeded';
 }
 
 /// One active or tombstoned row of `vault_files`.
@@ -533,20 +539,27 @@ final class ScanReport {
     this.moved = 0,
     this.deleted = 0,
     this.unchanged = 0,
+    this.prunedIgnored = 0,
     this.pendingDeleteBatchId,
     this.pendingDeleteCount = 0,
     List<String> skippedNestedVaults = const <String>[],
+    List<String> skippedOversizedHashPaths = const <String>[],
     this.vaultUnavailable = false,
     this.elapsed = Duration.zero,
     List<String> addedFileIds = const <String>[],
     List<String> modifiedFileIds = const <String>[],
     List<ScannedFileMove> movedFiles = const <ScannedFileMove>[],
     List<String> deletedFileIds = const <String>[],
+    List<String> prunedIgnoredFileIds = const <String>[],
   }) : skippedNestedVaults = List<String>.unmodifiable(skippedNestedVaults),
+       skippedOversizedHashPaths = List<String>.unmodifiable(
+         skippedOversizedHashPaths,
+       ),
        addedFileIds = List<String>.unmodifiable(addedFileIds),
        modifiedFileIds = List<String>.unmodifiable(modifiedFileIds),
        movedFiles = List<ScannedFileMove>.unmodifiable(movedFiles),
-       deletedFileIds = List<String>.unmodifiable(deletedFileIds);
+       deletedFileIds = List<String>.unmodifiable(deletedFileIds),
+       prunedIgnoredFileIds = List<String>.unmodifiable(prunedIgnoredFileIds);
 
   final int added;
   final int modified;
@@ -556,12 +569,20 @@ final class ScanReport {
   final int deleted;
   final int unchanged;
 
+  /// Index rows pruned because they now match a Layer 1 ignore rule
+  /// (user files on disk remain completely untouched, `INV-01`).
+  final int prunedIgnored;
+
   /// Set when > 20 files or > 10 % of indexed files vanished in one pass.
   final String? pendingDeleteBatchId;
   final int pendingDeleteCount;
 
   /// `os_rel_path` of nested vault roots that were not entered (`INV-06`).
   final List<String> skippedNestedVaults;
+
+  /// `os_rel_path` of files whose size exceeded `syncMaxFileSizeBytes`, so
+  /// scan hashing was skipped to avoid blocking on huge local binaries (`INV-11`).
+  final List<String> skippedOversizedHashPaths;
 
   /// Root missing / `vault.json` invalid: nothing was deleted (`INV-11`).
   final bool vaultUnavailable;
@@ -578,6 +599,9 @@ final class ScanReport {
 
   /// `file_id`s tombstoned during this pass.
   final List<String> deletedFileIds;
+
+  /// `file_id`s pruned from `vault_files` because they matched a Layer 1 ignore rule.
+  final List<String> prunedIgnoredFileIds;
 }
 
 /// Bytes plus their SHA-256, used by writers and history.

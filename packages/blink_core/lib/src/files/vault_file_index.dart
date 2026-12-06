@@ -233,6 +233,21 @@ final class VaultFileIndex {
     });
   }
 
+  /// Removes an indexed row because its path is now covered by a Layer 1
+  /// complete-ignore rule.
+  ///
+  /// Unlike [markDeleted], this does NOT tombstone `deleted_at` (so file-level
+  /// sync never emits a `file.delete` that would trash the file on peers) and
+  /// NEVER touches user files on disk (`INV-01`). Cascading foreign keys clean
+  /// derived rows and `file_sync_meta`; callers must also remove any FTS rows.
+  void deleteForIgnored(String fileId) {
+    _runWriteTx<void>((db) {
+      db.execute('DELETE FROM vault_files WHERE file_id = ?', <Object?>[
+        fileId,
+      ]);
+    });
+  }
+
   /// Revives a tombstoned row at [osRelPath] (trash restore, sync resurrect).
   void restore(String fileId, String osRelPath) {
     _runWriteTx<void>((db) {

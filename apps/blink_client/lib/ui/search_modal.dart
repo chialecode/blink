@@ -213,6 +213,7 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
             final error = widget.controller.errorMessage;
             final includePrivate =
                 widget.controller.scope == PrivacyScope.localWithPrivate;
+            final includeExcluded = widget.controller.includeExcludedScopes;
 
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -277,6 +278,60 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                   ),
                 ),
                 Divider(height: 1, color: tokens.borderHairline),
+                if (isFileMode) ...<Widget>[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        FilterChip(
+                          key: const Key('search_include_excluded_toggle'),
+                          selected: includeExcluded,
+                          showCheckmark: false,
+                          visualDensity: VisualDensity.compact,
+                          backgroundColor: tokens.canvas,
+                          selectedColor: tokens.accentSubtle,
+                          side: BorderSide(
+                            color: includeExcluded
+                                ? tokens.accentPrimary
+                                : tokens.borderHairline,
+                          ),
+                          avatar: Icon(
+                            includeExcluded
+                                ? Icons.rule_folder_rounded
+                                : Icons.rule_folder_outlined,
+                            size: 14,
+                            color: includeExcluded
+                                ? tokens.accentPrimary
+                                : tokens.textSecondary,
+                          ),
+                          label: Text(
+                            includeExcluded ? '已包含元文档与排除目录' : '包含元文档与排除目录',
+                            style: BlinkTypography.metaLabel(
+                              tokens,
+                              color: includeExcluded
+                                  ? tokens.accentPrimary
+                                  : tokens.textSecondary,
+                            ),
+                          ),
+                          onSelected:
+                              widget.controller.setIncludeExcludedScopes,
+                        ),
+                        if (!includeExcluded)
+                          Text(
+                            '默认排除工作区元文档及排除目录',
+                            style: BlinkTypography.metaLabel(
+                              tokens,
+                              color: tokens.textMuted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  Divider(height: 1, color: tokens.borderHairline),
+                ],
                 if (error != null)
                   Padding(
                     padding: const EdgeInsets.all(14),
@@ -317,12 +372,28 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                 else if (isEmptyResults)
                   Expanded(
                     child: Center(
-                      child: Text(
-                        '未找到匹配结果',
-                        style: BlinkTypography.body(
-                          tokens,
-                          color: tokens.textMuted,
-                        ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            '未找到匹配结果',
+                            style: BlinkTypography.body(
+                              tokens,
+                              color: tokens.textMuted,
+                            ),
+                          ),
+                          if (isFileMode && !includeExcluded) ...<Widget>[
+                            const SizedBox(height: 8),
+                            TextButton(
+                              key: const Key(
+                                'search_empty_include_excluded_button',
+                              ),
+                              onPressed: () => widget.controller
+                                  .setIncludeExcludedScopes(true),
+                              child: const Text('包含元文档与排除目录重新搜索'),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                   )
@@ -410,6 +481,47 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                                           '🔒 私密',
                                           style: BlinkTypography.badge(
                                             color: tokens.privacyPrivate,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    if (hit.isWorkspaceMetaDoc) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: tokens.sidebar,
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '元文档',
+                                          style: BlinkTypography.badge(
+                                            color: tokens.textSecondary,
+                                          ),
+                                        ),
+                                      ),
+                                    ] else if (hit.isExcludedScope) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: tokens.statusWarnSubtle,
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '排除目录',
+                                          style: BlinkTypography.badge(
+                                            color: tokens.statusWarn,
                                           ),
                                         ),
                                       ),

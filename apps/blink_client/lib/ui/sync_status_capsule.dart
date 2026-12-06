@@ -64,7 +64,9 @@ class BlinkSyncStatusCapsule extends StatelessWidget {
       case BlinkSyncUiStatus.unconfigured:
         return sync.isHostRunning ? '局域网服务运行中' : '未配置';
       case BlinkSyncUiStatus.idleSynced:
-        return '已同步';
+        return sync.oversizedSkippedCount > 0
+            ? '已同步 · ${sync.oversizedSkippedCount} 个超大文件跳过'
+            : '已同步';
       case BlinkSyncUiStatus.syncing:
         return '同步中…';
       case BlinkSyncUiStatus.offlinePending:
@@ -357,15 +359,26 @@ _SyncStatusPresentation _describeStatus(
         dotColor: tokens.textMuted,
       );
     case BlinkSyncUiStatus.idleSynced:
+      final oversized = sync.oversizedSkippedCount;
+      final parts = <String>[
+        '已同步',
+        if (sync.lastSkippedPrivateCount > 0)
+          '${sync.lastSkippedPrivateCount} 条私密内容仅保留本地',
+        if (oversized > 0) '$oversized 个超大文件跳过同步',
+      ];
       return _SyncStatusPresentation(
-        icon: Icons.cloud_done_outlined,
-        label: sync.lastSkippedPrivateCount > 0
-            ? '已同步 · ${sync.lastSkippedPrivateCount} 条私密内容仅保留本地'
-            : '已同步',
-        semanticsLabel: '已同步，无待同步内容',
-        foreground: tokens.statusOk,
-        background: tokens.statusOkSubtle,
-        dotColor: tokens.statusOk,
+        icon: oversized > 0
+            ? Icons.info_outline_rounded
+            : Icons.cloud_done_outlined,
+        label: parts.join(' · '),
+        semanticsLabel: oversized > 0
+            ? '已同步，有 $oversized 个超大文件因超过单文件上限已跳过并保留在本地'
+            : '已同步，无待同步内容',
+        foreground: oversized > 0 ? tokens.statusWarn : tokens.statusOk,
+        background: oversized > 0
+            ? tokens.statusWarnSubtle
+            : tokens.statusOkSubtle,
+        dotColor: oversized > 0 ? tokens.statusWarn : tokens.statusOk,
       );
     case BlinkSyncUiStatus.offlinePending:
       return _SyncStatusPresentation(
