@@ -9,6 +9,7 @@ import 'package:blink_client/application/editor_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/bfm_preview_view.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
+import 'package:blink_client/ui/quick_note_insert_menu.dart';
 
 /// Feishu-style contextual resource sidebar for Quick Memos (`小记`).
 class BlinkMemosSidebar extends StatelessWidget {
@@ -640,16 +641,19 @@ class _BlinkMemosPageState extends State<BlinkMemosPage>
   }
 
   void _insertTaskSnippet() {
-    final value = _editor.textController.value;
-    if (BlinkSyntaxTextController.isValueComposing(value)) {
+    if (!QuickNoteInsertHelper.apply(
+      _editor.textController,
+      QuickNoteInsertAction.todo,
+    )) {
       return;
     }
-    final text = value.text;
-    final offset = value.selection.isValid
-        ? value.selection.start.clamp(0, text.length)
-        : text.length;
-    final needsNewline = offset > 0 && text[offset - 1] != '\n';
-    _insertSnippet(needsNewline ? '\n- [ ] ' : '- [ ] ');
+    _focusNode.requestFocus();
+  }
+
+  void _handleQuickInsertApplied(QuickNoteInsertAction action) {
+    if (action == QuickNoteInsertAction.privateTag) {
+      _editor.setPrivacyLocked(true);
+    }
   }
 
   Future<void> _attachFileToComposer() async {
@@ -923,6 +927,7 @@ class _BlinkMemosPageState extends State<BlinkMemosPage>
                   onCancelEdit: _cancelEditingMemo,
                   onInsertTag: () => _insertSnippet('#'),
                   onInsertTask: _insertTaskSnippet,
+                  onQuickInsertApplied: _handleQuickInsertApplied,
                   onAttachFile: _attachFileToComposer,
                   onTogglePrivate: _toggleComposerPrivate,
                 ),
@@ -2193,6 +2198,7 @@ class _MemoCapsuleComposer extends StatelessWidget {
     required this.onCancelEdit,
     required this.onInsertTag,
     required this.onInsertTask,
+    required this.onQuickInsertApplied,
     required this.onAttachFile,
     required this.onTogglePrivate,
   });
@@ -2209,6 +2215,7 @@ class _MemoCapsuleComposer extends StatelessWidget {
   final Future<void> Function() onCancelEdit;
   final VoidCallback onInsertTag;
   final VoidCallback onInsertTask;
+  final ValueChanged<QuickNoteInsertAction> onQuickInsertApplied;
   final Future<void> Function() onAttachFile;
   final VoidCallback onTogglePrivate;
 
@@ -2378,6 +2385,12 @@ class _MemoCapsuleComposer extends StatelessWidget {
                     runSpacing: 4,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: <Widget>[
+                      BlinkQuickNoteInsertButton(
+                        controller: editor.textController,
+                        focusNode: focusNode,
+                        onInserted: onQuickInsertApplied,
+                      ),
+                      const SizedBox(width: 2),
                       actionPill(
                         buttonKey: const Key('composer_tag_button'),
                         icon: Icons.tag_rounded,
@@ -2622,25 +2635,38 @@ class _MemoCapsuleComposer extends StatelessWidget {
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: <Widget>[
-                        IconButton(
-                          key: const Key('mobile_composer_more'),
+                        BlinkQuickNoteInsertButton(
+                          buttonKey: const Key('mobile_composer_more'),
                           tooltip: '更多输入选项',
-                          constraints: const BoxConstraints(
-                            minWidth: 44,
-                            minHeight: 44,
-                          ),
-                          onPressed: () => unawaited(
-                            _openMobileMoreSheet(
-                              context,
-                              tokens,
-                              hasPrivate: hasPrivate,
+                          controller: editor.textController,
+                          focusNode: focusNode,
+                          isMobile: true,
+                          onInserted: onQuickInsertApplied,
+                          mobileExtraActions: <QuickNoteSheetExtraAction>[
+                            QuickNoteSheetExtraAction(
+                              itemKey: const Key('mobile_more_attach'),
+                              enabled: hasOpenVault,
+                              icon: Icons.attach_file_rounded,
+                              iconColor: tokens.textPrimary,
+                              label: '添加附件',
+                              onTap: () => unawaited(onAttachFile()),
                             ),
-                          ),
-                          icon: Icon(
-                            Icons.add_circle_outline_rounded,
-                            size: 24,
-                            color: tokens.textSecondary,
-                          ),
+                            QuickNoteSheetExtraAction(
+                              itemKey: const Key('mobile_more_private'),
+                              icon: hasPrivate
+                                  ? Icons.lock_rounded
+                                  : Icons.lock_open_rounded,
+                              iconColor: tokens.privacyPrivate,
+                              label: hasPrivate ? '取消私密' : '设为私密',
+                              labelColor: hasPrivate
+                                  ? tokens.privacyPrivate
+                                  : tokens.textPrimary,
+                              subtitle: hasPrivate
+                                  ? '当前仅存本机，点击恢复常规小记'
+                                  : '私密内容仅存本机，不上传云端',
+                              onTap: onTogglePrivate,
+                            ),
+                          ],
                         ),
                         Expanded(
                           child: Container(
@@ -2725,101 +2751,6 @@ class _MemoCapsuleComposer extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-
-  Future<void> _openMobileMoreSheet(
-    BuildContext context,
-    BlinkColorTokens tokens, {
-    required bool hasPrivate,
-  }) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: tokens.canvas,
-      showDragHandle: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              ListTile(
-                key: const Key('mobile_more_tag'),
-                leading: Icon(Icons.tag_rounded, color: tokens.accentPrimary),
-                title: Text(
-                  '插入标签 (#)',
-                  style: BlinkTypography.controlLabel(tokens),
-                ),
-                onTap: () {
-                  Navigator.of(sheetContext).pop();
-                  onInsertTag();
-                },
-              ),
-              ListTile(
-                key: const Key('mobile_more_task'),
-                leading: Icon(
-                  Icons.check_box_outlined,
-                  color: tokens.accentPrimary,
-                ),
-                title: Text(
-                  '插入待办 (- [ ])',
-                  style: BlinkTypography.controlLabel(tokens),
-                ),
-                onTap: () {
-                  Navigator.of(sheetContext).pop();
-                  onInsertTask();
-                },
-              ),
-              ListTile(
-                key: const Key('mobile_more_attach'),
-                enabled: hasOpenVault,
-                leading: Icon(
-                  Icons.attach_file_rounded,
-                  color: tokens.textPrimary,
-                ),
-                title: Text(
-                  '添加附件',
-                  style: BlinkTypography.controlLabel(tokens),
-                ),
-                onTap: () {
-                  Navigator.of(sheetContext).pop();
-                  unawaited(onAttachFile());
-                },
-              ),
-              ListTile(
-                key: const Key('mobile_more_private'),
-                leading: Icon(
-                  hasPrivate ? Icons.lock_rounded : Icons.lock_open_rounded,
-                  color: tokens.privacyPrivate,
-                ),
-                title: Text(
-                  hasPrivate ? '取消私密' : '设为私密',
-                  style: BlinkTypography.controlLabel(tokens).copyWith(
-                    color: hasPrivate
-                        ? tokens.privacyPrivate
-                        : tokens.textPrimary,
-                  ),
-                ),
-                subtitle: Text(
-                  hasPrivate ? '当前仅存本机，点击恢复常规小记' : '私密内容仅存本机，不上传云端',
-                  style: BlinkTypography.metaLabel(
-                    tokens,
-                    color: tokens.textMuted,
-                  ),
-                ),
-                onTap: () {
-                  Navigator.of(sheetContext).pop();
-                  onTogglePrivate();
-                },
-              ),
-              const SizedBox(height: 8),
-            ],
-          ),
-        );
-      },
     );
   }
 }

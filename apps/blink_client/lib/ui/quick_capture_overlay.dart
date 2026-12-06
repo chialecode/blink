@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/editor_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
+import 'package:blink_client/ui/quick_note_insert_menu.dart';
 
 /// Floating global Quick Capture capsule (`Ctrl/Cmd + N` outside `小记` mode)
 /// (`docs/ui.md` §4.5, `SPK-02` CJK IME safe).
@@ -31,6 +32,8 @@ class BlinkQuickCaptureOverlay extends StatefulWidget {
 }
 
 class _BlinkQuickCaptureOverlayState extends State<BlinkQuickCaptureOverlay> {
+  static const BfmEngine _bfm = BfmEngine();
+
   late final BlinkSyntaxTextController _textController;
   final FocusNode _focusNode = FocusNode();
   bool _submitting = false;
@@ -141,14 +144,47 @@ class _BlinkQuickCaptureOverlayState extends State<BlinkQuickCaptureOverlay> {
     }
   }
 
+  bool _hasPrivateState() =>
+      widget.workspace.fileWorkspace.quickCapturePrivate ||
+      _bfm.parse(_textController.text).hasPrivateToken;
+
+  void _toggleQuickCapturePrivate() {
+    if (BlinkSyntaxTextController.isValueComposing(_textController.value)) {
+      return;
+    }
+    if (_hasPrivateState()) {
+      final currentText = _textController.text;
+      final cleaned = _bfm.stripPrivateTokens(currentText);
+      if (cleaned != currentText) {
+        final nextOffset = _textController.selection.isValid
+            ? _textController.selection.baseOffset.clamp(0, cleaned.length)
+            : cleaned.length;
+        _textController.value = TextEditingValue(
+          text: cleaned,
+          selection: TextSelection.collapsed(offset: nextOffset),
+          composing: TextRange.empty,
+        );
+      }
+      widget.workspace.fileWorkspace.updateQuickCaptureDraft(
+        text: cleaned,
+        isPrivate: false,
+      );
+    } else {
+      widget.workspace.fileWorkspace.updateQuickCaptureDraft(isPrivate: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = BlinkColorTokens.of(context);
 
     return ListenableBuilder(
-      listenable: widget.workspace.fileWorkspace,
+      listenable: Listenable.merge(<Listenable>[
+        widget.workspace.fileWorkspace,
+        _textController,
+      ]),
       builder: (context, _) {
-        final isPrivate = widget.workspace.fileWorkspace.quickCapturePrivate;
+        final isPrivate = _hasPrivateState();
         final canSubmit =
             !_submitting && _textController.text.trim().isNotEmpty;
 
@@ -238,120 +274,152 @@ class _BlinkQuickCaptureOverlayState extends State<BlinkQuickCaptureOverlay> {
                             const SizedBox(height: 8),
                             Divider(height: 1, color: tokens.borderHairline),
                             const SizedBox(height: 8),
-                            Row(
-                              children: <Widget>[
-                                IconButton(
-                                  key: const Key('quick_capture_insert_tag'),
-                                  tooltip: '插入标签 #',
-                                  visualDensity: VisualDensity.compact,
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 30,
-                                    minHeight: 30,
-                                  ),
-                                  onPressed: () {
-                                    _textController.insertSnippetIfNotComposing(
-                                      '#',
-                                    );
-                                    _focusNode.requestFocus();
-                                  },
-                                  icon: Icon(
-                                    Icons.tag_rounded,
-                                    size: 17,
-                                    color: tokens.textSecondary,
-                                  ),
-                                ),
-                                IconButton(
-                                  key: const Key('quick_capture_insert_task'),
-                                  tooltip: '插入待办 - [ ]',
-                                  visualDensity: VisualDensity.compact,
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 30,
-                                    minHeight: 30,
-                                  ),
-                                  onPressed: () {
-                                    _textController.insertSnippetIfNotComposing(
-                                      '- [ ] ',
-                                    );
-                                    _focusNode.requestFocus();
-                                  },
-                                  icon: Icon(
-                                    Icons.check_box_outlined,
-                                    size: 17,
-                                    color: tokens.textSecondary,
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                InkWell(
-                                  key: const Key(
-                                    'quick_capture_private_toggle',
-                                  ),
-                                  borderRadius: BorderRadius.circular(999),
-                                  onTap: () => widget.workspace.fileWorkspace
-                                      .updateQuickCaptureDraft(
-                                        isPrivate: !isPrivate,
-                                      ),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
+                            LayoutBuilder(
+                              builder: (barContext, barConstraints) {
+                                final showShortcutHint =
+                                    barConstraints.maxWidth >= 430;
+                                return Row(
+                                  children: <Widget>[
+                                    BlinkQuickNoteInsertButton(
+                                      controller: _textController,
+                                      focusNode: _focusNode,
+                                      compact: true,
+                                      onInserted: (action) {
+                                        if (action ==
+                                            QuickNoteInsertAction.privateTag) {
+                                          widget.workspace.fileWorkspace
+                                              .updateQuickCaptureDraft(
+                                                isPrivate: true,
+                                              );
+                                        }
+                                      },
                                     ),
-                                    decoration: BoxDecoration(
-                                      color: isPrivate
-                                          ? tokens.privacySubtle
-                                          : Colors.transparent,
+                                    const SizedBox(width: 4),
+                                    IconButton(
+                                      key: const Key(
+                                        'quick_capture_insert_tag',
+                                      ),
+                                      tooltip: '插入标签 #',
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 30,
+                                        minHeight: 30,
+                                      ),
+                                      onPressed: () {
+                                        if (QuickNoteInsertHelper.apply(
+                                          _textController,
+                                          QuickNoteInsertAction.tag,
+                                        )) {
+                                          _focusNode.requestFocus();
+                                        }
+                                      },
+                                      icon: Icon(
+                                        Icons.tag_rounded,
+                                        size: 17,
+                                        color: tokens.textSecondary,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      key: const Key(
+                                        'quick_capture_insert_task',
+                                      ),
+                                      tooltip: '插入待办 - [ ]',
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 30,
+                                        minHeight: 30,
+                                      ),
+                                      onPressed: () {
+                                        if (QuickNoteInsertHelper.apply(
+                                          _textController,
+                                          QuickNoteInsertAction.todo,
+                                        )) {
+                                          _focusNode.requestFocus();
+                                        }
+                                      },
+                                      icon: Icon(
+                                        Icons.check_box_outlined,
+                                        size: 17,
+                                        color: tokens.textSecondary,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    InkWell(
+                                      key: const Key(
+                                        'quick_capture_private_toggle',
+                                      ),
                                       borderRadius: BorderRadius.circular(999),
-                                      border: Border.all(
-                                        color: isPrivate
-                                            ? tokens.privacyPrivate
-                                            : tokens.borderHairline,
-                                        width: 1,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: <Widget>[
-                                        Icon(
-                                          isPrivate
-                                              ? Icons.lock_rounded
-                                              : Icons.lock_open_rounded,
-                                          size: 13,
-                                          color: isPrivate
-                                              ? tokens.privacyPrivate
-                                              : tokens.textSecondary,
+                                      onTap: _toggleQuickCapturePrivate,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
                                         ),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          '私密',
-                                          style: BlinkTypography.metaLabel(
-                                            tokens,
+                                        decoration: BoxDecoration(
+                                          color: isPrivate
+                                              ? tokens.privacySubtle
+                                              : Colors.transparent,
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                          border: Border.all(
                                             color: isPrivate
                                                 ? tokens.privacyPrivate
-                                                : tokens.textSecondary,
+                                                : tokens.borderHairline,
+                                            width: 1,
                                           ),
                                         ),
-                                      ],
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: <Widget>[
+                                            Icon(
+                                              isPrivate
+                                                  ? Icons.lock_rounded
+                                                  : Icons.lock_open_rounded,
+                                              size: 13,
+                                              color: isPrivate
+                                                  ? tokens.privacyPrivate
+                                                  : tokens.textSecondary,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              '私密',
+                                              style: BlinkTypography.metaLabel(
+                                                tokens,
+                                                color: isPrivate
+                                                    ? tokens.privacyPrivate
+                                                    : tokens.textSecondary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                ),
-                                const Spacer(),
-                                Text(
-                                  'Ctrl+Enter 发送',
-                                  style: BlinkTypography.metaLabel(
-                                    tokens,
-                                    color: tokens.textMuted,
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                FilledButton(
-                                  key: const Key('quick_capture_submit_button'),
-                                  onPressed: canSubmit
-                                      ? () => unawaited(_submit())
-                                      : null,
-                                  child: const Text('发送'),
-                                ),
-                              ],
+                                    const Spacer(),
+                                    if (showShortcutHint) ...<Widget>[
+                                      Text(
+                                        'Ctrl+Enter 发送',
+                                        style: BlinkTypography.metaLabel(
+                                          tokens,
+                                          color: tokens.textMuted,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                    ],
+                                    FilledButton(
+                                      key: const Key(
+                                        'quick_capture_submit_button',
+                                      ),
+                                      onPressed: canSubmit
+                                          ? () => unawaited(_submit())
+                                          : null,
+                                      child: const Text('发送'),
+                                    ),
+                                  ],
+                                );
+                              },
                             ),
                           ],
                         ),
