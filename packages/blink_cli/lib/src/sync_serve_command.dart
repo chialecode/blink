@@ -16,7 +16,7 @@ final class BlinkSyncServeConfig {
     this.deviceName,
     this.enableMdns = true,
     this.issueInitialPairCode = false,
-    this.enableMirrorExporter = false,
+    this.syncConfig = const FileSyncConfig(),
   });
 
   final Directory vaultDir;
@@ -26,7 +26,7 @@ final class BlinkSyncServeConfig {
   final String? deviceName;
   final bool enableMdns;
   final bool issueInitialPairCode;
-  final bool enableMirrorExporter;
+  final FileSyncConfig syncConfig;
 }
 
 /// Active headless sync server handle exposing bound URI, initial pairing code,
@@ -34,13 +34,15 @@ final class BlinkSyncServeConfig {
 final class BlinkSyncServeHandle {
   BlinkSyncServeHandle._({
     required this.vault,
+    required this.syncEngine,
     required this.server,
     required this.discovery,
     this.initialPairingCode,
   });
 
-  final VaultManager vault;
-  final DirectShelfServer server;
+  final FileVault vault;
+  final FileSyncEngine syncEngine;
+  final FileDirectShelfServer server;
   final LanDiscovery discovery;
   final PairingCodeInfo? initialPairingCode;
 
@@ -55,7 +57,11 @@ final class BlinkSyncServeHandle {
       try {
         await server.stop();
       } finally {
-        await vault.checkpointAndClose();
+        try {
+          await syncEngine.dispose();
+        } finally {
+          await vault.close();
+        }
       }
     }
   }
@@ -68,18 +74,24 @@ final class BlinkSyncServeRunner {
     LanDiscoveryAdapter? discoveryAdapter,
     Map<String, String>? environment,
   }) async {
-    final vault = await VaultManager.open(
-      VaultConfig(
-        vaultDir: config.vaultDir,
-        expectedChannel: config.channel,
-        deviceName: config.deviceName,
-        enableMirrorExporter: config.enableMirrorExporter,
-      ),
+    final vault = await _openFormat2Vault(
+      vaultDir: config.vaultDir,
+      expectedChannel: config.channel,
+      deviceName: config.deviceName,
+      allowCreate: true,
     );
-    DirectShelfServer? server;
+    FileSyncEngine? syncEngine;
+    FileDirectShelfServer? server;
     LanDiscovery? discovery;
     try {
-      server = DirectShelfServer(vault: vault, deviceName: config.deviceName);
+      syncEngine = FileSyncEngine(vault: vault, config: config.syncConfig);
+      await vault.scanAndDerive();
+      await syncEngine.captureLocalChanges(opOrigin: 'external');
+
+      server = FileDirectShelfServer(
+        engine: syncEngine,
+        deviceName: config.deviceName,
+      );
       await server.start(host: config.host, port: config.port);
 
       final initialPair = config.issueInitialPairCode
@@ -93,15 +105,16 @@ final class BlinkSyncServeRunner {
       );
       if (config.enableMdns) {
         final instanceName =
-            'blink-${config.channel.wireValue}-${vault.localDeviceId.substring(0, 8)}';
+            'blink-${config.channel.wireValue}-${_shortIdPrefix(vault.deviceId)}';
         await discovery.startAdvertising(
           LanPeerAnnouncement(
             instanceName: instanceName,
             channel: config.channel,
-            vaultId: vault.metadata.vaultId,
-            deviceId: vault.localDeviceId,
+            vaultId: vault.meta.vaultId,
+            deviceId: vault.deviceId,
             deviceName: server.deviceName,
             port: server.port,
+            protocolVersion: currentFileSyncProtocolVersion,
             hostAddress: server.host,
           ),
         );
@@ -109,14 +122,25 @@ final class BlinkSyncServeRunner {
 
       return BlinkSyncServeHandle._(
         vault: vault,
+        syncEngine: syncEngine,
         server: server,
         discovery: discovery,
         initialPairingCode: initialPair,
       );
     } catch (_) {
-      await discovery?.dispose();
-      await server?.stop();
-      await vault.checkpointAndClose();
+      try {
+        await discovery?.dispose();
+      } finally {
+        try {
+          await server?.stop();
+        } finally {
+          try {
+            await syncEngine?.dispose();
+          } finally {
+            await vault.close();
+          }
+        }
+      }
       rethrow;
     }
   }
@@ -166,6 +190,10 @@ final class BlinkCliRunner {
           'error': error.code.wireCode,
           'message': error.message,
           'retryable': error.retryable,
+          if (error.diagnostics.isNotEmpty)
+            'diagnostics': error.diagnostics
+                .map((d) => d.toJson())
+                .toList(growable: false),
         }),
       );
       return _exitCodeForBlinkError(error.code);
@@ -275,7 +303,7 @@ final class SyncServeCommand extends Command<int> {
 
   @override
   String get description =>
-      'Serve direct BLINK LAN/Tailscale sync endpoints over a portable vault.';
+      'Serve direct BLINK LAN/Tailscale sync endpoints over a Format 2 file-native vault.';
 
   @override
   Future<int> run() async {
@@ -327,11 +355,12 @@ final class SyncServeCommand extends Command<int> {
         'url': handle.baseUri.toString(),
         'host': handle.server.host,
         'port': handle.port,
-        'channel': handle.vault.metadata.channel.wireValue,
-        'vault_id': handle.vault.metadata.vaultId,
-        'device_id': handle.vault.localDeviceId,
+        'channel': handle.vault.meta.channel.wireValue,
+        'vault_id': handle.vault.meta.vaultId,
+        'device_id': handle.vault.deviceId,
         'device_name': handle.server.deviceName,
-        'protocol_version': currentSyncProtocolVersion,
+        'format_version': handle.vault.meta.formatVersion,
+        'protocol_version': currentFileSyncProtocolVersion,
         'mdns_enabled': enableMdns,
         if (handle.initialPairingCode != null) ...<String, Object?>{
           'pairing_code': handle.initialPairingCode!.code,
@@ -382,7 +411,8 @@ final class SyncDevicesCommand extends Command<int> {
   String get name => 'devices';
 
   @override
-  String get description => 'List paired sync devices registered in a vault.';
+  String get description =>
+      'List paired sync devices registered in a Format 2 vault.';
 
   @override
   Future<int> run() async {
@@ -393,15 +423,15 @@ final class SyncDevicesCommand extends Command<int> {
       channel: channel,
       environment: _environment,
     );
-    final vault = await VaultManager.open(
-      VaultConfig(
-        vaultDir: vaultDir,
-        expectedChannel: channel,
-        enableMirrorExporter: false,
-      ),
+    final vault = await _openFormat2Vault(
+      vaultDir: vaultDir,
+      expectedChannel: channel,
+      allowCreate: false,
     );
+    FileSyncEngine? syncEngine;
     try {
-      final devices = await vault.syncEngine.listDevices();
+      syncEngine = FileSyncEngine(vault: vault);
+      final devices = await syncEngine.listDevices();
       _stdout.writeln(
         jsonEncode(<String, Object?>{
           'devices': devices
@@ -411,7 +441,11 @@ final class SyncDevicesCommand extends Command<int> {
       );
       return 0;
     } finally {
-      await vault.checkpointAndClose();
+      try {
+        await syncEngine?.dispose();
+      } finally {
+        await vault.close();
+      }
     }
   }
 }
@@ -445,27 +479,33 @@ final class SyncRevokeCommand extends Command<int> {
 
   @override
   String get description =>
-      'Revoke a paired sync device token hash in a vault.';
+      'Revoke a paired sync device token hash in a Format 2 vault.';
 
   @override
   Future<int> run() async {
     final results = argResults!;
     final channel = BlinkChannel.tryParse(results['channel'] as String)!;
     final deviceId = (results['device-id'] as String).trim();
+    if (deviceId.isEmpty) {
+      throw BlinkException(
+        code: BlinkErrorCode.invalidArgument,
+        message: '--device-id must not be empty',
+      );
+    }
     final vaultDir = _resolveVaultDir(
       cliOption: results['vault'] as String?,
       channel: channel,
       environment: _environment,
     );
-    final vault = await VaultManager.open(
-      VaultConfig(
-        vaultDir: vaultDir,
-        expectedChannel: channel,
-        enableMirrorExporter: false,
-      ),
+    final vault = await _openFormat2Vault(
+      vaultDir: vaultDir,
+      expectedChannel: channel,
+      allowCreate: false,
     );
+    FileSyncEngine? syncEngine;
     try {
-      final revoked = await vault.syncEngine.revokeDevice(deviceId);
+      syncEngine = FileSyncEngine(vault: vault);
+      final revoked = await syncEngine.revokeDevice(deviceId);
       if (!revoked) {
         throw BlinkException(
           code: BlinkErrorCode.notFound,
@@ -477,10 +517,66 @@ final class SyncRevokeCommand extends Command<int> {
       );
       return 0;
     } finally {
-      await vault.checkpointAndClose();
+      try {
+        await syncEngine?.dispose();
+      } finally {
+        await vault.close();
+      }
     }
   }
 }
+
+/// Opens an existing Format 2 vault (or creates a new Format 2 vault when
+/// [allowCreate] is `true` and the target folder has neither `vault.json` nor
+/// `.blink/`).
+///
+/// Always refuses legacy `format_version < 2` vaults with `protocol_mismatch`
+/// and zero disk mutation, and enforces `expectedChannel` (`INV-06`).
+Future<FileVault> _openFormat2Vault({
+  required Directory vaultDir,
+  required BlinkChannel expectedChannel,
+  required bool allowCreate,
+  String? deviceName,
+}) async {
+  if (await File(vaultDir.path).exists()) {
+    throw BlinkException(
+      code: BlinkErrorCode.invalidArgument,
+      message: 'Vault path is not a directory',
+    );
+  }
+
+  final layout = FileVaultLayout(vaultDir);
+  final probe = await FileVaultMetaStore.probe(layout.vaultJsonFile);
+
+  if (probe.kind != VaultJsonKind.missing &&
+      probe.formatVersion != null &&
+      probe.formatVersion! >= 1 &&
+      probe.formatVersion! < fileVaultFormatVersion) {
+    throw BlinkException(
+      code: BlinkErrorCode.protocolMismatch,
+      message:
+          'Unsupported legacy vault format_version=${probe.formatVersion}; '
+          'BLINK only supports Format $fileVaultFormatVersion vaults '
+          '(vault left untouched)',
+    );
+  }
+
+  final fileVaultConfig = FileVaultConfig(
+    vaultDir: vaultDir,
+    expectedChannel: expectedChannel,
+    deviceName: deviceName,
+  );
+
+  if (allowCreate &&
+      probe.kind == VaultJsonKind.missing &&
+      !await layout.internalDir.exists()) {
+    return FileVault.create(fileVaultConfig);
+  }
+
+  return FileVault.open(fileVaultConfig);
+}
+
+String _shortIdPrefix(String id) => id.length <= 8 ? id : id.substring(0, 8);
 
 Directory _resolveVaultDir({
   required String? cliOption,
