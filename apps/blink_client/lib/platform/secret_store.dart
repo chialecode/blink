@@ -20,6 +20,47 @@ abstract final class BlinkSecretKeys {
   static const String relayS3SecretAccessKey =
       'sync.relay.s3_secret_access_key';
   static const String relayS3SessionToken = 'sync.relay.s3_session_token';
+
+  /// All sync-related base secret keys scoped per vault in multi-vault mode.
+  static const List<String> allSyncKeys = <String>[
+    directDeviceToken,
+    relayMasterKey,
+    relayWebDavPassword,
+    relayWebDavBearerToken,
+    relayS3AccessKeyId,
+    relayS3SecretAccessKey,
+    relayS3SessionToken,
+  ];
+
+  static final RegExp _safeVaultSegmentRe = RegExp(r'^[A-Za-z0-9._-]{1,48}$');
+
+  /// Returns a vault-scoped secret key `v.<sanitized>.<baseKey>` strictly
+  /// conforming to `[A-Za-z0-9._-]{1,96}` (no `..`, no leading `.`), matching
+  /// both Dart and Android Keystore validation rules (`INV-08`).
+  ///
+  /// Standard 36-char UUIDs are kept verbatim (`v.<uuid>.<baseKey>` <= 70
+  /// chars). Non-conforming or overly long [vaultId] values are deterministically
+  /// hashed to a 16-hex SHA-256 prefix.
+  static String forVault(String vaultId, String baseKey) {
+    final safeBase = validateBlinkSecretKey(baseKey);
+    final trimmedVaultId = vaultId.trim();
+    if (trimmedVaultId.isEmpty) {
+      throw const BlinkSecretStoreException(
+        'invalid_key',
+        'Vault ID must not be empty when scoping a secret key.',
+      );
+    }
+    final bool canUseDirectly =
+        _safeVaultSegmentRe.hasMatch(trimmedVaultId) &&
+        !trimmedVaultId.contains('..') &&
+        !trimmedVaultId.startsWith('.') &&
+        !trimmedVaultId.endsWith('.') &&
+        (2 + trimmedVaultId.length + 1 + safeBase.length) <= 96;
+    final segment = canUseDirectly
+        ? trimmedVaultId
+        : sha256OfBytes(utf8.encode(trimmedVaultId)).substring(0, 16);
+    return validateBlinkSecretKey('v.$segment.$safeBase');
+  }
 }
 
 /// Sanitized exception raised by [BlinkSecretStore] implementations.

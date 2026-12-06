@@ -325,15 +325,135 @@ class SyncSettingsLoadResult {
   final File? preservedCorruptFile;
 }
 
+/// Outcome of loading a single vault's sync configuration from
+/// `<dataRoot>/settings/sync.json` (supporting transparent v1 -> v2 upgrade).
+class VaultSyncSettingsLoadResult {
+  const VaultSyncSettingsLoadResult({
+    required this.config,
+    required this.recoveredFromCorrupt,
+    this.preservedCorruptFile,
+    this.isLegacyOwner = false,
+    this.migratedFromV1 = false,
+  });
+
+  final SyncClientConfig config;
+  final bool recoveredFromCorrupt;
+  final File? preservedCorruptFile;
+
+  /// `true` when this vault claimed legacy v1 sync settings and should run
+  /// idempotent one-time unscoped -> vault-scoped secret key migration.
+  final bool isLegacyOwner;
+
+  /// `true` when this call upgraded an on-disk v1 `sync.json` file to v2.
+  final bool migratedFromV1;
+}
+
+class _ParsedSyncSettingsDocument {
+  const _ParsedSyncSettingsDocument.v1(this.legacyConfig)
+    : version = 1,
+      legacyOwnerVaultId = null,
+      vaults = const <String, SyncClientConfig>{};
+
+  const _ParsedSyncSettingsDocument.v2({
+    required this.legacyOwnerVaultId,
+    required this.vaults,
+  }) : version = 2,
+       legacyConfig = null;
+
+  final int version;
+  final SyncClientConfig? legacyConfig;
+  final String? legacyOwnerVaultId;
+  final Map<String, SyncClientConfig> vaults;
+}
+
 /// Atomic persistence store for non-secret `<dataRoot>/settings/sync.json`
-/// with corrupt-file preservation (`INV-07`).
+/// with per-vault v2 isolation, transparent v1 -> v2 migration, and
+/// corrupt-file preservation (`INV-07`, `INV-08`).
 class SyncSettingsStore {
   SyncSettingsStore({required this.file, DateTime Function()? nowUtc})
     : _nowUtc = nowUtc ?? (() => DateTime.now().toUtc());
 
+  static const int currentVersion = 2;
+
   final File file;
   final DateTime Function() _nowUtc;
 
+  static _ParsedSyncSettingsDocument? _tryParseDocument(
+    Map<String, Object?> data,
+  ) {
+    if (data.containsKey('version') && data['version'] != null) {
+      final rawVersion = data['version'];
+      if (rawVersion != currentVersion) {
+        return null;
+      }
+      String? legacyOwner;
+      if (data.containsKey('legacyOwnerVaultId') &&
+          data['legacyOwnerVaultId'] != null) {
+        final rawOwner = data['legacyOwnerVaultId'];
+        if (rawOwner is! String) {
+          return null;
+        }
+        final trimmed = rawOwner.trim();
+        legacyOwner = trimmed.isEmpty ? null : trimmed;
+      }
+      final rawVaults = data['vaults'];
+      if (rawVaults is! Map) {
+        return null;
+      }
+      final parsedVaults = <String, SyncClientConfig>{};
+      for (final entry in rawVaults.entries) {
+        final rawKey = entry.key;
+        final rawValue = entry.value;
+        if (rawKey is! String || rawKey.trim().isEmpty || rawValue is! Map) {
+          return null;
+        }
+        final typedMap = <String, Object?>{};
+        for (final kv in rawValue.entries) {
+          if (kv.key is! String) {
+            return null;
+          }
+          typedMap[kv.key as String] = kv.value;
+        }
+        final cfg = SyncClientConfig.tryFromJson(typedMap);
+        if (cfg == null) {
+          return null;
+        }
+        parsedVaults[rawKey.trim()] = cfg;
+      }
+      return _ParsedSyncSettingsDocument.v2(
+        legacyOwnerVaultId: legacyOwner,
+        vaults: parsedVaults,
+      );
+    }
+
+    final legacy = SyncClientConfig.tryFromJson(data);
+    if (legacy == null) {
+      return null;
+    }
+    return _ParsedSyncSettingsDocument.v1(legacy);
+  }
+
+  void _writeV2Sync({
+    required Map<String, SyncClientConfig> vaults,
+    String? legacyOwnerVaultId,
+  }) {
+    final trimmedOwner = legacyOwnerVaultId?.trim();
+    final payloadMap = <String, Object?>{
+      'version': currentVersion,
+      if (trimmedOwner != null && trimmedOwner.isNotEmpty)
+        'legacyOwnerVaultId': trimmedOwner,
+      'vaults': <String, Object?>{
+        for (final entry in vaults.entries) entry.key: entry.value.toJson(),
+      },
+    };
+    const encoder = JsonEncoder.withIndent('  ');
+    writeStringAtomicallySync(file, '${encoder.convert(payloadMap)}\n');
+  }
+
+  /// Loads legacy or unattached baseline sync configuration.
+  ///
+  /// For v2 multi-vault files, returns the legacy owner's config if present,
+  /// else the single stored vault's config, else defaults.
   SyncSettingsLoadResult loadSync() {
     final jsonResult = readJsonObjectOrDefaultSync(file, nowUtc: _nowUtc);
     if (jsonResult.wasCorrupt) {
@@ -349,8 +469,8 @@ class SyncSettingsStore {
         recoveredFromCorrupt: false,
       );
     }
-    final parsed = SyncClientConfig.tryFromJson(jsonResult.data);
-    if (parsed == null) {
+    final doc = _tryParseDocument(jsonResult.data);
+    if (doc == null) {
       final preserved = file.existsSync()
           ? preserveCorruptFileSync(file, nowUtc: _nowUtc)
           : null;
@@ -360,13 +480,193 @@ class SyncSettingsStore {
         preservedCorruptFile: preserved,
       );
     }
-    return SyncSettingsLoadResult(config: parsed, recoveredFromCorrupt: false);
+    if (doc.version == 1) {
+      return SyncSettingsLoadResult(
+        config: doc.legacyConfig!,
+        recoveredFromCorrupt: false,
+      );
+    }
+    final owner = doc.legacyOwnerVaultId;
+    if (owner != null && doc.vaults.containsKey(owner)) {
+      return SyncSettingsLoadResult(
+        config: doc.vaults[owner]!,
+        recoveredFromCorrupt: false,
+      );
+    }
+    if (doc.vaults.length == 1) {
+      return SyncSettingsLoadResult(
+        config: doc.vaults.values.first,
+        recoveredFromCorrupt: false,
+      );
+    }
+    return const SyncSettingsLoadResult(
+      config: SyncClientConfig(),
+      recoveredFromCorrupt: false,
+    );
   }
 
+  /// Writes a legacy flat v1 configuration file (kept for backward
+  /// compatibility with single-vault/unattached callers and tests).
   void saveSync(SyncClientConfig config) {
     const encoder = JsonEncoder.withIndent('  ');
     final payload = '${encoder.convert(config.toJson())}\n';
     writeStringAtomicallySync(file, payload);
+  }
+
+  /// Loads sync configuration scoped to [vaultId].
+  ///
+  /// When an on-disk v1 flat `sync.json` is encountered for the first time,
+  /// [vaultId] claims ownership as `legacyOwnerVaultId`, receives the v1
+  /// settings, and (when [migrateV1] is `true`) atomically upgrades `sync.json`
+  /// to v2 so subsequent vaults never inherit vault #1's config.
+  VaultSyncSettingsLoadResult loadForVaultSync(
+    String vaultId, {
+    bool migrateV1 = true,
+  }) {
+    final trimmedVaultId = vaultId.trim();
+    if (trimmedVaultId.isEmpty) {
+      return const VaultSyncSettingsLoadResult(
+        config: SyncClientConfig(),
+        recoveredFromCorrupt: false,
+      );
+    }
+    final jsonResult = readJsonObjectOrDefaultSync(file, nowUtc: _nowUtc);
+    if (jsonResult.wasCorrupt) {
+      return VaultSyncSettingsLoadResult(
+        config: const SyncClientConfig(),
+        recoveredFromCorrupt: true,
+        preservedCorruptFile: jsonResult.preservedCorruptFile,
+      );
+    }
+    if (!jsonResult.exists) {
+      return const VaultSyncSettingsLoadResult(
+        config: SyncClientConfig(),
+        recoveredFromCorrupt: false,
+      );
+    }
+    final doc = _tryParseDocument(jsonResult.data);
+    if (doc == null) {
+      final preserved = file.existsSync()
+          ? preserveCorruptFileSync(file, nowUtc: _nowUtc)
+          : null;
+      return VaultSyncSettingsLoadResult(
+        config: const SyncClientConfig(),
+        recoveredFromCorrupt: true,
+        preservedCorruptFile: preserved,
+      );
+    }
+    if (doc.version == 1) {
+      final inherited = doc.legacyConfig!;
+      if (migrateV1) {
+        _writeV2Sync(
+          vaults: <String, SyncClientConfig>{trimmedVaultId: inherited},
+          legacyOwnerVaultId: trimmedVaultId,
+        );
+      }
+      return VaultSyncSettingsLoadResult(
+        config: inherited,
+        recoveredFromCorrupt: false,
+        isLegacyOwner: true,
+        migratedFromV1: migrateV1,
+      );
+    }
+    return VaultSyncSettingsLoadResult(
+      config: doc.vaults[trimmedVaultId] ?? const SyncClientConfig(),
+      recoveredFromCorrupt: false,
+      isLegacyOwner: doc.legacyOwnerVaultId == trimmedVaultId,
+    );
+  }
+
+  /// Atomically persists [config] for [vaultId] inside v2 `sync.json`,
+  /// preserving all other vaults' independent configurations.
+  void saveForVaultSync(String vaultId, SyncClientConfig config) {
+    final trimmedVaultId = vaultId.trim();
+    if (trimmedVaultId.isEmpty) {
+      return;
+    }
+    final vaults = <String, SyncClientConfig>{};
+    String? legacyOwner;
+    if (file.existsSync()) {
+      final jsonResult = readJsonObjectOrDefaultSync(file, nowUtc: _nowUtc);
+      if (!jsonResult.wasCorrupt && jsonResult.exists) {
+        final doc = _tryParseDocument(jsonResult.data);
+        if (doc != null) {
+          if (doc.version == 2) {
+            vaults.addAll(doc.vaults);
+            legacyOwner = doc.legacyOwnerVaultId;
+          } else {
+            legacyOwner = trimmedVaultId;
+          }
+        }
+      }
+    }
+    vaults[trimmedVaultId] = config;
+    _writeV2Sync(vaults: vaults, legacyOwnerVaultId: legacyOwner);
+  }
+
+  /// Removes [vaultId]'s entry from v2 `sync.json` without affecting other
+  /// vaults' configurations.
+  void deleteForVaultSync(String vaultId) {
+    final trimmedVaultId = vaultId.trim();
+    if (trimmedVaultId.isEmpty || !file.existsSync()) {
+      return;
+    }
+    final jsonResult = readJsonObjectOrDefaultSync(file, nowUtc: _nowUtc);
+    if (jsonResult.wasCorrupt || !jsonResult.exists) {
+      return;
+    }
+    final doc = _tryParseDocument(jsonResult.data);
+    if (doc == null || doc.version != 2) {
+      return;
+    }
+    if (!doc.vaults.containsKey(trimmedVaultId)) {
+      return;
+    }
+    final nextVaults = Map<String, SyncClientConfig>.from(doc.vaults)
+      ..remove(trimmedVaultId);
+    _writeV2Sync(
+      vaults: nextVaults,
+      legacyOwnerVaultId: doc.legacyOwnerVaultId,
+    );
+  }
+
+  /// Pure read-only check for whether sync (direct, relay, or desktop host) is
+  /// enabled for [vaultId] in `sync.json`. Never writes or renames files.
+  bool isSyncEnabledForVaultSync(String? vaultId) {
+    final trimmedVaultId = vaultId?.trim() ?? '';
+    if (trimmedVaultId.isEmpty || !file.existsSync()) {
+      return false;
+    }
+    try {
+      final raw = file.readAsStringSync();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        return false;
+      }
+      final typed = <String, Object?>{};
+      for (final entry in decoded.entries) {
+        if (entry.key is! String) {
+          return false;
+        }
+        typed[entry.key as String] = entry.value;
+      }
+      final doc = _tryParseDocument(typed);
+      if (doc == null) {
+        return false;
+      }
+      final SyncClientConfig? cfg;
+      if (doc.version == 1) {
+        cfg = doc.legacyConfig;
+      } else {
+        cfg = doc.vaults[trimmedVaultId];
+      }
+      if (cfg == null) {
+        return false;
+      }
+      return cfg.directEnabled || cfg.relayEnabled || cfg.desktopServerEnabled;
+    } catch (_) {
+      return false;
+    }
   }
 }
 
@@ -460,6 +760,7 @@ class BlinkSyncController extends ChangeNotifier {
     this.writeDebounce = const Duration(milliseconds: 1200),
     this.sseReconnectBaseDelay = const Duration(seconds: 2),
     this.directRequestTimeout = const Duration(seconds: 10),
+    this.detachWaitTimeout = const Duration(seconds: 2),
     this.onVaultDataChanged,
   }) : secretStore =
            secretStore ??
@@ -489,12 +790,15 @@ class BlinkSyncController extends ChangeNotifier {
   final Duration writeDebounce;
   final Duration sseReconnectBaseDelay;
   final Duration directRequestTimeout;
+  final Duration detachWaitTimeout;
   final VoidCallback? onVaultDataChanged;
 
   final SyncCrypto _crypto = SyncCrypto();
 
   VaultManager? _vault;
   FileVault? _fileVault;
+  String? _activeVaultId;
+  String? _activeVaultDisplayName;
   FileSyncEngine? _fileSyncEngine;
   bool _ownsFileSyncEngine = false;
   SyncTransport? _overrideFileSyncTransport;
@@ -560,6 +864,42 @@ class BlinkSyncController extends ChangeNotifier {
   SyncClientConfig get config => _config;
   FileVault? get fileVault => _fileVault;
   FileSyncEngine? get fileSyncEngine => _fileSyncEngine;
+
+  /// Stable `vault_id` of the currently attached format 1 or format 2 vault.
+  String? get activeVaultId => _activeVaultId;
+
+  /// Optional user-facing display name of the currently attached vault.
+  String? get activeVaultDisplayName => _activeVaultDisplayName;
+
+  /// Updates the display name shown for the currently attached vault (for
+  /// example after renaming a vault in Settings) without re-attaching.
+  void setActiveVaultDisplayName(String? displayName) {
+    final trimmed = displayName?.trim();
+    final normalized = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    if (_activeVaultDisplayName == normalized) {
+      return;
+    }
+    _activeVaultDisplayName = normalized;
+    _safeNotify();
+  }
+
+  /// Returns whether sync is enabled for [vaultId] (either the live active
+  /// vault or an inactive vault persisted in `sync.json`), without writing to
+  /// disk. Used by cross-vault task toggling to decide whether to record sync
+  /// outbox ops.
+  bool isSyncEnabledForVault(String? vaultId) {
+    final trimmed = vaultId?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      return false;
+    }
+    if (trimmed == _activeVaultId) {
+      return _config.directEnabled ||
+          _config.relayEnabled ||
+          _config.desktopServerEnabled;
+    }
+    return settingsStore.isSyncEnabledForVaultSync(trimmed);
+  }
+
   bool get hasOpenFileVault => _fileVault != null && _fileVault!.isOpen;
   bool get hasFormat2SyncOccurred =>
       _fileSyncEngine?.hasFormat2SyncOccurred ?? false;
@@ -666,6 +1006,9 @@ class BlinkSyncController extends ChangeNotifier {
   /// demand, and evict local copies without deleting remote files
   /// (`FR-SYNC-003`, `INV-03`, `INV-11`).
   ///
+  /// Loads this vault's independent sync configuration and vault-scoped OS
+  /// secrets (performing one-time v1 -> v2 migration if applicable).
+  ///
   /// Protected by monotonic [_attachGeneration] so concurrent or superseded
   /// calls never leak an owned [FileSyncEngine] or `seqStream` subscription.
   Future<void> attachFileVault(
@@ -673,6 +1016,7 @@ class BlinkSyncController extends ChangeNotifier {
     FileSyncEngine? engine,
     SyncTransport? transport,
     FileSyncConfig? config,
+    String? vaultDisplayName,
   }) {
     final gen = ++_attachGeneration;
     _pendingTargetFileVault = vault;
@@ -682,6 +1026,7 @@ class BlinkSyncController extends ChangeNotifier {
       engine: engine,
       transport: transport,
       config: config,
+      vaultDisplayName: vaultDisplayName,
     );
     _pendingFileVaultAttach = future;
     future.whenComplete(() {
@@ -699,6 +1044,7 @@ class BlinkSyncController extends ChangeNotifier {
     FileSyncEngine? engine,
     SyncTransport? transport,
     FileSyncConfig? config,
+    String? vaultDisplayName,
   }) async {
     if (!_initialized) {
       await initialize();
@@ -714,14 +1060,21 @@ class BlinkSyncController extends ChangeNotifier {
     _vault = null;
 
     if (vault == null || !vault.isOpen) {
-      _fileVault = null;
-      _overrideFileSyncTransport = null;
-      _pendingOutboxCount = 0;
-      _openConflictCount = 0;
-      _openConflicts = const <SyncConflict>[];
-      _pairedDevices = const <SyncDeviceRecord>[];
+      _resetDetachedState();
       _recomputeBaselineStatus();
       _safeNotify();
+      return;
+    }
+
+    final bound = await _bindVaultConfigAndSecrets(
+      vault.meta.vaultId,
+      displayName: vaultDisplayName,
+      generation: generation,
+    );
+    if (!bound ||
+        _isDisposed ||
+        generation != _attachGeneration ||
+        !vault.isOpen) {
       return;
     }
 
@@ -835,7 +1188,10 @@ class BlinkSyncController extends ChangeNotifier {
   /// Ensures [vault] is attached to format 2 [FileSyncEngine] without replacing
   /// an already-attached custom engine, injected transport, or in-flight attach
   /// targeting the same [vault].
-  Future<void> ensureFileVaultAttached(FileVault? vault) async {
+  Future<void> ensureFileVaultAttached(
+    FileVault? vault, {
+    String? vaultDisplayName,
+  }) async {
     if (vault == null || !vault.isOpen) {
       if (_fileVault != null || _pendingTargetFileVault != null) {
         await attachFileVault(null);
@@ -843,14 +1199,20 @@ class BlinkSyncController extends ChangeNotifier {
       return;
     }
     if (identical(_fileVault, vault) && _fileSyncEngine != null) {
+      if (vaultDisplayName != null) {
+        setActiveVaultDisplayName(vaultDisplayName);
+      }
       return;
     }
     final inFlight = _pendingFileVaultAttach;
     if (inFlight != null && identical(_pendingTargetFileVault, vault)) {
       await inFlight;
+      if (vaultDisplayName != null && identical(_fileVault, vault)) {
+        setActiveVaultDisplayName(vaultDisplayName);
+      }
       return;
     }
-    await attachFileVault(vault);
+    await attachFileVault(vault, vaultDisplayName: vaultDisplayName);
   }
 
   /// Attaches or clears an explicit [SyncTransport] override for format 2
@@ -1159,7 +1521,10 @@ class BlinkSyncController extends ChangeNotifier {
       } else {
         if (isDirectConfigured) {
           final token = await secretStore.read(
-            BlinkSecretKeys.directDeviceToken,
+            _scopedSecretKeyFor(
+              vault.meta.vaultId,
+              BlinkSecretKeys.directDeviceToken,
+            ),
           );
           final uri = _parseSyncUri(_config.directPeerUrl ?? '');
           if (token == null || token.isEmpty || uri == null) {
@@ -1199,7 +1564,9 @@ class BlinkSyncController extends ChangeNotifier {
               message: '该文件为私密内容，已按隐私策略拦截经云端中继下载，请连接局域网直连节点后重试。',
             );
           } else {
-            final secrets = await _loadRelaySecrets();
+            final secrets = await _loadRelaySecrets(
+              vaultId: vault.meta.vaultId,
+            );
             if (secrets.masterKey == null) {
               relayError = BlinkException(
                 code: BlinkErrorCode.authRequired,
@@ -1471,33 +1838,83 @@ class BlinkSyncController extends ChangeNotifier {
     }
   }
 
-  /// Binds an open [VaultManager], starts desktop host if enabled, connects
-  /// SSE wakeup if paired, and runs non-blocking startup auto-sync (`INV-04`).
-  Future<void> attachVault(VaultManager? vault) async {
-    _attachGeneration++;
+  /// Cleanly detaches the currently bound vault, waiting boundedly for any
+  /// in-flight sync or file download before stopping SSE, the embedded desktop
+  /// server, and the file sync engine.
+  Future<void> detachVault({Duration? inFlightWaitTimeout}) async {
+    final generation = ++_attachGeneration;
+    await _detachCurrentVault(
+      inFlightWaitTimeout: inFlightWaitTimeout ?? detachWaitTimeout,
+    );
+    if (_isDisposed || generation != _attachGeneration) {
+      return;
+    }
+    _resetDetachedState();
+    _recomputeBaselineStatus();
+    _safeNotify();
+  }
+
+  /// Binds an open [VaultManager], loads its vault-scoped sync config and
+  /// secrets, starts desktop host if enabled, connects SSE wakeup if paired,
+  /// and runs non-blocking startup auto-sync (`INV-04`).
+  Future<void> attachVault(
+    VaultManager? vault, {
+    String? vaultDisplayName,
+  }) async {
+    final generation = ++_attachGeneration;
     if (!_initialized) {
       await initialize();
     }
+    if (_isDisposed || generation != _attachGeneration) {
+      return;
+    }
     await _detachCurrentVault();
+    if (_isDisposed || generation != _attachGeneration) {
+      return;
+    }
     _isStopping = false;
-    _vault = vault;
     if (vault == null || !vault.isOpen) {
-      _pendingOutboxCount = 0;
-      _openConflictCount = 0;
-      _openConflicts = const <SyncConflict>[];
-      _pairedDevices = const <SyncDeviceRecord>[];
+      _resetDetachedState();
       _recomputeBaselineStatus();
       _safeNotify();
       return;
     }
 
+    final bound = await _bindVaultConfigAndSecrets(
+      vault.metadata.vaultId,
+      displayName: vaultDisplayName,
+      generation: generation,
+    );
+    if (!bound ||
+        _isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !vault.isOpen) {
+      return;
+    }
+
+    _vault = vault;
     final initialSnapshot = vault.syncEngine.getSyncStatus();
     _pendingOutboxCount = initialSnapshot.pendingOutboxCount;
     _openConflictCount = initialSnapshot.openConflictCount;
     _lastObservedSeqId = initialSnapshot.latestSeqId;
     _lastSyncedAtUtc = initialSnapshot.lastSyncedAtUtc;
-    _openConflicts = await vault.syncEngine.listOpenConflicts();
-    _pairedDevices = await vault.syncEngine.listDevices();
+    final openConflicts = await vault.syncEngine.listOpenConflicts();
+    if (_isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !vault.isOpen) {
+      return;
+    }
+    final devices = await vault.syncEngine.listDevices();
+    if (_isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !vault.isOpen) {
+      return;
+    }
+    _openConflicts = openConflicts;
+    _pairedDevices = devices;
 
     _statusSub = vault.watchSyncStatus().listen(
       _handleVaultStatusSnapshot,
@@ -1521,6 +1938,9 @@ class BlinkSyncController extends ChangeNotifier {
 
     if (!isMobile && _config.desktopServerEnabled) {
       await _startDesktopHostInternal();
+      if (_isDisposed || _isStopping || generation != _attachGeneration) {
+        return;
+      }
     }
 
     _recomputeBaselineStatus();
@@ -1622,7 +2042,7 @@ class BlinkSyncController extends ChangeNotifier {
       desktopServerPort: nextPort,
     );
     if (configChanged) {
-      settingsStore.saveSync(_config);
+      _persistConfig();
     }
 
     if (!enabled) {
@@ -1640,7 +2060,7 @@ class BlinkSyncController extends ChangeNotifier {
     final started = await _startDesktopHostInternal();
     if (!started) {
       _config = _config.copyWith(desktopServerEnabled: false);
-      settingsStore.saveSync(_config);
+      _persistConfig();
     }
     _safeNotify();
     return started;
@@ -1718,7 +2138,7 @@ class BlinkSyncController extends ChangeNotifier {
       return;
     }
     _config = _config.copyWith(autoSyncEnabled: enabled);
-    settingsStore.saveSync(_config);
+    _persistConfig();
     if (!enabled) {
       _writeDebounceTimer?.cancel();
       _writeDebounceTimer = null;
@@ -1776,7 +2196,7 @@ class BlinkSyncController extends ChangeNotifier {
                 directPeerUrl: discoveredUrl,
                 directPeerDeviceName: peer.deviceName,
               );
-              settingsStore.saveSync(_config);
+              _persistConfig();
               _startSseWakeupLoop();
             }
             if (_config.autoSyncEnabled &&
@@ -1860,7 +2280,10 @@ class BlinkSyncController extends ChangeNotifier {
 
       // Persist bearer token strictly in OS SecretStore (`INV-08`).
       await secretStore.write(
-        BlinkSecretKeys.directDeviceToken,
+        _scopedSecretKeyFor(
+          vault.metadata.vaultId,
+          BlinkSecretKeys.directDeviceToken,
+        ),
         result.deviceToken,
       );
       _hasDirectDeviceToken = true;
@@ -1874,7 +2297,7 @@ class BlinkSyncController extends ChangeNotifier {
             : normalizedUri.host,
         directPeerVaultId: result.vaultId,
       );
-      settingsStore.saveSync(_config);
+      _persistConfig();
       _lastErrorCode = null;
       _lastErrorMessage = null;
       _lastObservedRemoteSeq = health.latestSeqId;
@@ -1904,11 +2327,13 @@ class BlinkSyncController extends ChangeNotifier {
   Future<void> disconnectDirectPeer() async {
     await _stopSseWakeupLoop();
     try {
-      await secretStore.delete(BlinkSecretKeys.directDeviceToken);
+      await secretStore.delete(
+        _scopedSecretKey(BlinkSecretKeys.directDeviceToken),
+      );
     } catch (_) {}
     _hasDirectDeviceToken = false;
     _config = _config.copyWith(directEnabled: false, clearDirectPeer: true);
-    settingsStore.saveSync(_config);
+    _persistConfig();
     _lastErrorCode = null;
     _lastErrorMessage = null;
     _recomputeBaselineStatus();
@@ -1921,7 +2346,7 @@ class BlinkSyncController extends ChangeNotifier {
       return;
     }
     _config = _config.copyWith(relayEnabled: enabled);
-    settingsStore.saveSync(_config);
+    _persistConfig();
     _recomputeBaselineStatus();
     _safeNotify();
   }
@@ -1932,7 +2357,7 @@ class BlinkSyncController extends ChangeNotifier {
       return;
     }
     _config = _config.copyWith(excludePrivateFromRelay: exclude);
-    settingsStore.saveSync(_config);
+    _persistConfig();
     _safeNotify();
   }
 
@@ -1941,7 +2366,7 @@ class BlinkSyncController extends ChangeNotifier {
   Future<String> generateAndStoreRelayMasterKey() async {
     final masterKey = _crypto.generateMasterKey();
     await secretStore.write(
-      BlinkSecretKeys.relayMasterKey,
+      _scopedSecretKey(BlinkSecretKeys.relayMasterKey),
       masterKey.toBase64Url(),
     );
     _hasRelayMasterKey = true;
@@ -1954,7 +2379,9 @@ class BlinkSyncController extends ChangeNotifier {
   /// Reads the E2EE master key from [BlinkSecretStore] on demand and encodes it
   /// as a printable `BLINK1-...` recovery code.
   Future<String?> exportRelayRecoveryCode() async {
-    final raw = await secretStore.read(BlinkSecretKeys.relayMasterKey);
+    final raw = await secretStore.read(
+      _scopedSecretKey(BlinkSecretKeys.relayMasterKey),
+    );
     if (raw == null || raw.trim().isEmpty) {
       return null;
     }
@@ -1964,16 +2391,18 @@ class BlinkSyncController extends ChangeNotifier {
 
   /// Encodes a local QR transfer JSON payload (`blink_e2ee_v1`) on demand.
   Future<String?> exportRelayQrPayload() async {
-    final vault = _vault;
-    final raw = await secretStore.read(BlinkSecretKeys.relayMasterKey);
-    if (vault == null || raw == null || raw.trim().isEmpty) {
+    final vaultId = _activeVaultId ?? _vault?.metadata.vaultId;
+    final raw = await secretStore.read(
+      _scopedSecretKey(BlinkSecretKeys.relayMasterKey),
+    );
+    if (vaultId == null || raw == null || raw.trim().isEmpty) {
       return null;
     }
     final key = SyncMasterKey.fromBase64Url(raw);
     return _crypto.encodeQrPayload(
       SyncKeyBundle(
         masterKey: key,
-        vaultId: vault.metadata.vaultId,
+        vaultId: vaultId,
         channel: expectedChannel,
         relayHint: _config.relayEndpoint == null
             ? null
@@ -2013,7 +2442,7 @@ class BlinkSyncController extends ChangeNotifier {
         key = _crypto.decodeRecoveryCode(trimmed);
       }
       await secretStore.write(
-        BlinkSecretKeys.relayMasterKey,
+        _scopedSecretKey(BlinkSecretKeys.relayMasterKey),
         key.toBase64Url(),
       );
       _hasRelayMasterKey = true;
@@ -2073,29 +2502,32 @@ class BlinkSyncController extends ChangeNotifier {
 
     try {
       if (password != null && password.isNotEmpty) {
-        await secretStore.write(BlinkSecretKeys.relayWebDavPassword, password);
+        await secretStore.write(
+          _scopedSecretKey(BlinkSecretKeys.relayWebDavPassword),
+          password,
+        );
       }
       if (bearerToken != null && bearerToken.isNotEmpty) {
         await secretStore.write(
-          BlinkSecretKeys.relayWebDavBearerToken,
+          _scopedSecretKey(BlinkSecretKeys.relayWebDavBearerToken),
           bearerToken,
         );
       }
       if (accessKeyId != null && accessKeyId.isNotEmpty) {
         await secretStore.write(
-          BlinkSecretKeys.relayS3AccessKeyId,
+          _scopedSecretKey(BlinkSecretKeys.relayS3AccessKeyId),
           accessKeyId,
         );
       }
       if (secretAccessKey != null && secretAccessKey.isNotEmpty) {
         await secretStore.write(
-          BlinkSecretKeys.relayS3SecretAccessKey,
+          _scopedSecretKey(BlinkSecretKeys.relayS3SecretAccessKey),
           secretAccessKey,
         );
       }
       if (sessionToken != null && sessionToken.isNotEmpty) {
         await secretStore.write(
-          BlinkSecretKeys.relayS3SessionToken,
+          _scopedSecretKey(BlinkSecretKeys.relayS3SessionToken),
           sessionToken,
         );
       }
@@ -2125,7 +2557,7 @@ class BlinkSyncController extends ChangeNotifier {
       excludePrivateFromRelay:
           excludePrivateFromRelay ?? _config.excludePrivateFromRelay,
     );
-    settingsStore.saveSync(_config);
+    _persistConfig();
     await _refreshSecretMetadata();
     _lastErrorCode = null;
     _lastErrorMessage = null;
@@ -2318,10 +2750,13 @@ class BlinkSyncController extends ChangeNotifier {
 
     try {
       // 1. Channel A: Direct LAN/Tailscale sync first (full `#private` support).
+      final syncVaultId = vault.metadata.vaultId;
       if (isDirectConfigured) {
         _activeChannelLabel = '局域网/Tailscale 直连';
         _safeNotify();
-        final token = await secretStore.read(BlinkSecretKeys.directDeviceToken);
+        final token = await secretStore.read(
+          _scopedSecretKeyFor(syncVaultId, BlinkSecretKeys.directDeviceToken),
+        );
         final uri = _parseSyncUri(_config.directPeerUrl ?? '');
         if (token == null || token.isEmpty || uri == null) {
           directError = BlinkException(
@@ -2356,7 +2791,7 @@ class BlinkSyncController extends ChangeNotifier {
       if (shouldTryRelay) {
         _activeChannelLabel = 'E2EE ${_config.relayProtocol.label} 异步中继';
         _safeNotify();
-        final secrets = await _loadRelaySecrets();
+        final secrets = await _loadRelaySecrets(vaultId: syncVaultId);
         if (secrets.masterKey == null) {
           relayError = BlinkException(
             code: BlinkErrorCode.authRequired,
@@ -2601,13 +3036,17 @@ class BlinkSyncController extends ChangeNotifier {
     if (uri == null) {
       return;
     }
+    final boundVaultId = _activeVaultId;
     String? token;
     try {
-      token = await secretStore.read(BlinkSecretKeys.directDeviceToken);
+      token = await secretStore.read(
+        _scopedSecretKeyFor(boundVaultId, BlinkSecretKeys.directDeviceToken),
+      );
     } catch (_) {
       return;
     }
     if (generation != _sseGeneration ||
+        boundVaultId != _activeVaultId ||
         token == null ||
         token.isEmpty ||
         _isDisposed ||
@@ -2708,16 +3147,132 @@ class BlinkSyncController extends ChangeNotifier {
     transport?.close(force: true);
   }
 
-  Future<void> _refreshSecretMetadata() async {
+  String _scopedSecretKey(String baseKey) =>
+      _scopedSecretKeyFor(_activeVaultId, baseKey);
+
+  String _scopedSecretKeyFor(String? vaultId, String baseKey) {
+    final trimmed = vaultId?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      return BlinkSecretKeys.forVault(trimmed, baseKey);
+    }
+    return baseKey;
+  }
+
+  void _persistConfig() {
+    final vaultId = _activeVaultId?.trim();
+    if (vaultId != null && vaultId.isNotEmpty) {
+      settingsStore.saveForVaultSync(vaultId, _config);
+    } else {
+      settingsStore.saveSync(_config);
+    }
+  }
+
+  void _resetDetachedState() {
+    _vault = null;
+    _fileVault = null;
+    _overrideFileSyncTransport = null;
+    _activeVaultId = null;
+    _activeVaultDisplayName = null;
+    _config = const SyncClientConfig();
+    _hasDirectDeviceToken = false;
+    _hasRelayMasterKey = false;
+    _relayMasterKeyId = null;
+    _hasWebDavCredentials = false;
+    _hasS3Credentials = false;
+    _pendingOutboxCount = 0;
+    _openConflictCount = 0;
+    _openConflicts = const <SyncConflict>[];
+    _pairedDevices = const <SyncDeviceRecord>[];
+    _activePairingCode = null;
+    _lastErrorCode = null;
+    _lastErrorMessage = null;
+    _lastSkippedPrivateCount = 0;
+    _lastRunResult = null;
+    _activeChannelLabel = null;
+    _lastObservedRemoteSeq = 0;
+    _discoveredPeers = const <DiscoveredLanPeer>[];
+  }
+
+  Future<bool> _bindVaultConfigAndSecrets(
+    String vaultId, {
+    String? displayName,
+    required int generation,
+  }) async {
+    final trimmedVaultId = vaultId.trim();
+    _activeVaultId = trimmedVaultId;
+    final trimmedDisplay = displayName?.trim();
+    _activeVaultDisplayName = (trimmedDisplay == null || trimmedDisplay.isEmpty)
+        ? null
+        : trimmedDisplay;
+
+    // Reset transient state from any previously attached vault.
+    _activePairingCode = null;
+    _lastErrorCode = null;
+    _lastErrorMessage = null;
+    _lastSkippedPrivateCount = 0;
+    _lastRunResult = null;
+    _activeChannelLabel = null;
+    _lastObservedRemoteSeq = 0;
+    _discoveredPeers = const <DiscoveredLanPeer>[];
+
+    final loaded = settingsStore.loadForVaultSync(trimmedVaultId);
+    _config = loaded.config;
+    if (loaded.recoveredFromCorrupt) {
+      _recoveredCorruptSyncSettings = true;
+    }
+
+    if (loaded.isLegacyOwner) {
+      await _migrateLegacyUnscopedSecretsToVault(trimmedVaultId);
+      if (_isDisposed || _isStopping || generation != _attachGeneration) {
+        return false;
+      }
+    }
+
+    await _refreshSecretMetadata(vaultId: trimmedVaultId);
+    if (_isDisposed || _isStopping || generation != _attachGeneration) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Idempotently copies legacy unscoped v1 sync secrets into vault-scoped keys
+  /// for [vaultId] and deletes each unscoped key once safely persisted so no
+  /// secondary vault can ever inherit vault #1's credentials (`INV-08`).
+  Future<void> _migrateLegacyUnscopedSecretsToVault(String vaultId) async {
+    for (final baseKey in BlinkSecretKeys.allSyncKeys) {
+      try {
+        final legacyValue = await secretStore.read(baseKey);
+        if (legacyValue == null || legacyValue.isEmpty) {
+          continue;
+        }
+        final scopedKey = BlinkSecretKeys.forVault(vaultId, baseKey);
+        final existingScoped = await secretStore.read(scopedKey);
+        if (existingScoped == null || existingScoped.isEmpty) {
+          await secretStore.write(scopedKey, legacyValue);
+        }
+        await secretStore.delete(baseKey);
+      } catch (_) {
+        // Keep unscoped secret intact on transient store failure so migration
+        // can cleanly retry on next attach without data loss.
+      }
+    }
+  }
+
+  Future<void> _refreshSecretMetadata({String? vaultId}) async {
+    final targetVaultId = vaultId ?? _activeVaultId;
     try {
-      final token = await secretStore.read(BlinkSecretKeys.directDeviceToken);
+      final token = await secretStore.read(
+        _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.directDeviceToken),
+      );
       _hasDirectDeviceToken = token != null && token.isNotEmpty;
     } catch (_) {
       _hasDirectDeviceToken = false;
     }
 
     try {
-      final masterRaw = await secretStore.read(BlinkSecretKeys.relayMasterKey);
+      final masterRaw = await secretStore.read(
+        _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.relayMasterKey),
+      );
       if (masterRaw != null && masterRaw.trim().isNotEmpty) {
         final key = SyncMasterKey.fromBase64Url(masterRaw);
         _hasRelayMasterKey = true;
@@ -2733,14 +3288,22 @@ class BlinkSyncController extends ChangeNotifier {
 
     try {
       final webdavPass = await secretStore.read(
-        BlinkSecretKeys.relayWebDavPassword,
+        _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.relayWebDavPassword),
       );
       final webdavBearer = await secretStore.read(
-        BlinkSecretKeys.relayWebDavBearerToken,
+        _scopedSecretKeyFor(
+          targetVaultId,
+          BlinkSecretKeys.relayWebDavBearerToken,
+        ),
       );
-      final s3Key = await secretStore.read(BlinkSecretKeys.relayS3AccessKeyId);
+      final s3Key = await secretStore.read(
+        _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.relayS3AccessKeyId),
+      );
       final s3Secret = await secretStore.read(
-        BlinkSecretKeys.relayS3SecretAccessKey,
+        _scopedSecretKeyFor(
+          targetVaultId,
+          BlinkSecretKeys.relayS3SecretAccessKey,
+        ),
       );
       _hasWebDavCredentials =
           (webdavPass != null && webdavPass.isNotEmpty) ||
@@ -2756,25 +3319,36 @@ class BlinkSyncController extends ChangeNotifier {
     }
   }
 
-  Future<RelaySecrets> _loadRelaySecrets() async {
-    final masterRaw = await secretStore.read(BlinkSecretKeys.relayMasterKey);
+  Future<RelaySecrets> _loadRelaySecrets({String? vaultId}) async {
+    final targetVaultId = vaultId ?? _activeVaultId;
+    final masterRaw = await secretStore.read(
+      _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.relayMasterKey),
+    );
     final masterKey = (masterRaw != null && masterRaw.trim().isNotEmpty)
         ? SyncMasterKey.fromBase64Url(masterRaw)
         : null;
     return RelaySecrets(
       masterKey: masterKey,
       webdavPassword: await secretStore.read(
-        BlinkSecretKeys.relayWebDavPassword,
+        _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.relayWebDavPassword),
       ),
       webdavBearerToken: await secretStore.read(
-        BlinkSecretKeys.relayWebDavBearerToken,
+        _scopedSecretKeyFor(
+          targetVaultId,
+          BlinkSecretKeys.relayWebDavBearerToken,
+        ),
       ),
-      s3AccessKeyId: await secretStore.read(BlinkSecretKeys.relayS3AccessKeyId),
+      s3AccessKeyId: await secretStore.read(
+        _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.relayS3AccessKeyId),
+      ),
       s3SecretAccessKey: await secretStore.read(
-        BlinkSecretKeys.relayS3SecretAccessKey,
+        _scopedSecretKeyFor(
+          targetVaultId,
+          BlinkSecretKeys.relayS3SecretAccessKey,
+        ),
       ),
       s3SessionToken: await secretStore.read(
-        BlinkSecretKeys.relayS3SessionToken,
+        _scopedSecretKeyFor(targetVaultId, BlinkSecretKeys.relayS3SessionToken),
       ),
     );
   }
@@ -2841,13 +3415,38 @@ class BlinkSyncController extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<void> _detachCurrentVault() async {
+  Future<void> _detachCurrentVault({Duration? inFlightWaitTimeout}) async {
+    final waitBudget = inFlightWaitTimeout ?? detachWaitTimeout;
+    _isStopping = true;
     _writeDebounceTimer?.cancel();
     _writeDebounceTimer = null;
     await _stopSseWakeupLoop();
-    await _stopDesktopHostInternal();
     await _cancelVaultSubscriptions();
+    final inFlight = _syncInFlight;
+    if (inFlight != null) {
+      try {
+        await inFlight.timeout(waitBudget);
+      } catch (_) {}
+    }
+    final followUp = _followUpSyncFuture;
+    if (followUp != null) {
+      try {
+        await followUp.timeout(waitBudget);
+      } catch (_) {}
+    }
+    if (_inFlightFileDownloads.isNotEmpty) {
+      final pendingDownloads = _inFlightFileDownloads.values
+          .map((future) => future.then((_) {}))
+          .toList(growable: false);
+      try {
+        await Future.wait<void>(pendingDownloads).timeout(waitBudget);
+      } catch (_) {}
+    }
+    await _stopDesktopHostInternal();
     await _detachFileSyncEngine();
+    _vault = null;
+    _activeVaultId = null;
+    _activeVaultDisplayName = null;
   }
 
   Future<void> _detachFileSyncEngine() async {

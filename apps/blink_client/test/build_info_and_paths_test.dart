@@ -1,13 +1,61 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show VoidCallback;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:blink_client/platform/atomic_io.dart';
 import 'package:blink_client/platform/build_info.dart';
+import 'package:blink_client/platform/cli_args.dart';
 import 'package:blink_client/platform/desktop_settings.dart';
+import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/paths.dart';
+import 'package:blink_client/platform/secret_store.dart';
 import 'package:blink_client/platform/windows/win32_bindings.dart';
+
+class _TestWindowAdapter implements DesktopWindowAdapter {
+  @override
+  Future<WindowGeometrySnapshot?> captureGeometry() async => null;
+
+  @override
+  Future<void> configure({
+    required String title,
+    required double minWidth,
+    required double minHeight,
+    required VoidCallback onCloseRequested,
+  }) async {}
+
+  @override
+  Future<void> destroy() async {}
+
+  @override
+  Future<void> hideToTray() async {}
+
+  @override
+  Future<bool> isVisible() async => false;
+
+  @override
+  Future<void> minimizeToTaskbar() async {}
+
+  @override
+  Future<void> showAndFocus() async {}
+}
+
+class _TestTrayAdapter implements DesktopTrayAdapter {
+  @override
+  Future<void> destroy() async {}
+
+  @override
+  Future<bool> init({
+    required String iconAssetPath,
+    required String tooltip,
+    required VoidCallback onOpen,
+    required VoidCallback onQuit,
+  }) async => false;
+
+  @override
+  Future<void> recreate() async {}
+}
 
 void main() {
   group('BlinkBuildInfo (M2-K02)', () {
@@ -913,6 +961,326 @@ void main() {
         CloseButtonBehavior.hideToTray,
       );
       expect(result.preservedCorruptFile?.existsSync(), isTrue);
+    });
+  });
+
+  group('Multi-vault paths, Android sibling roots, SecretStore scoping & registry (#95)', () {
+    late Directory tempDir;
+
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('blink_multivault_');
+    });
+
+    tearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('Android managedVaultsRootDir is sibling <channel>-vaults and opposite channel -vaults is forbidden (INV-06)', () {
+      final appFilesDir = '${tempDir.path}/android_files';
+      final appCacheDir = '${tempDir.path}/android_cache';
+      final appNoBackupDir = '${tempDir.path}/android_nobackup';
+
+      final devPaths = BlinkPaths.resolve(
+        BlinkBuildInfo.normalized(channel: 'blink-dev', identity: 'blink-dev'),
+        environment: const <String, String>{},
+        isAndroid: true,
+        androidFilesDir: appFilesDir,
+        androidCacheDir: appCacheDir,
+        androidNoBackupFilesDir: appNoBackupDir,
+      );
+      expect(devPaths.isAndroidCoRooted, isTrue);
+      expect(devPaths.defaultVaultDir.path, '$appFilesDir/blink-dev');
+      expect(
+        devPaths.managedVaultsRootDir.path,
+        '$appFilesDir/blink-dev-vaults',
+      );
+      expect(
+        devPaths.pathsOverlap(
+          devPaths.defaultVaultDir.path,
+          devPaths.managedVaultsRootDir.path,
+        ),
+        isFalse,
+      );
+      expect(devPaths.isForbiddenTargetPath('$appFilesDir/blink'), isTrue);
+      expect(
+        devPaths.isForbiddenTargetPath('$appFilesDir/blink-vaults'),
+        isTrue,
+      );
+      expect(
+        devPaths.isForbiddenTargetPath('$appFilesDir/blink-vaults/work'),
+        isTrue,
+      );
+      expect(
+        devPaths.isForbiddenTargetPath('$appFilesDir/blink-dev-vaults/work'),
+        isFalse,
+      );
+
+      final prodPaths = BlinkPaths.resolve(
+        BlinkBuildInfo.normalized(channel: 'blink', identity: 'blink'),
+        environment: const <String, String>{},
+        isAndroid: true,
+        androidFilesDir: appFilesDir,
+        androidCacheDir: appCacheDir,
+        androidNoBackupFilesDir: appNoBackupDir,
+      );
+      expect(prodPaths.defaultVaultDir.path, '$appFilesDir/blink');
+      expect(prodPaths.managedVaultsRootDir.path, '$appFilesDir/blink-vaults');
+      expect(
+        prodPaths.isForbiddenTargetPath('$appFilesDir/blink-dev-vaults'),
+        isTrue,
+      );
+      expect(
+        prodPaths.isForbiddenTargetPath(
+          '$appFilesDir/blink-dev-vaults/personal',
+        ),
+        isTrue,
+      );
+
+      // Non-co-rooted desktop / explicit BLINK_DATA_DIR uses <dataRoot>/vaults.
+      final desktopPaths = BlinkPaths.resolve(
+        BlinkBuildInfo.normalized(channel: 'blink-dev', identity: 'blink-dev'),
+        environment: <String, String>{
+          'BLINK_DATA_DIR': '${tempDir.path}/isolated_app',
+        },
+        isWindows: false,
+        isLinux: true,
+      );
+      expect(desktopPaths.isAndroidCoRooted, isFalse);
+      expect(
+        desktopPaths.managedVaultsRootDir.path,
+        '${tempDir.path}/isolated_app/vaults',
+      );
+    });
+
+    test('Android selecting secondary vault under <channel>-vaults keeps settingsDir, runDir, credentialsDir, and logsDir anchored in app-local root', () {
+      final appFilesDir = '${tempDir.path}/android_files';
+      final appCacheDir = '${tempDir.path}/android_cache';
+      final appNoBackupDir = '${tempDir.path}/android_nobackup';
+      final defaultChannelRoot = Directory('$appFilesDir/blink-dev')
+        ..createSync(recursive: true);
+      // Mark default co-rooted vault as format 2 so app-local state lives
+      // under `<channelRoot>/.blink/`.
+      File('${defaultChannelRoot.path}/vault.json').writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'format_version': 2,
+          'schema_version': 3,
+          'vault_id': '01950000-0000-7000-8000-000000000001',
+          'channel': 'blink-dev',
+          'created_at_utc': '2026-12-01T00:00:00Z',
+        }),
+      );
+      final secondaryVaultPath = '$appFilesDir/blink-dev-vaults/work';
+      Directory(secondaryVaultPath).createSync(recursive: true);
+
+      final pathsViaCustom = BlinkPaths.resolve(
+        BlinkBuildInfo.normalized(channel: 'blink-dev', identity: 'blink-dev'),
+        environment: const <String, String>{},
+        isAndroid: true,
+        androidFilesDir: appFilesDir,
+        androidCacheDir: appCacheDir,
+        androidNoBackupFilesDir: appNoBackupDir,
+      );
+      final effectiveCustom = pathsViaCustom.resolveEffectiveVaultDir(
+        customVaultPath: secondaryVaultPath,
+      );
+      expect(effectiveCustom.path, secondaryVaultPath);
+      expect(
+        pathsViaCustom.settingsDir.path,
+        '$appFilesDir/blink-dev/.blink/settings',
+      );
+      expect(pathsViaCustom.runDir.path, '$appFilesDir/blink-dev/.blink/run');
+      expect(pathsViaCustom.logsDir.path, '$appFilesDir/blink-dev/.blink/logs');
+      expect(
+        pathsViaCustom.credentialsDir.path,
+        '$appNoBackupDir/blink-dev/credentials',
+      );
+      expect(
+        pathsViaCustom.pathsOverlap(
+          pathsViaCustom.settingsDir.path,
+          secondaryVaultPath,
+        ),
+        isFalse,
+      );
+      expect(
+        pathsViaCustom.pathsOverlap(
+          pathsViaCustom.runDir.path,
+          secondaryVaultPath,
+        ),
+        isFalse,
+      );
+      expect(
+        pathsViaCustom.pathsOverlap(
+          pathsViaCustom.logsDir.path,
+          secondaryVaultPath,
+        ),
+        isFalse,
+      );
+      expect(
+        pathsViaCustom.pathsOverlap(
+          pathsViaCustom.credentialsDir.path,
+          secondaryVaultPath,
+        ),
+        isFalse,
+      );
+
+      // Same anchor guarantee when BLINK_VAULT_DIR points to a secondary vault.
+      final pathsViaEnv = BlinkPaths.resolve(
+        BlinkBuildInfo.normalized(channel: 'blink-dev', identity: 'blink-dev'),
+        environment: <String, String>{'BLINK_VAULT_DIR': secondaryVaultPath},
+        isAndroid: true,
+        androidFilesDir: appFilesDir,
+        androidCacheDir: appCacheDir,
+        androidNoBackupFilesDir: appNoBackupDir,
+      );
+      expect(pathsViaEnv.vaultDir.path, secondaryVaultPath);
+      expect(
+        pathsViaEnv.settingsDir.path,
+        '$appFilesDir/blink-dev/.blink/settings',
+      );
+      expect(pathsViaEnv.runDir.path, '$appFilesDir/blink-dev/.blink/run');
+      expect(pathsViaEnv.logsDir.path, '$appFilesDir/blink-dev/.blink/logs');
+      expect(
+        pathsViaEnv.credentialsDir.path,
+        '$appNoBackupDir/blink-dev/credentials',
+      );
+    });
+
+    test('DesktopSettings multi-vault registry round-trips, loadSync is read-only, and updateVaultRegistry mirrors customVaultPath accurately', () async {
+      final paths = BlinkPaths(
+        dataRoot: Directory('${tempDir.path}/app'),
+        defaultVaultDir: Directory('${tempDir.path}/default_vault'),
+      );
+      final store = DesktopSettingsStore(file: paths.desktopSettingsFile);
+
+      // loadSync on missing file must NOT create desktop.json.
+      final missing = store.loadSync();
+      expect(missing.recoveredFromCorrupt, isFalse);
+      expect(missing.settings.registeredVaults, isEmpty);
+      expect(paths.desktopSettingsFile.existsSync(), isFalse);
+
+      final entryDefault = RegisteredVaultEntry(
+        id: 'entry-default',
+        path: paths.defaultVaultDir.path,
+        displayName: '默认库',
+        vaultId: '01950000-0000-7000-8000-000000000010',
+        createdAtUtc: DateTime.utc(2026, 12, 1, 8, 0, 0),
+      );
+      final entryWork = RegisteredVaultEntry(
+        id: 'entry-work',
+        path: '${tempDir.path}/work_vault',
+        displayName: '工作笔记',
+        vaultId: '01950000-0000-7000-8000-000000000020',
+        createdAtUtc: DateTime.utc(2026, 12, 2, 9, 30, 0),
+      );
+
+      // RegisteredVaultEntry JSON round-trip & copyWith.
+      final reparsedEntry = RegisteredVaultEntry.fromJson(entryWork.toJson());
+      expect(reparsedEntry, entryWork);
+      expect(reparsedEntry.copyWith(clearVaultId: true).vaultId, isNull);
+
+      final lifecycle = DesktopLifecycleController(
+        buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
+        paths: paths,
+        settingsStore: store,
+        windowAdapter: _TestWindowAdapter(),
+        trayAdapter: _TestTrayAdapter(),
+      );
+      await lifecycle.initializeStartup(
+        const LaunchOptions(mode: LaunchMode.normal, quiet: true),
+      );
+
+      // Selecting default vault keeps customVaultPath == null.
+      lifecycle.updateVaultRegistry(
+        registeredVaults: <RegisteredVaultEntry>[entryDefault, entryWork],
+        activeVaultId: entryDefault.id,
+        defaultVaultId: entryDefault.id,
+      );
+      expect(lifecycle.settings.customVaultPath, isNull);
+      expect(lifecycle.settings.activeRegisteredVault, entryDefault);
+      expect(lifecycle.settings.defaultRegisteredVault, entryDefault);
+
+      // Switching active vault to non-default mirrors customVaultPath.
+      lifecycle.updateVaultRegistry(
+        registeredVaults: <RegisteredVaultEntry>[entryDefault, entryWork],
+        activeVaultId: entryWork.id,
+        defaultVaultId: entryDefault.id,
+      );
+      expect(lifecycle.settings.customVaultPath, entryWork.path);
+
+      final reloaded = store.loadSync();
+      expect(reloaded.recoveredFromCorrupt, isFalse);
+      expect(reloaded.settings.registeredVaults, <RegisteredVaultEntry>[
+        entryDefault,
+        entryWork,
+      ]);
+      expect(reloaded.settings.activeVaultId, entryWork.id);
+      expect(reloaded.settings.defaultVaultId, entryDefault.id);
+      expect(reloaded.settings.customVaultPath, entryWork.path);
+
+      // Duplicate entry ID in desktop.json triggers corrupt preservation.
+      paths.desktopSettingsFile.writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'registeredVaults': <Object?>[
+            entryDefault.toJson(),
+            entryDefault.copyWith(displayName: '重复项').toJson(),
+          ],
+        }),
+      );
+      final corruptStore = DesktopSettingsStore(
+        file: paths.desktopSettingsFile,
+        nowUtc: () => DateTime.utc(2026, 12, 6, 12, 0, 0),
+      );
+      final corruptResult = corruptStore.loadSync();
+      expect(corruptResult.recoveredFromCorrupt, isTrue);
+      expect(corruptResult.preservedCorruptFile?.existsSync(), isTrue);
+    });
+
+    test('BlinkSecretKeys.forVault produces valid <=96 char keys for UUIDs, long IDs, and unsafe characters', () {
+      const uuid = '01950000-0000-7000-8000-0000000000aa';
+      for (final baseKey in BlinkSecretKeys.allSyncKeys) {
+        final scoped = BlinkSecretKeys.forVault(uuid, baseKey);
+        expect(scoped, 'v.$uuid.$baseKey');
+        expect(scoped.length, lessThanOrEqualTo(96));
+        expect(validateBlinkSecretKey(scoped), scoped);
+      }
+
+      // Long or non-conforming vault IDs hash deterministically to 16 hex.
+      final longVaultId = 'vault_${'x' * 64}';
+      final hashedLong = BlinkSecretKeys.forVault(
+        longVaultId,
+        BlinkSecretKeys.relayS3SecretAccessKey,
+      );
+      expect(hashedLong.length, lessThanOrEqualTo(96));
+      expect(
+        hashedLong,
+        matches(r'^v\.[0-9a-f]{16}\.sync\.relay\.s3_secret_access_key$'),
+      );
+      expect(
+        BlinkSecretKeys.forVault(
+          longVaultId,
+          BlinkSecretKeys.relayS3SecretAccessKey,
+        ),
+        hashedLong,
+      );
+
+      final unsafeVaultId = '../evil/vault..name';
+      final hashedUnsafe = BlinkSecretKeys.forVault(
+        unsafeVaultId,
+        BlinkSecretKeys.directDeviceToken,
+      );
+      expect(hashedUnsafe.contains('..'), isFalse);
+      expect(
+        hashedUnsafe,
+        matches(r'^v\.[0-9a-f]{16}\.sync\.direct\.device_token$'),
+      );
+
+      expect(
+        () =>
+            BlinkSecretKeys.forVault('   ', BlinkSecretKeys.directDeviceToken),
+        throwsA(isA<BlinkSecretStoreException>()),
+      );
     });
   });
 }

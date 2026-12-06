@@ -1,18 +1,24 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:blink_core/blink_core.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 
+import 'package:blink_client/app/blink_theme.dart';
+import 'package:blink_client/application/mobile_files_controller.dart';
 import 'package:blink_client/application/sync_controller.dart';
+import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/build_info.dart';
 import 'package:blink_client/platform/cli_args.dart';
 import 'package:blink_client/platform/desktop_settings.dart';
+import 'package:blink_client/platform/file_picker.dart';
 import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/platform/secret_store.dart';
+import 'package:blink_client/ui/sync_settings_section.dart';
 
 class _InMemoryRelayObjectStore implements RelayObjectStore {
   @override
@@ -100,8 +106,10 @@ class _GatedSecretStore implements BlinkSecretStore {
 
   @override
   Future<String?> read(String key) async {
-    if (key == BlinkSecretKeys.directDeviceToken &&
-        allowReadCompletion != null) {
+    final isDirectTokenKey =
+        key == BlinkSecretKeys.directDeviceToken ||
+        key.endsWith('.${BlinkSecretKeys.directDeviceToken}');
+    if (isDirectTokenKey && allowReadCompletion != null) {
       if (readStarted != null && !readStarted!.isCompleted) {
         readStarted!.complete();
       }
@@ -225,8 +233,14 @@ void main() {
     late InMemoryBlinkSecretStore mobileSecrets;
     late BlinkSyncController desktopSync;
     late BlinkSyncController mobileSync;
+    HttpOverrides? previousHttpOverrides;
 
     setUp(() async {
+      // TestWidgetsFlutterBinding (initialized by widget tests in this file)
+      // installs a fake HttpOverrides that returns 400 for all HttpClient
+      // calls including loopback DirectShelfServer. Clear it during this group.
+      previousHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
       rootTemp = Directory.systemTemp.createTempSync('blink_sync_ctrl_');
       desktopPaths = BlinkPaths(
         dataRoot: Directory('${rootTemp.path}/desktop_app'),
@@ -303,6 +317,7 @@ void main() {
       if (rootTemp.existsSync()) {
         rootTemp.deleteSync(recursive: true);
       }
+      HttpOverrides.global = previousHttpOverrides;
     });
 
     test('pairs over loopback DirectShelfServer, enforces INV-08 zero vault secrets, handles peerAsleep, auto+manual sync, and deviceRevoked', () async {
@@ -335,11 +350,18 @@ void main() {
       expect(mobileSync.isDirectConfigured, isTrue);
       expect(mobileSync.uiStatus, BlinkSyncUiStatus.idleSynced);
 
-      // Verify token lives ONLY in SecretStore, NEVER in sync.json or either vault (`INV-08`).
-      final storedToken = await mobileSecrets.read(
+      // Verify token lives ONLY in vault-scoped SecretStore key, NEVER in
+      // unscoped legacy key, sync.json, or either vault (`INV-08`).
+      final scopedTokenKey = BlinkSecretKeys.forVault(
+        mobileVault.metadata.vaultId,
         BlinkSecretKeys.directDeviceToken,
       );
+      final storedToken = await mobileSecrets.read(scopedTokenKey);
       expect(storedToken, paired!.deviceToken);
+      expect(
+        await mobileSecrets.read(BlinkSecretKeys.directDeviceToken),
+        isNull,
+      );
       final syncJsonRaw = mobilePaths.syncSettingsFile.readAsStringSync();
       expect(syncJsonRaw, isNot(contains(storedToken!)));
       _expectZeroSecretInDirectory(desktopPaths.vaultDir, storedToken);
@@ -844,6 +866,470 @@ void main() {
       expect(desktopSync.uiStatus, isNot(BlinkSyncUiStatus.error));
       expect(desktopSync.lastErrorCode, isNull);
       expect(desktopSync.lastErrorMessage, isNull);
+    });
+  });
+
+  group('Per-vault sync isolation, v1->v2 migration, UI controller reset & bounded detach (#95)', () {
+    late Directory rootTemp;
+
+    setUp(() {
+      rootTemp = Directory.systemTemp.createTempSync('blink_mv_sync_');
+    });
+
+    tearDown(() {
+      if (rootTemp.existsSync()) {
+        rootTemp.deleteSync(recursive: true);
+      }
+    });
+
+    test('migrates legacy v1 sync.json & unscoped secrets to vault A only, isolates vault B, and supports per-vault queries/deletes', () async {
+      final appPaths = BlinkPaths(
+        dataRoot: Directory('${rootTemp.path}/app'),
+        defaultVaultDir: Directory('${rootTemp.path}/vault_a'),
+      );
+      final vaultA = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: Directory('${rootTemp.path}/vault_a'),
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      final vaultB = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: Directory('${rootTemp.path}/vault_b'),
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      addTearDown(() async {
+        if (vaultA.isOpen) {
+          await vaultA.close();
+        }
+        if (vaultB.isOpen) {
+          await vaultB.close();
+        }
+      });
+
+      // Seed a legacy v1 flat sync.json and unscoped OS secrets.
+      final store = SyncSettingsStore(file: appPaths.syncSettingsFile);
+      store.saveSync(
+        const SyncClientConfig(
+          relayEnabled: true,
+          relayProtocol: RelayProtocol.webdav,
+          relayEndpoint: 'https://dav.example.test/legacy-v1/',
+          relayUsername: 'legacy_alice',
+        ),
+      );
+      final secrets = InMemoryBlinkSecretStore(channel: 'blink-dev');
+      final masterKey = SyncCrypto().generateMasterKey();
+      await secrets.write(
+        BlinkSecretKeys.relayMasterKey,
+        masterKey.toBase64Url(),
+      );
+      await secrets.write(
+        BlinkSecretKeys.relayWebDavPassword,
+        'legacy-webdav-secret',
+      );
+      await secrets.write(
+        BlinkSecretKeys.directDeviceToken,
+        'legacy-direct-token',
+      );
+
+      final syncCtrl = BlinkSyncController(
+        paths: appPaths,
+        expectedChannel: BlinkChannel.blinkDev,
+        secretStore: secrets,
+        lanDiscovery: LanDiscovery(enabled: false),
+        isQuiet: true,
+        isMobilePlatform: false,
+        enableSseWakeup: false,
+      );
+      addTearDown(() async {
+        await syncCtrl.stopForShutdown();
+        syncCtrl.dispose();
+      });
+
+      // 1. Vault A attaches first -> claims v1 settings & migrates secrets.
+      await syncCtrl.attachFileVault(vaultA, vaultDisplayName: '工作库');
+      expect(syncCtrl.activeVaultId, vaultA.meta.vaultId);
+      expect(syncCtrl.activeVaultDisplayName, '工作库');
+      expect(syncCtrl.config.relayEnabled, isTrue);
+      expect(
+        syncCtrl.config.relayEndpoint,
+        'https://dav.example.test/legacy-v1/',
+      );
+      expect(syncCtrl.hasRelayMasterKey, isTrue);
+      expect(syncCtrl.hasWebDavCredentials, isTrue);
+      expect(syncCtrl.hasDirectDeviceToken, isTrue);
+      expect(syncCtrl.isSyncEnabledForVault(vaultA.meta.vaultId), isTrue);
+      expect(syncCtrl.isSyncEnabledForVault(vaultB.meta.vaultId), isFalse);
+
+      // Legacy unscoped secret keys MUST be deleted after copying to vault A.
+      for (final baseKey in BlinkSecretKeys.allSyncKeys) {
+        expect(await secrets.read(baseKey), isNull);
+      }
+      expect(
+        await secrets.read(
+          BlinkSecretKeys.forVault(
+            vaultA.meta.vaultId,
+            BlinkSecretKeys.relayWebDavPassword,
+          ),
+        ),
+        'legacy-webdav-secret',
+      );
+      final upgradedJson = jsonDecode(
+        appPaths.syncSettingsFile.readAsStringSync(),
+      ) as Map<String, Object?>;
+      expect(upgradedJson['version'], 2);
+      expect(upgradedJson['legacyOwnerVaultId'], vaultA.meta.vaultId);
+
+      // 2. Switch to Vault B -> starts clean/disabled with zero Vault A secrets!
+      await syncCtrl.attachFileVault(vaultB, vaultDisplayName: '个人库');
+      expect(syncCtrl.activeVaultId, vaultB.meta.vaultId);
+      expect(syncCtrl.activeVaultDisplayName, '个人库');
+      expect(syncCtrl.config.relayEnabled, isFalse);
+      expect(syncCtrl.config.directEnabled, isFalse);
+      expect(syncCtrl.config.relayEndpoint, isNull);
+      expect(syncCtrl.hasRelayMasterKey, isFalse);
+      expect(syncCtrl.hasWebDavCredentials, isFalse);
+      expect(syncCtrl.hasDirectDeviceToken, isFalse);
+
+      // 3. Configure Vault B independently -> Vault A stays untouched!
+      expect(
+        await syncCtrl.saveRelayConfiguration(
+          enabled: true,
+          protocol: RelayProtocol.webdav,
+          endpoint: 'https://dav.example.test/vault-b/',
+          username: 'bob',
+          password: 'vault-b-password',
+        ),
+        isTrue,
+      );
+      expect(syncCtrl.isSyncEnabledForVault(vaultA.meta.vaultId), isTrue);
+      expect(syncCtrl.isSyncEnabledForVault(vaultB.meta.vaultId), isTrue);
+      expect(
+        await secrets.read(
+          BlinkSecretKeys.forVault(
+            vaultB.meta.vaultId,
+            BlinkSecretKeys.relayWebDavPassword,
+          ),
+        ),
+        'vault-b-password',
+      );
+
+      // 4. Switch back to Vault A -> restores Vault A config & secrets cleanly.
+      await syncCtrl.attachFileVault(vaultA, vaultDisplayName: '工作库');
+      expect(
+        syncCtrl.config.relayEndpoint,
+        'https://dav.example.test/legacy-v1/',
+      );
+      expect(syncCtrl.config.relayUsername, 'legacy_alice');
+      expect(syncCtrl.hasRelayMasterKey, isTrue);
+      expect(syncCtrl.hasDirectDeviceToken, isTrue);
+
+      // 5. deleteForVaultSync removes only Vault B without affecting Vault A.
+      store.deleteForVaultSync(vaultB.meta.vaultId);
+      expect(store.isSyncEnabledForVaultSync(vaultB.meta.vaultId), isFalse);
+      expect(store.isSyncEnabledForVaultSync(vaultA.meta.vaultId), isTrue);
+    });
+
+    test('detachVault waits boundedly for in-flight sync and resets active state cleanly', () async {
+      final appPaths = BlinkPaths(
+        dataRoot: Directory('${rootTemp.path}/detach_app'),
+        defaultVaultDir: Directory('${rootTemp.path}/detach_vault'),
+      );
+      final vault = await VaultManager.open(
+        VaultConfig(
+          vaultDir: appPaths.vaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+          enableMirrorExporter: false,
+        ),
+      );
+      addTearDown(() async {
+        if (vault.isOpen) {
+          await vault.checkpointAndClose();
+        }
+      });
+
+      final firstEntered = Completer<void>();
+      final releaseFirst = Completer<void>();
+      final blockingStore = _BlockingRelayObjectStore(
+        firstCycleEntered: firstEntered,
+        releaseFirstCycle: releaseFirst,
+      );
+      final syncCtrl = BlinkSyncController(
+        paths: appPaths,
+        expectedChannel: BlinkChannel.blinkDev,
+        secretStore: InMemoryBlinkSecretStore(channel: 'blink-dev'),
+        lanDiscovery: LanDiscovery(enabled: false),
+        relayStoreFactory: (_, _) => blockingStore,
+        isQuiet: true,
+        isMobilePlatform: true,
+        enableSseWakeup: false,
+        detachWaitTimeout: const Duration(milliseconds: 80),
+      );
+      addTearDown(() async {
+        if (!releaseFirst.isCompleted) {
+          releaseFirst.complete();
+        }
+        await syncCtrl.stopForShutdown();
+        syncCtrl.dispose();
+      });
+
+      await syncCtrl.attachVault(vault, vaultDisplayName: '测试库');
+      await syncCtrl.generateAndStoreRelayMasterKey();
+      expect(
+        await syncCtrl.saveRelayConfiguration(
+          enabled: true,
+          protocol: RelayProtocol.webdav,
+          endpoint: 'https://dav.example.test/detach/',
+        ),
+        isTrue,
+      );
+
+      final inFlight = syncCtrl.syncNow(manual: true);
+      await firstEntered.future;
+      final followUp = syncCtrl.syncNow(manual: true);
+
+      final sw = Stopwatch()..start();
+      await syncCtrl.detachVault();
+      sw.stop();
+
+      // Bounded wait must finish promptly instead of hanging forever.
+      expect(sw.elapsedMilliseconds, lessThan(1500));
+      expect(syncCtrl.activeVaultId, isNull);
+      expect(syncCtrl.activeVaultDisplayName, isNull);
+      expect(syncCtrl.config.relayEnabled, isFalse);
+      expect(syncCtrl.hasRelayMasterKey, isFalse);
+
+      releaseFirst.complete();
+      await Future.wait<Object?>([inFlight, followUp]);
+      expect(blockingStore.checkConnectionCalls, 1);
+    });
+
+    testWidgets(
+      'BlinkSyncSettingsSection re-syncs form controllers, clears sensitive inputs, and updates active vault badge on vault switch',
+      (tester) async {
+        final appPaths = BlinkPaths(
+          dataRoot: Directory('${rootTemp.path}/ui_app'),
+          defaultVaultDir: Directory('${rootTemp.path}/ui_vault_a'),
+        );
+        final vaultA = (await tester.runAsync(
+          () => FileVault.create(
+            FileVaultConfig(
+              vaultDir: Directory('${rootTemp.path}/ui_vault_a'),
+              expectedChannel: BlinkChannel.blinkDev,
+            ),
+          ),
+        ))!;
+        final vaultB = (await tester.runAsync(
+          () => FileVault.create(
+            FileVaultConfig(
+              vaultDir: Directory('${rootTemp.path}/ui_vault_b'),
+              expectedChannel: BlinkChannel.blinkDev,
+            ),
+          ),
+        ))!;
+        final syncCtrl = BlinkSyncController(
+          paths: appPaths,
+          expectedChannel: BlinkChannel.blinkDev,
+          secretStore: InMemoryBlinkSecretStore(channel: 'blink-dev'),
+          lanDiscovery: LanDiscovery(enabled: false),
+          isQuiet: true,
+          isMobilePlatform: false,
+          enableSseWakeup: false,
+        );
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await syncCtrl.stopForShutdown();
+            syncCtrl.dispose();
+            if (vaultA.isOpen) {
+              await vaultA.close();
+            }
+            if (vaultB.isOpen) {
+              await vaultB.close();
+            }
+          });
+        });
+
+        await tester.runAsync(() async {
+          await syncCtrl.attachFileVault(vaultA, vaultDisplayName: '工作笔记');
+          await syncCtrl.saveRelayConfiguration(
+            enabled: true,
+            protocol: RelayProtocol.webdav,
+            endpoint: 'https://dav.example.test/work/',
+            username: 'work_user',
+          );
+          await syncCtrl.attachFileVault(vaultB, vaultDisplayName: '个人日记');
+          await syncCtrl.saveRelayConfiguration(
+            enabled: false,
+            protocol: RelayProtocol.webdav,
+            endpoint: 'https://dav.example.test/personal/',
+            username: 'personal_user',
+          );
+          await syncCtrl.attachFileVault(vaultA, vaultDisplayName: '工作笔记');
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: BlinkTheme.day(),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: BlinkSyncSettingsSection(
+                  sync: syncCtrl,
+                  isMobilePlatform: false,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Vault A badge and endpoint are shown.
+        expect(
+          find.byKey(const Key('sync_active_vault_badge')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('工作笔记'), findsOneWidget);
+        final endpointFieldA = tester.widget<TextField>(
+          find.byKey(const Key('sync_relay_endpoint_input')),
+        );
+        expect(
+          endpointFieldA.controller?.text,
+          'https://dav.example.test/work/',
+        );
+
+        // Enter sensitive inputs and reveal a master key recovery code on Vault A.
+        await tester.enterText(
+          find.byKey(const Key('sync_pairing_code_input')),
+          'TEMP-CODE-1234',
+        );
+        await tester.enterText(
+          find.byKey(const Key('sync_relay_password_input')),
+          'unsaved-secret-pass',
+        );
+        await tester.ensureVisible(
+          find.byKey(const Key('sync_generate_master_key_button')),
+        );
+        await tester.tap(
+          find.byKey(const Key('sync_generate_master_key_button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('sync_recovery_code_display')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('sync_action_notice')), findsOneWidget);
+
+        // Switch active vault to Vault B -> UI must re-sync and wipe sensitive inputs!
+        await tester.runAsync(
+          () => syncCtrl.attachFileVault(vaultB, vaultDisplayName: '个人日记'),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('个人日记'), findsOneWidget);
+        final endpointFieldB = tester.widget<TextField>(
+          find.byKey(const Key('sync_relay_endpoint_input')),
+        );
+        expect(
+          endpointFieldB.controller?.text,
+          'https://dav.example.test/personal/',
+        );
+        final pairingFieldB = tester.widget<TextField>(
+          find.byKey(const Key('sync_pairing_code_input')),
+        );
+        final passwordFieldB = tester.widget<TextField>(
+          find.byKey(const Key('sync_relay_password_input')),
+        );
+        expect(pairingFieldB.controller?.text, isEmpty);
+        expect(passwordFieldB.controller?.text, isEmpty);
+        expect(
+          find.byKey(const Key('sync_recovery_code_display')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('sync_action_notice')), findsNothing);
+      },
+    );
+
+    test('MobileFilesController resets currentFolder and searchQuery when switching active FileVault', () async {
+      final appPaths = BlinkPaths(
+        dataRoot: Directory('${rootTemp.path}/mobile_app'),
+        defaultVaultDir: Directory('${rootTemp.path}/mobile_vault_a'),
+      );
+      final vaultBDir = Directory('${rootTemp.path}/mobile_vault_b');
+
+      // Seed subfolder + note in Vault A and distinct note in Vault B.
+      final seedA = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: appPaths.defaultVaultDir,
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      await seedA.writer.writeString('项目/计划.md', '# Vault A 计划\n');
+      await seedA.scanAndDerive();
+      await seedA.close();
+
+      final seedB = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: vaultBDir,
+          expectedChannel: BlinkChannel.blinkDev,
+        ),
+      );
+      await seedB.writer.writeString('B根目录笔记.md', '# Vault B 内容\n');
+      await seedB.scanAndDerive();
+      await seedB.close();
+
+      final lifecycle = DesktopLifecycleController(
+        buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
+        paths: appPaths,
+        settingsStore: DesktopSettingsStore(file: appPaths.desktopSettingsFile),
+        windowAdapter: _FakeWindowAdapter(),
+        trayAdapter: _FakeTrayAdapter(),
+      );
+      await lifecycle.initializeStartup(
+        const LaunchOptions(mode: LaunchMode.normal, quiet: true),
+      );
+      final syncCtrl = BlinkSyncController(
+        paths: appPaths,
+        expectedChannel: BlinkChannel.blinkDev,
+        secretStore: InMemoryBlinkSecretStore(channel: 'blink-dev'),
+        lanDiscovery: LanDiscovery(enabled: false),
+        isQuiet: true,
+        isMobilePlatform: true,
+        enableSseWakeup: false,
+      );
+      final workspace = BlinkWorkspaceController(
+        lifecycle: lifecycle,
+        filePicker: const NoopBlinkFilePicker(),
+        syncController: syncCtrl,
+        enableMirrorExporter: false,
+      );
+      await workspace.initialize();
+      final mobileFiles = MobileFilesController(
+        workspace: workspace,
+        shareAdapter: const NoopMobileShareAdapter(),
+      );
+      addTearDown(() async {
+        mobileFiles.dispose();
+        await syncCtrl.stopForShutdown();
+        workspace.dispose();
+        syncCtrl.dispose();
+        lifecycle.dispose();
+      });
+
+      // Navigate into subfolder and enter a search query in Vault A.
+      mobileFiles.enterFolder('项目');
+      mobileFiles.setSearchQuery('计划');
+      expect(mobileFiles.currentFolder, '项目');
+      expect(mobileFiles.searchQuery, '计划');
+
+      // Switch active vault to Vault B -> folder & search must reset cleanly.
+      final switched = await workspace.switchVaultDirectory(vaultBDir.path);
+      expect(switched, isTrue);
+      expect(mobileFiles.currentFolder, isEmpty);
+      expect(mobileFiles.searchQuery, isEmpty);
+      expect(
+        mobileFiles.entries.any((e) => e.osRelPath == 'B根目录笔记.md'),
+        isTrue,
+      );
     });
   });
 }

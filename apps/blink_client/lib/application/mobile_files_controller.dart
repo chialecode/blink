@@ -295,7 +295,10 @@ class MobileFilesController extends ChangeNotifier {
              quietOverride: workspace.lifecycle.isQuiet,
            ),
        _currentFolder = _normalizeRel(initialFolder),
-       _activeFilter = initialFilter {
+       _activeFilter = initialFilter,
+       _lastBoundVaultId = workspace.fileVault?.isOpen == true
+           ? workspace.fileVault!.meta.vaultId
+           : null {
     workspace.addListener(_onDependencyChanged);
     workspace.fileWorkspace.addListener(_onDependencyChanged);
     workspace.fileWorkspace.explorer.addListener(_onDependencyChanged);
@@ -324,6 +327,7 @@ class MobileFilesController extends ChangeNotifier {
   Set<String> _ftsSearchHitIds = const <String>{};
   int _searchEpoch = 0;
   FileVault? _lastAttachedSyncVault;
+  String? _lastBoundVaultId;
   bool _isDisposed = false;
 
   String get currentFolder => _currentFolder;
@@ -362,6 +366,23 @@ class MobileFilesController extends ChangeNotifier {
 
   void _ensureSyncAttachedAndReload() {
     final fileVault = workspace.fileVault;
+    final currentVaultId = (fileVault != null && fileVault.isOpen)
+        ? fileVault.meta.vaultId
+        : null;
+    final switchedAwayFromBoundVault =
+        (_lastBoundVaultId != null && currentVaultId != _lastBoundVaultId) ||
+        (_lastAttachedSyncVault != null &&
+            !identical(_lastAttachedSyncVault, fileVault));
+    if (switchedAwayFromBoundVault) {
+      _currentFolder = '';
+      _searchQuery = '';
+      _ftsSearchHitIds = const <String>{};
+      _searchEpoch++;
+    }
+    if (currentVaultId != null) {
+      _lastBoundVaultId = currentVaultId;
+    }
+
     if (fileVault != null &&
         fileVault.isOpen &&
         !identical(_lastAttachedSyncVault, fileVault)) {
