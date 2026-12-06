@@ -10,7 +10,7 @@ import 'package:blink_client/platform/atomic_io.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/platform/secret_store.dart';
 
-/// Default TCP port for the desktop embedded `DirectShelfServer`.
+/// Default TCP port for the desktop embedded `FileDirectShelfServer`.
 const int kDefaultDirectSyncPort = 48231;
 
 /// Supported Channel B E2EE async relay protocols.
@@ -736,14 +736,15 @@ class FileEvictResult {
   final String? errorMessage;
 }
 
-/// Client-side M4 sync orchestrator (`INV-01`..`INV-11`, `DEC-032`).
+/// Client-side M5 format 2 sync orchestrator (`INV-01`..`INV-11`, `DEC-032`).
 ///
 /// Manages:
 /// - OS-native secret storage via [BlinkSecretStore] (zero secrets in vault)
-/// - Desktop embedded `DirectShelfServer` + `LanDiscovery` (`mdns_dart`)
-/// - Auto & manual bidirectional sync over Channel A (Direct LAN/Tailscale)
-///   and Channel B (E2EE WebDAV/S3 async relay with `#private` exclusion ON)
+/// - Desktop embedded [FileDirectShelfServer] + [LanDiscovery] (`mdns_dart`, protocol v3)
+/// - Auto & manual bidirectional file-level sync over Channel A (Direct LAN/Tailscale v3)
+///   and Channel B (E2EE WebDAV/S3 async relay v3 with `#private` exclusion ON)
 /// - Real-time SSE wakeup, debounced post-write sync, and app-resume sync
+/// - Mobile on-demand placeholder downloads, local copy eviction, and oversized-file notices
 /// - Honest [BlinkSyncUiStatus] reporting and dual-copy conflict resolution
 class BlinkSyncController extends ChangeNotifier {
   BlinkSyncController({
@@ -795,7 +796,6 @@ class BlinkSyncController extends ChangeNotifier {
 
   final SyncCrypto _crypto = SyncCrypto();
 
-  VaultManager? _vault;
   FileVault? _fileVault;
   String? _activeVaultId;
   String? _activeVaultDisplayName;
@@ -808,6 +808,7 @@ class BlinkSyncController extends ChangeNotifier {
   StreamSubscription<int>? _fileSeqSub;
   StreamSubscription<VaultRulesConfig>? _fileRulesSub;
   StreamSubscription<ScanReport>? _fileReconcileSub;
+  bool _captureInFlight = false;
   List<OversizedSyncSkippedFile> _oversizedSkippedFiles =
       const <OversizedSyncSkippedFile>[];
   final Map<String, FileContentTransferState> _fileTransferStates =
@@ -816,7 +817,7 @@ class BlinkSyncController extends ChangeNotifier {
       <String, Future<VaultFileRecord?>>{};
   final Set<String> _activeDownloadFileIds = <String>{};
   final Set<String> _onDemandDownloadedFileIds = <String>{};
-  DirectShelfServer? _server;
+  FileDirectShelfServer? _server;
   bool _initialized = false;
   bool _isStopping = false;
   bool _isDisposed = false;
@@ -847,10 +848,10 @@ class BlinkSyncController extends ChangeNotifier {
   BlinkErrorCode? _lastErrorCode;
   String? _lastErrorMessage;
   int _lastSkippedPrivateCount = 0;
-  SyncRunResult? _lastRunResult;
+  FileSyncRunResult? _lastRunResult;
 
-  Future<SyncRunResult?>? _syncInFlight;
-  Future<SyncRunResult?>? _followUpSyncFuture;
+  Future<FileSyncRunResult?>? _syncInFlight;
+  Future<FileSyncRunResult?>? _followUpSyncFuture;
   bool _followUpManual = false;
   Timer? _writeDebounceTimer;
   Timer? _sseReconnectTimer;
@@ -858,14 +859,12 @@ class BlinkSyncController extends ChangeNotifier {
   int _sseGeneration = 0;
   StreamSubscription<int>? _sseSub;
   DirectShelfTransport? _sseTransport;
-  StreamSubscription<SyncStatusSnapshot>? _statusSub;
-  StreamSubscription<List<SyncConflict>>? _conflictsSub;
 
   SyncClientConfig get config => _config;
   FileVault? get fileVault => _fileVault;
   FileSyncEngine? get fileSyncEngine => _fileSyncEngine;
 
-  /// Stable `vault_id` of the currently attached format 1 or format 2 vault.
+  /// Stable `vault_id` of the currently attached format 2 vault.
   String? get activeVaultId => _activeVaultId;
 
   /// Optional user-facing display name of the currently attached vault.
@@ -951,7 +950,7 @@ class BlinkSyncController extends ChangeNotifier {
   BlinkErrorCode? get lastErrorCode => _lastErrorCode;
   String? get lastErrorMessage => _lastErrorMessage;
   int get lastSkippedPrivateCount => _lastSkippedPrivateCount;
-  SyncRunResult? get lastRunResult => _lastRunResult;
+  FileSyncRunResult? get lastRunResult => _lastRunResult;
   List<SyncDeviceRecord> get pairedDevices => _pairedDevices;
   List<DiscoveredLanPeer> get discoveredPeers => _discoveredPeers;
   List<String> get localHostAddresses => _localHostAddresses;
@@ -1001,22 +1000,21 @@ class BlinkSyncController extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// Binds an open format 2 [FileVault] and its [FileSyncEngine] so mobile
-  /// clients can inspect placeholder states, download large media/ebooks on
-  /// demand, and evict local copies without deleting remote files
-  /// (`FR-SYNC-003`, `INV-03`, `INV-11`).
-  ///
-  /// Loads this vault's independent sync configuration and vault-scoped OS
-  /// secrets (performing one-time v1 -> v2 migration if applicable).
+  /// Binds an open format 2 [FileVault] and its [FileSyncEngine], loads its
+  /// vault-scoped sync config and OS secrets (performing one-time v1 -> v2
+  /// settings/secret migration if applicable), starts desktop host if enabled,
+  /// connects SSE wakeup if paired, and runs non-blocking startup auto-sync
+  /// (`FR-SYNC-003`, `INV-03`, `INV-04`, `INV-11`).
   ///
   /// Protected by monotonic [_attachGeneration] so concurrent or superseded
-  /// calls never leak an owned [FileSyncEngine] or `seqStream` subscription.
+  /// calls never leak an owned [FileSyncEngine], HTTP server, or subscription.
   Future<void> attachFileVault(
     FileVault? vault, {
     FileSyncEngine? engine,
     SyncTransport? transport,
     FileSyncConfig? config,
     String? vaultDisplayName,
+    bool startServices = true,
   }) {
     final gen = ++_attachGeneration;
     _pendingTargetFileVault = vault;
@@ -1027,6 +1025,7 @@ class BlinkSyncController extends ChangeNotifier {
       transport: transport,
       config: config,
       vaultDisplayName: vaultDisplayName,
+      startServices: startServices,
     );
     _pendingFileVaultAttach = future;
     future.whenComplete(() {
@@ -1045,6 +1044,7 @@ class BlinkSyncController extends ChangeNotifier {
     SyncTransport? transport,
     FileSyncConfig? config,
     String? vaultDisplayName,
+    bool startServices = true,
   }) async {
     if (!_initialized) {
       await initialize();
@@ -1057,7 +1057,6 @@ class BlinkSyncController extends ChangeNotifier {
       return;
     }
     _isStopping = false;
-    _vault = null;
 
     if (vault == null || !vault.isOpen) {
       _resetDetachedState();
@@ -1073,6 +1072,7 @@ class BlinkSyncController extends ChangeNotifier {
     );
     if (!bound ||
         _isDisposed ||
+        _isStopping ||
         generation != _attachGeneration ||
         !vault.isOpen) {
       return;
@@ -1104,14 +1104,20 @@ class BlinkSyncController extends ChangeNotifier {
 
     final snapshot = nextEngine.getSyncStatus();
     final conflicts = await nextEngine.listOpenConflicts();
-    if (_isDisposed || generation != _attachGeneration || !vault.isOpen) {
+    if (_isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !vault.isOpen) {
       if (ownsEngine) {
         await nextEngine.dispose();
       }
       return;
     }
     final devices = await nextEngine.listDevices();
-    if (_isDisposed || generation != _attachGeneration || !vault.isOpen) {
+    if (_isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !vault.isOpen) {
       if (ownsEngine) {
         await nextEngine.dispose();
       }
@@ -1120,7 +1126,10 @@ class BlinkSyncController extends ChangeNotifier {
 
     // Defensive cleanup in case an older engine/sub somehow remained bound.
     await _detachFileSyncEngine();
-    if (_isDisposed || generation != _attachGeneration || !vault.isOpen) {
+    if (_isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !vault.isOpen) {
       if (ownsEngine) {
         await nextEngine.dispose();
       }
@@ -1139,26 +1148,11 @@ class BlinkSyncController extends ChangeNotifier {
     _pairedDevices = devices;
     _oversizedSkippedFiles = nextEngine.listOversizedSkippedFiles();
 
-    _fileSeqSub = nextEngine.seqStream.listen((_) {
-      if (_isDisposed ||
-          generation != _attachGeneration ||
-          !identical(_fileSyncEngine, nextEngine) ||
-          _fileVault == null ||
-          !_fileVault!.isOpen) {
-        return;
-      }
-      final next = nextEngine.getSyncStatus();
-      _pendingOutboxCount = next.pendingOutboxCount;
-      _openConflictCount = next.openConflictCount;
-      _lastObservedSeqId = next.latestSeqId;
-      _lastSyncedAtUtc = next.lastSyncedAtUtc;
-      _oversizedSkippedFiles = nextEngine.listOversizedSkippedFiles();
-      _recomputeBaselineStatus();
-      _safeNotify();
-    }, onError: (_) {});
+    _subscribeFileSeqStream(nextEngine, generation: generation);
 
     _fileRulesSub = vault.rulesChanges.listen((_) {
       if (_isDisposed ||
+          _isStopping ||
           generation != _attachGeneration ||
           !identical(_fileSyncEngine, nextEngine) ||
           _fileVault == null ||
@@ -1169,8 +1163,9 @@ class BlinkSyncController extends ChangeNotifier {
       _safeNotify();
     }, onError: (_) {});
 
-    _fileReconcileSub = vault.reconcileReports.listen((_) {
+    _fileReconcileSub = vault.reconcileReports.listen((report) {
       if (_isDisposed ||
+          _isStopping ||
           generation != _attachGeneration ||
           !identical(_fileSyncEngine, nextEngine) ||
           _fileVault == null ||
@@ -1179,10 +1174,158 @@ class BlinkSyncController extends ChangeNotifier {
       }
       _oversizedSkippedFiles = nextEngine.listOversizedSkippedFiles();
       _safeNotify();
+      final hasDiskChanges =
+          report.added > 0 ||
+          report.modified > 0 ||
+          report.moved > 0 ||
+          report.deleted > 0;
+      if (hasDiskChanges && !_isSyncing && (isHostRunning || isConfigured)) {
+        unawaited(
+          _captureLocalChangesSafely(nextEngine, generation: generation),
+        );
+      }
     }, onError: (_) {});
+
+    if (startServices && !isMobile && _config.desktopServerEnabled) {
+      await _startDesktopHostInternal(generation: generation);
+      if (_isDisposed || _isStopping || generation != _attachGeneration) {
+        return;
+      }
+    }
 
     _recomputeBaselineStatus();
     _safeNotify();
+
+    if (startServices && isDirectConfigured) {
+      _startSseWakeupLoop();
+    }
+    if (startServices && _config.autoSyncEnabled && isConfigured) {
+      unawaited(syncNow(manual: false));
+    }
+  }
+
+  void _subscribeFileSeqStream(
+    FileSyncEngine engine, {
+    required int generation,
+  }) {
+    _fileSeqSub = engine.seqStream.listen((_) {
+      if (_isDisposed ||
+          _isStopping ||
+          generation != _attachGeneration ||
+          !identical(_fileSyncEngine, engine) ||
+          _fileVault == null ||
+          !_fileVault!.isOpen) {
+        return;
+      }
+      final prevSeq = _lastObservedSeqId;
+      final prevPending = _pendingOutboxCount;
+      final prevConflictCount = _openConflictCount;
+      final next = engine.getSyncStatus();
+      final localAdvanced =
+          !_isSyncing &&
+          next.latestSeqId > prevSeq &&
+          next.pendingOutboxCount > 0;
+      final serverIngested =
+          !_isSyncing &&
+          (_server?.isRunning ?? false) &&
+          next.latestSeqId > prevSeq &&
+          next.pendingOutboxCount <= prevPending;
+
+      _pendingOutboxCount = next.pendingOutboxCount;
+      _openConflictCount = next.openConflictCount;
+      _lastSyncedAtUtc = next.lastSyncedAtUtc;
+      if (!_isSyncing) {
+        _lastObservedSeqId = next.latestSeqId;
+      }
+      _oversizedSkippedFiles = engine.listOversizedSkippedFiles();
+
+      if (!_isSyncing &&
+          _openConflictCount > 0 &&
+          _uiStatus != BlinkSyncUiStatus.deviceRevoked &&
+          _uiStatus != BlinkSyncUiStatus.channelMismatch) {
+        _uiStatus = BlinkSyncUiStatus.conflictPending;
+      } else if (!_isSyncing &&
+          _uiStatus != BlinkSyncUiStatus.deviceRevoked &&
+          _uiStatus != BlinkSyncUiStatus.channelMismatch &&
+          _uiStatus != BlinkSyncUiStatus.peerAsleep &&
+          _uiStatus != BlinkSyncUiStatus.privacyBlocked) {
+        _recomputeBaselineStatus();
+      }
+
+      if (next.openConflictCount != prevConflictCount || serverIngested) {
+        unawaited(
+          _refreshAfterSeqEvent(
+            engine,
+            generation: generation,
+            notifyVaultChanged: serverIngested,
+          ),
+        );
+      }
+
+      if (localAdvanced &&
+          _config.autoSyncEnabled &&
+          isConfigured &&
+          _uiStatus != BlinkSyncUiStatus.deviceRevoked) {
+        _scheduleWriteDebouncedSync();
+      }
+      _safeNotify();
+    }, onError: (_) {});
+  }
+
+  Future<void> _refreshAfterSeqEvent(
+    FileSyncEngine engine, {
+    required int generation,
+    required bool notifyVaultChanged,
+  }) async {
+    try {
+      final conflicts = await engine.listOpenConflicts();
+      if (_isDisposed ||
+          _isStopping ||
+          generation != _attachGeneration ||
+          !identical(_fileSyncEngine, engine) ||
+          _fileVault == null ||
+          !_fileVault!.isOpen) {
+        return;
+      }
+      _openConflicts = conflicts;
+      _openConflictCount = conflicts.length;
+      if (!_isSyncing &&
+          _openConflictCount > 0 &&
+          _uiStatus != BlinkSyncUiStatus.deviceRevoked &&
+          _uiStatus != BlinkSyncUiStatus.channelMismatch) {
+        _uiStatus = BlinkSyncUiStatus.conflictPending;
+      } else if (!_isSyncing &&
+          _openConflictCount == 0 &&
+          _uiStatus == BlinkSyncUiStatus.conflictPending) {
+        _recomputeBaselineStatus();
+      }
+      _safeNotify();
+      if (notifyVaultChanged) {
+        onVaultDataChanged?.call();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _captureLocalChangesSafely(
+    FileSyncEngine engine, {
+    required int generation,
+  }) async {
+    if (_captureInFlight ||
+        _isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !identical(_fileSyncEngine, engine) ||
+        _fileVault == null ||
+        !_fileVault!.isOpen) {
+      return;
+    }
+    _captureInFlight = true;
+    try {
+      await engine.captureLocalChanges(opOrigin: 'external');
+    } catch (_) {
+    } finally {
+      _captureInFlight = false;
+    }
   }
 
   /// Ensures [vault] is attached to format 2 [FileSyncEngine] without replacing
@@ -1191,6 +1334,7 @@ class BlinkSyncController extends ChangeNotifier {
   Future<void> ensureFileVaultAttached(
     FileVault? vault, {
     String? vaultDisplayName,
+    bool startServices = true,
   }) async {
     if (vault == null || !vault.isOpen) {
       if (_fileVault != null || _pendingTargetFileVault != null) {
@@ -1212,7 +1356,11 @@ class BlinkSyncController extends ChangeNotifier {
       }
       return;
     }
-    await attachFileVault(vault, vaultDisplayName: vaultDisplayName);
+    await attachFileVault(
+      vault,
+      vaultDisplayName: vaultDisplayName,
+      startServices: startServices,
+    );
   }
 
   /// Attaches or clears an explicit [SyncTransport] override for format 2
@@ -1898,109 +2046,22 @@ class BlinkSyncController extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// Binds an open [VaultManager], loads its vault-scoped sync config and
-  /// secrets, starts desktop host if enabled, connects SSE wakeup if paired,
-  /// and runs non-blocking startup auto-sync (`INV-04`).
+  // Temporary Wave-1 shim removed in Wave 2 when workspace_controller drops Format 1.
   Future<void> attachVault(
     VaultManager? vault, {
+    bool startServices = true,
     String? vaultDisplayName,
   }) async {
-    final generation = ++_attachGeneration;
-    if (!_initialized) {
-      await initialize();
-    }
-    if (_isDisposed || generation != _attachGeneration) {
-      return;
-    }
-    await _detachCurrentVault();
-    if (_isDisposed || generation != _attachGeneration) {
-      return;
-    }
-    _isStopping = false;
-    if (vault == null || !vault.isOpen) {
-      _resetDetachedState();
-      _recomputeBaselineStatus();
-      _safeNotify();
-      return;
-    }
-
-    final bound = await _bindVaultConfigAndSecrets(
-      vault.metadata.vaultId,
-      displayName: vaultDisplayName,
-      generation: generation,
-    );
-    if (!bound ||
-        _isDisposed ||
-        _isStopping ||
-        generation != _attachGeneration ||
-        !vault.isOpen) {
-      return;
-    }
-
-    _vault = vault;
-    final initialSnapshot = vault.syncEngine.getSyncStatus();
-    _pendingOutboxCount = initialSnapshot.pendingOutboxCount;
-    _openConflictCount = initialSnapshot.openConflictCount;
-    _lastObservedSeqId = initialSnapshot.latestSeqId;
-    _lastSyncedAtUtc = initialSnapshot.lastSyncedAtUtc;
-    final openConflicts = await vault.syncEngine.listOpenConflicts();
-    if (_isDisposed ||
-        _isStopping ||
-        generation != _attachGeneration ||
-        !vault.isOpen) {
-      return;
-    }
-    final devices = await vault.syncEngine.listDevices();
-    if (_isDisposed ||
-        _isStopping ||
-        generation != _attachGeneration ||
-        !vault.isOpen) {
-      return;
-    }
-    _openConflicts = openConflicts;
-    _pairedDevices = devices;
-
-    _statusSub = vault.watchSyncStatus().listen(
-      _handleVaultStatusSnapshot,
-      onError: (_) {},
-    );
-    _conflictsSub = vault.watchOpenConflicts().listen((conflicts) {
-      _openConflicts = conflicts;
-      _openConflictCount = conflicts.length;
-      if (!_isSyncing &&
-          _openConflictCount > 0 &&
-          _uiStatus != BlinkSyncUiStatus.deviceRevoked &&
-          _uiStatus != BlinkSyncUiStatus.channelMismatch) {
-        _uiStatus = BlinkSyncUiStatus.conflictPending;
-      } else if (!_isSyncing &&
-          _openConflictCount == 0 &&
-          _uiStatus == BlinkSyncUiStatus.conflictPending) {
-        _recomputeBaselineStatus();
-      }
-      _safeNotify();
-    }, onError: (_) {});
-
-    if (!isMobile && _config.desktopServerEnabled) {
-      await _startDesktopHostInternal();
-      if (_isDisposed || _isStopping || generation != _attachGeneration) {
-        return;
-      }
-    }
-
-    _recomputeBaselineStatus();
-    _safeNotify();
-
-    if (isDirectConfigured) {
-      _startSseWakeupLoop();
-    }
-    if (_config.autoSyncEnabled && isConfigured) {
-      unawaited(syncNow(manual: false));
-    }
+    await detachVault();
   }
 
   /// Triggered on `AppLifecycleState.resumed` (mobile & desktop foregrounding).
   void onAppResumed() {
-    if (_isDisposed || _isStopping || _vault == null || !_vault!.isOpen) {
+    if (_isDisposed ||
+        _isStopping ||
+        _fileVault == null ||
+        !_fileVault!.isOpen ||
+        _fileSyncEngine == null) {
       return;
     }
     if (isDirectConfigured && _sseSub == null) {
@@ -2015,16 +2076,18 @@ class BlinkSyncController extends ChangeNotifier {
   }
 
   /// Stops timers, subscriptions, SSE, in-flight syncs, LAN advertising, and
-  /// embedded desktop HTTP server cleanly BEFORE mirror flush and SQLite WAL
-  /// checkpoint (`INV-07`).
+  /// embedded desktop HTTP server cleanly BEFORE SQLite WAL checkpoint (`INV-07`).
   Future<void> stopForShutdown() async {
     _attachGeneration++;
     _isStopping = true;
     _writeDebounceTimer?.cancel();
     _writeDebounceTimer = null;
-    await _cancelVaultSubscriptions();
     await _fileSeqSub?.cancel();
     _fileSeqSub = null;
+    await _fileRulesSub?.cancel();
+    _fileRulesSub = null;
+    await _fileReconcileSub?.cancel();
+    _fileReconcileSub = null;
     await _stopSseWakeupLoop();
     final inFlight = _syncInFlight;
     if (inFlight != null) {
@@ -2049,15 +2112,15 @@ class BlinkSyncController extends ChangeNotifier {
         ).timeout(const Duration(seconds: 2));
       } catch (_) {}
     }
-    await _detachFileSyncEngine();
     await _stopDesktopHostInternal();
+    await _detachFileSyncEngine();
     if (Platform.isAndroid && !isQuiet) {
       await _androidBridge.releaseMulticastLock();
     }
   }
 
-  /// Enables or disables the desktop embedded `DirectShelfServer` + mDNS
-  /// advertising (`mdns_dart`, suppressed in `BLINK_QUIET=1`).
+  /// Enables or disables the desktop embedded [FileDirectShelfServer] + mDNS
+  /// advertising (`mdns_dart`, protocol v3, suppressed in `BLINK_QUIET=1`).
   Future<bool> setDesktopServerEnabled(
     bool enabled, {
     String? bindHost,
@@ -2129,25 +2192,32 @@ class BlinkSyncController extends ChangeNotifier {
 
   /// Reloads paired device metadata from `sync_devices` (zero secret tokens).
   Future<void> refreshPairedDevices() async {
-    final vault = _vault;
-    if (vault == null || !vault.isOpen) {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
       return;
     }
-    _pairedDevices = await vault.syncEngine.listDevices();
+    final generation = _attachGeneration;
+    final devices = await engine.listDevices();
+    if (_isDisposed || generation != _attachGeneration) {
+      return;
+    }
+    _pairedDevices = devices;
     _safeNotify();
   }
 
   /// Revokes a paired peer device immediately and closes its active SSE stream.
   Future<bool> revokePairedDevice(String deviceId) async {
-    final vault = _vault;
-    if (vault == null || !vault.isOpen) {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
       return false;
     }
     final bool revoked;
     if (_server != null && _server!.isRunning) {
       revoked = await _server!.revokeDevice(deviceId);
     } else {
-      revoked = await vault.syncEngine.revokeDevice(deviceId);
+      revoked = await engine.revokeDevice(deviceId);
     }
     await refreshPairedDevices();
     return revoked;
@@ -2191,7 +2261,10 @@ class BlinkSyncController extends ChangeNotifier {
       _writeDebounceTimer?.cancel();
       _writeDebounceTimer = null;
       await _stopSseWakeupLoop();
-    } else if (isConfigured && _vault != null && _vault!.isOpen) {
+    } else if (isConfigured &&
+        _fileVault != null &&
+        _fileVault!.isOpen &&
+        _fileSyncEngine != null) {
       if (isDirectConfigured && _sseSub == null) {
         _startSseWakeupLoop();
       }
@@ -2200,7 +2273,7 @@ class BlinkSyncController extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// Browses LAN peers over `_blink-sync._tcp` (`mdns_dart`).
+  /// Browses LAN peers over `_blink-sync._tcp` (`mdns_dart`, protocol v3).
   ///
   /// On Android, acquires `WifiManager.MulticastLock` strictly for the
   /// duration of the scan and releases it in `finally`.
@@ -2210,6 +2283,7 @@ class BlinkSyncController extends ChangeNotifier {
     if (_isDiscoveringPeers) {
       return _discoveredPeers;
     }
+    final generation = _attachGeneration;
     _isDiscoveringPeers = true;
     _safeNotify();
 
@@ -2222,9 +2296,16 @@ class BlinkSyncController extends ChangeNotifier {
         expectedChannel: expectedChannel,
         timeout: timeout,
       );
-      final localId = _vault?.localDeviceId;
+      if (_isDisposed || _isStopping || generation != _attachGeneration) {
+        return const <DiscoveredLanPeer>[];
+      }
+      final localId = _fileVault?.deviceId;
       final filtered = peers
-          .where((peer) => localId == null || peer.deviceId != localId)
+          .where(
+            (peer) =>
+                peer.protocolVersion == currentFileSyncProtocolVersion &&
+                (localId == null || peer.deviceId != localId),
+          )
           .toList(growable: false);
       _discoveredPeers = filtered;
 
@@ -2267,17 +2348,19 @@ class BlinkSyncController extends ChangeNotifier {
     }
   }
 
-  /// Pairs with a desktop `DirectShelfServer` or headless `blink sync serve`
-  /// using a one-time pairing code, stores the issued bearer token ONLY in
-  /// [BlinkSecretStore] (`INV-08`), and runs an initial bidirectional sync.
+  /// Pairs with a desktop [FileDirectShelfServer] or headless `blink sync serve`
+  /// (protocol v3) using a one-time pairing code, stores the issued bearer token
+  /// ONLY in [BlinkSecretStore] (`INV-08`), and runs an initial bidirectional sync.
   Future<PairingResult?> pairWithDirectPeer({
     required String baseUrl,
     required String pairingCode,
     String? deviceName,
   }) async {
-    final vault = _vault;
-    if (vault == null || !vault.isOpen) {
-      _setError(BlinkErrorCode.ioError, '便携库尚未就绪，无法配对同步节点。');
+    final generation = _attachGeneration;
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (vault == null || !vault.isOpen || engine == null) {
+      _setError(BlinkErrorCode.ioError, '数据文件夹尚未就绪，无法配对同步节点。');
       return null;
     }
     if (_hasUriUserInfo(baseUrl)) {
@@ -2301,20 +2384,26 @@ class BlinkSyncController extends ChangeNotifier {
       return null;
     }
 
-    final transport = DirectShelfTransport(
+    final transport = DirectShelfTransport.forFileSync(
       baseUri: normalizedUri,
       expectedChannel: expectedChannel,
       requestTimeout: directRequestTimeout,
     );
     try {
       final health = await transport.checkHealth();
+      if (_isDisposed || _isStopping || generation != _attachGeneration) {
+        return null;
+      }
       final result = await transport.pair(
         pairingCode: cleanCode,
-        deviceId: vault.localDeviceId,
+        deviceId: vault.deviceId,
         deviceName: (deviceName != null && deviceName.trim().isNotEmpty)
             ? deviceName.trim()
-            : vault.localDeviceName,
+            : vault.deviceName,
       );
+      if (_isDisposed || _isStopping || generation != _attachGeneration) {
+        return null;
+      }
       if (result.channel != expectedChannel) {
         _applyBlinkException(
           BlinkException(
@@ -2325,15 +2414,28 @@ class BlinkSyncController extends ChangeNotifier {
         );
         return null;
       }
+      if (result.protocolVersion != currentFileSyncProtocolVersion) {
+        _applyBlinkException(
+          BlinkException(
+            code: BlinkErrorCode.protocolMismatch,
+            message:
+                '同步协议版本不兼容（对端 v${result.protocolVersion}，本机 v$currentFileSyncProtocolVersion）：请先升级 BLINK 后再同步。',
+          ),
+        );
+        return null;
+      }
 
       // Persist bearer token strictly in OS SecretStore (`INV-08`).
       await secretStore.write(
         _scopedSecretKeyFor(
-          vault.metadata.vaultId,
+          vault.meta.vaultId,
           BlinkSecretKeys.directDeviceToken,
         ),
         result.deviceToken,
       );
+      if (_isDisposed || _isStopping || generation != _attachGeneration) {
+        return null;
+      }
       _hasDirectDeviceToken = true;
 
       _config = _config.copyWith(
@@ -2352,18 +2454,27 @@ class BlinkSyncController extends ChangeNotifier {
       _safeNotify();
 
       await syncNow(manual: true);
-      if (!_isDisposed && _uiStatus != BlinkSyncUiStatus.deviceRevoked) {
+      if (!_isDisposed &&
+          !_isStopping &&
+          generation == _attachGeneration &&
+          _uiStatus != BlinkSyncUiStatus.deviceRevoked) {
         _startSseWakeupLoop();
       }
       return result;
     } on BlinkException catch (error) {
-      _applyBlinkException(error);
+      if (!_isDisposed && generation == _attachGeneration) {
+        _applyBlinkException(error);
+      }
       return null;
     } on BlinkSecretStoreException catch (error) {
-      _setError(BlinkErrorCode.ioError, '无法将设备令牌安全写入系统密钥库（${error.code}）。');
+      if (!_isDisposed && generation == _attachGeneration) {
+        _setError(BlinkErrorCode.ioError, '无法将设备令牌安全写入系统密钥库（${error.code}）。');
+      }
       return null;
     } catch (_) {
-      _setError(BlinkErrorCode.ioError, '与同步节点配对失败，请检查地址、配对码与网络连接。');
+      if (!_isDisposed && generation == _attachGeneration) {
+        _setError(BlinkErrorCode.ioError, '与同步节点配对失败，请检查地址、配对码与网络连接。');
+      }
       return null;
     } finally {
       transport.close();
@@ -2406,6 +2517,7 @@ class BlinkSyncController extends ChangeNotifier {
     }
     _config = _config.copyWith(excludePrivateFromRelay: exclude);
     _persistConfig();
+    await _syncOwnedEnginePrivacyConfig();
     _safeNotify();
   }
 
@@ -2439,7 +2551,7 @@ class BlinkSyncController extends ChangeNotifier {
 
   /// Encodes a local QR transfer JSON payload (`blink_e2ee_v1`) on demand.
   Future<String?> exportRelayQrPayload() async {
-    final vaultId = _activeVaultId ?? _vault?.metadata.vaultId;
+    final vaultId = _activeVaultId ?? _fileVault?.meta.vaultId;
     final raw = await secretStore.read(
       _scopedSecretKey(BlinkSecretKeys.relayMasterKey),
     );
@@ -2606,6 +2718,7 @@ class BlinkSyncController extends ChangeNotifier {
           excludePrivateFromRelay ?? _config.excludePrivateFromRelay,
     );
     _persistConfig();
+    await _syncOwnedEnginePrivacyConfig();
     await _refreshSecretMetadata();
     _lastErrorCode = null;
     _lastErrorMessage = null;
@@ -2614,16 +2727,16 @@ class BlinkSyncController extends ChangeNotifier {
     return true;
   }
 
-  /// Executes a debounced, non-reentrant bidirectional sync cycle across
-  /// configured Channel A (Direct) and/or Channel B (E2EE Relay).
+  /// Executes a debounced, non-reentrant bidirectional format 2 file-level sync
+  /// cycle across configured Channel A (Direct v3) and/or Channel B (E2EE Relay v3).
   ///
   /// When called while another cycle is already in flight, coalesces concurrent
   /// callers into at most one follow-up cycle and awaits its completion so
   /// callers observe the converged post-sync state rather than an in-progress
   /// follow-up cycle.
-  Future<SyncRunResult?> syncNow({bool manual = true}) {
+  Future<FileSyncRunResult?> syncNow({bool manual = true}) {
     if (_isDisposed || _isStopping) {
-      return Future<SyncRunResult?>.value(null);
+      return Future<FileSyncRunResult?>.value(null);
     }
     final generation = _attachGeneration;
     if (_syncInFlight != null) {
@@ -2635,7 +2748,7 @@ class BlinkSyncController extends ChangeNotifier {
         return existingFollowUp;
       }
       final inFlight = _syncInFlight!;
-      final completer = Completer<SyncRunResult?>();
+      final completer = Completer<FileSyncRunResult?>();
       final followUpFuture = completer.future;
       _followUpSyncFuture = followUpFuture;
       unawaited(
@@ -2677,12 +2790,12 @@ class BlinkSyncController extends ChangeNotifier {
     return _startSyncFuture(manual: manual, generation: generation);
   }
 
-  Future<SyncRunResult?> _startSyncFuture({
+  Future<FileSyncRunResult?> _startSyncFuture({
     required bool manual,
     int? generation,
   }) {
     final expectedGeneration = generation ?? _attachGeneration;
-    final completer = Completer<SyncRunResult?>();
+    final completer = Completer<FileSyncRunResult?>();
     final future = completer.future;
     _syncInFlight = future;
     unawaited(() async {
@@ -2709,56 +2822,100 @@ class BlinkSyncController extends ChangeNotifier {
     return future;
   }
 
-  /// Resolves a preserved dual-copy conflict by explicitly keeping the local
-  /// device's text (`conflict.localBodyMd`), regardless of causal winner order.
-  Future<SyncConflict?> resolveConflictKeepLocal(SyncConflict conflict) async {
-    final vault = _vault;
+  /// Resolves the active [VaultFileRecord] targeted by [conflict], if open.
+  VaultFileRecord? conflictMainFile(SyncConflict conflict) {
+    final vault = _fileVault;
     if (vault == null || !vault.isOpen) {
       return null;
     }
-    final mainEntry = await vault.raw.getEntryById(
-      conflict.entityId,
-      includeDeleted: true,
+    return vault.index.byId(conflict.entityId);
+  }
+
+  /// Whether [conflict] targets a textual file that supports inline Markdown
+  /// merge editing (binary files use `保留本机` / `采用远端` byte preservation).
+  bool isTextualConflict(SyncConflict conflict) {
+    final mainFile = conflictMainFile(conflict);
+    if (mainFile == null) {
+      return true;
+    }
+    return mainFile.kind.isTextual;
+  }
+
+  /// User-facing logical path of the conflicting file, if known.
+  String? conflictDisplayPath(SyncConflict conflict) =>
+      conflictMainFile(conflict)?.relPath;
+
+  /// Resolves a preserved dual-copy conflict by explicitly keeping the local
+  /// device's content, regardless of causal winner order.
+  Future<SyncConflict?> resolveConflictKeepLocal(SyncConflict conflict) =>
+      _resolveConflictSide(conflict, targetBodyPreview: conflict.localBodyMd);
+
+  /// Resolves a preserved dual-copy conflict by explicitly adopting the remote
+  /// peer's content, regardless of causal winner order.
+  Future<SyncConflict?> resolveConflictKeepRemote(SyncConflict conflict) =>
+      _resolveConflictSide(conflict, targetBodyPreview: conflict.remoteBodyMd);
+
+  Future<SyncConflict?> _resolveConflictSide(
+    SyncConflict conflict, {
+    required String targetBodyPreview,
+  }) async {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
+      return null;
+    }
+    final mainFile = vault.index.byId(conflict.entityId);
+    final isTextual = mainFile?.kind.isTextual ?? true;
+    final mainMatchesTarget = await _doesMainFileMatchConflictSide(
+      vault,
+      engine,
+      mainFile,
+      targetBodyPreview: targetBodyPreview,
     );
-    final choice =
-        (mainEntry != null && mainEntry.bodyMd == conflict.localBodyMd)
+    final choice = mainMatchesTarget
         ? ConflictResolutionChoice.keepCurrent
         : ConflictResolutionChoice.keepConflictCopy;
-    final resolved = await vault.syncEngine.resolveConflict(
+    final resolved = await engine.resolveConflict(
       conflictId: conflict.id,
       resolution: choice,
-      mergedBodyMd: choice == ConflictResolutionChoice.keepConflictCopy
-          ? conflict.localBodyMd
+      mergedBodyMd:
+          choice == ConflictResolutionChoice.keepConflictCopy && isTextual
+          ? targetBodyPreview
           : null,
     );
-    await _afterConflictResolved();
+    await _afterConflictResolved(conflict);
     return resolved;
   }
 
-  /// Resolves a preserved dual-copy conflict by explicitly adopting the remote
-  /// peer's text (`conflict.remoteBodyMd`), regardless of causal winner order.
-  Future<SyncConflict?> resolveConflictKeepRemote(SyncConflict conflict) async {
-    final vault = _vault;
-    if (vault == null || !vault.isOpen) {
-      return null;
+  Future<bool> _doesMainFileMatchConflictSide(
+    FileVault vault,
+    FileSyncEngine engine,
+    VaultFileRecord? mainFile, {
+    required String targetBodyPreview,
+  }) async {
+    if (mainFile == null || mainFile.isDeleted) {
+      return false;
     }
-    final mainEntry = await vault.raw.getEntryById(
-      conflict.entityId,
-      includeDeleted: true,
-    );
-    final choice =
-        (mainEntry != null && mainEntry.bodyMd == conflict.remoteBodyMd)
-        ? ConflictResolutionChoice.keepCurrent
-        : ConflictResolutionChoice.keepConflictCopy;
-    final resolved = await vault.syncEngine.resolveConflict(
-      conflictId: conflict.id,
-      resolution: choice,
-      mergedBodyMd: choice == ConflictResolutionChoice.keepConflictCopy
-          ? conflict.remoteBodyMd
-          : null,
-    );
-    await _afterConflictResolved();
-    return resolved;
+    if (mainFile.kind.isTextual) {
+      Uint8List? bytes;
+      final diskFile = vault.layout.fileOf(mainFile.osRelPath);
+      if (await diskFile.exists()) {
+        bytes = await diskFile.readAsBytes();
+      } else if (mainFile.contentSha256 != null) {
+        bytes = await engine.resolveContentBytes(mainFile.contentSha256!);
+      }
+      if (bytes == null) {
+        return false;
+      }
+      return utf8.decode(bytes, allowMalformed: true) == targetBodyPreview;
+    }
+    final sha = mainFile.contentSha256;
+    if (sha == null || sha.length < 12) {
+      return false;
+    }
+    final expectedPreview =
+        '[${mainFile.kind.wireValue} · ${mainFile.byteSize} bytes · sha256:${sha.substring(0, 12)}]';
+    return expectedPreview == targetBodyPreview;
   }
 
   /// Resolves a preserved dual-copy conflict with user-merged BFM content.
@@ -2766,27 +2923,58 @@ class BlinkSyncController extends ChangeNotifier {
     SyncConflict conflict,
     String mergedBodyMd,
   ) async {
-    final vault = _vault;
-    if (vault == null || !vault.isOpen) {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
       return null;
     }
-    final resolved = await vault.syncEngine.resolveConflict(
+    final resolved = await engine.resolveConflict(
       conflictId: conflict.id,
       resolution: ConflictResolutionChoice.customMerge,
       mergedBodyMd: mergedBodyMd,
     );
-    await _afterConflictResolved();
+    await _afterConflictResolved(conflict);
     return resolved;
   }
 
-  Future<void> _afterConflictResolved() async {
-    final vault = _vault;
-    if (vault == null || !vault.isOpen) {
+  Future<void> _afterConflictResolved(SyncConflict resolvedConflict) async {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed || vault == null || !vault.isOpen || engine == null) {
       return;
     }
-    _openConflicts = await vault.syncEngine.listOpenConflicts();
+    final generation = _attachGeneration;
+    try {
+      final mainFile = vault.index.byId(resolvedConflict.entityId);
+      if (mainFile != null &&
+          !mainFile.isDeleted &&
+          fileDownloadState(mainFile.fileId) == FileDownloadState.downloaded) {
+        await vault.derivations.deriveFile(mainFile.fileId);
+      }
+      final copyFile = vault.index.byId(resolvedConflict.localCopyId);
+      if (copyFile != null && copyFile.isDeleted) {
+        await vault.derivations.removeDerivedForFile(copyFile.fileId);
+      }
+    } catch (_) {}
+    if (_isDisposed ||
+        generation != _attachGeneration ||
+        !identical(_fileSyncEngine, engine) ||
+        !vault.isOpen) {
+      return;
+    }
+    _openConflicts = await engine.listOpenConflicts();
+    if (_isDisposed ||
+        generation != _attachGeneration ||
+        !identical(_fileSyncEngine, engine) ||
+        !vault.isOpen) {
+      return;
+    }
+    final snap = engine.getSyncStatus();
     _openConflictCount = _openConflicts.length;
-    _pendingOutboxCount = vault.syncEngine.getPendingOutboxCount();
+    _pendingOutboxCount = snap.pendingOutboxCount;
+    _lastObservedSeqId = snap.latestSeqId;
+    _lastSyncedAtUtc = snap.lastSyncedAtUtc;
+    _oversizedSkippedFiles = engine.listOversizedSkippedFiles();
     _recomputeBaselineStatus();
     _safeNotify();
     onVaultDataChanged?.call();
@@ -2795,7 +2983,7 @@ class BlinkSyncController extends ChangeNotifier {
     }
   }
 
-  Future<SyncRunResult?> _runSyncCycle({
+  Future<FileSyncRunResult?> _runSyncCycle({
     required bool manual,
     int? generation,
   }) async {
@@ -2806,8 +2994,9 @@ class BlinkSyncController extends ChangeNotifier {
     bool isStale() =>
         _isDisposed || _isStopping || expectedGeneration != _attachGeneration;
 
-    final vault = _vault;
-    if (isStale() || vault == null || !vault.isOpen) {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (isStale() || vault == null || !vault.isOpen || engine == null) {
       return null;
     }
     if (!directConfiguredSnapshot && !relayConfiguredSnapshot) {
@@ -2823,14 +3012,14 @@ class BlinkSyncController extends ChangeNotifier {
     _lastSkippedPrivateCount = 0;
     _safeNotify();
 
-    SyncRunResult? combinedResult;
+    FileSyncRunResult? combinedResult;
     var anySucceeded = false;
     BlinkException? directError;
     BlinkException? relayError;
 
     try {
-      // 1. Channel A: Direct LAN/Tailscale sync first (full `#private` support).
-      final syncVaultId = vault.metadata.vaultId;
+      // 1. Channel A: Direct LAN/Tailscale v3 sync first (full `#private` support).
+      final syncVaultId = vault.meta.vaultId;
       if (directConfiguredSnapshot) {
         if (isStale()) {
           return null;
@@ -2850,14 +3039,14 @@ class BlinkSyncController extends ChangeNotifier {
             message: '设备同步令牌缺失，请重新与桌面端配对。',
           );
         } else {
-          final transport = DirectShelfTransport(
+          final transport = DirectShelfTransport.forFileSync(
             baseUri: uri,
             expectedChannel: expectedChannel,
             deviceToken: token,
             requestTimeout: directRequestTimeout,
           );
           try {
-            final res = await vault.syncEngine.syncWithTransport(transport);
+            final res = await engine.syncWithTransport(transport);
             combinedResult = res;
             anySucceeded = true;
           } on BlinkException catch (error) {
@@ -2871,7 +3060,7 @@ class BlinkSyncController extends ChangeNotifier {
         }
       }
 
-      // 2. Channel B: E2EE WebDAV/S3 async relay (runs when enabled, including
+      // 2. Channel B: E2EE WebDAV/S3 async relay v3 (runs when enabled, including
       //    graceful async fallback while desktop peer is asleep).
       final shouldTryRelay =
           relayConfiguredSnapshot &&
@@ -2896,16 +3085,16 @@ class BlinkSyncController extends ChangeNotifier {
           RelayObjectStore? store;
           try {
             store = _relayStoreFactory(configSnapshot, secrets);
-            final relayTransport = EncryptedRelayTransport(
+            final relayTransport = EncryptedRelayTransport.forFileSync(
               store: store,
               masterKey: secrets.masterKey!,
-              localVaultId: vault.metadata.vaultId,
+              localVaultId: vault.meta.vaultId,
               expectedChannel: expectedChannel,
-              localDeviceId: vault.localDeviceId,
+              localDeviceId: vault.deviceId,
               excludePrivateFromRelay: configSnapshot.excludePrivateFromRelay,
-              stateStore: vault.syncEngine,
+              stateStore: engine,
             );
-            final res = await vault.syncEngine.syncWithTransport(
+            final res = await engine.syncWithTransport(
               relayTransport,
               excludePrivate: configSnapshot.excludePrivateFromRelay,
             );
@@ -2928,10 +3117,11 @@ class BlinkSyncController extends ChangeNotifier {
         return null;
       }
 
-      // Refresh live vault sync counters before finalizing status.
+      // Refresh live vault sync counters, conflicts, and oversized notices before
+      // finalizing status.
       if (vault.isOpen) {
-        final snap = vault.syncEngine.getSyncStatus();
-        final nextConflicts = await vault.syncEngine.listOpenConflicts();
+        final snap = engine.getSyncStatus();
+        final nextConflicts = await engine.listOpenConflicts();
         if (isStale()) {
           return null;
         }
@@ -2940,6 +3130,7 @@ class BlinkSyncController extends ChangeNotifier {
         _lastObservedSeqId = snap.latestSeqId;
         _lastSyncedAtUtc = snap.lastSyncedAtUtc;
         _openConflicts = nextConflicts;
+        _oversizedSkippedFiles = engine.listOversizedSkippedFiles();
       }
 
       if (isStale()) {
@@ -2993,7 +3184,8 @@ class BlinkSyncController extends ChangeNotifier {
       }
       if (combinedResult != null &&
           (combinedResult.appliedOps > 0 ||
-              combinedResult.conflictsCreated > 0)) {
+              combinedResult.conflictsCreated > 0 ||
+              combinedResult.placeholdersCreated > 0)) {
         onVaultDataChanged?.call();
       }
       _safeNotify();
@@ -3018,36 +3210,122 @@ class BlinkSyncController extends ChangeNotifier {
     }
   }
 
-  Future<bool> _startDesktopHostInternal() async {
-    final vault = _vault;
-    if (vault == null || !vault.isOpen || isMobile) {
+  Future<void> _syncOwnedEnginePrivacyConfig() async {
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (_isDisposed ||
+        _isStopping ||
+        !_ownsFileSyncEngine ||
+        vault == null ||
+        !vault.isOpen ||
+        engine == null) {
+      return;
+    }
+    if (engine.config.blockPrivateRelay == _config.excludePrivateFromRelay) {
+      return;
+    }
+    final generation = _attachGeneration;
+    final wasHostRunning = _server?.isRunning ?? false;
+    final previousPort = _server?.port;
+    final oldConfig = engine.config;
+    final replacementConfig = FileSyncConfig(
+      deviceProfile: oldConfig.deviceProfile,
+      mobileOnDemandThresholdBytes: oldConfig.mobileOnDemandThresholdBytes,
+      maxFileSizeBytesOverride: oldConfig.maxFileSizeBytesOverride,
+      blockPrivateRelay: _config.excludePrivateFromRelay,
+      targetCapabilities: oldConfig.targetCapabilities,
+      blobDownloadChunkSize: oldConfig.blobDownloadChunkSize,
+      clock: oldConfig.clock,
+    );
+    final replacement = FileSyncEngine(
+      vault: vault,
+      config: replacementConfig,
+      defaultTransport: _overrideFileSyncTransport ?? engine.defaultTransport,
+    );
+    if (wasHostRunning) {
+      await _stopDesktopHostInternal();
+      if (_isDisposed ||
+          _isStopping ||
+          generation != _attachGeneration ||
+          !identical(_fileSyncEngine, engine) ||
+          !vault.isOpen) {
+        await replacement.dispose();
+        return;
+      }
+    }
+    await _fileSeqSub?.cancel();
+    _fileSeqSub = null;
+    _fileSyncEngine = replacement;
+    await engine.dispose();
+    if (_isDisposed ||
+        _isStopping ||
+        generation != _attachGeneration ||
+        !identical(_fileSyncEngine, replacement) ||
+        !vault.isOpen) {
+      return;
+    }
+    _subscribeFileSeqStream(replacement, generation: generation);
+    if (wasHostRunning) {
+      await _startDesktopHostInternal(
+        generation: generation,
+        portOverride: previousPort,
+      );
+    }
+  }
+
+  Future<bool> _startDesktopHostInternal({
+    int? generation,
+    int? portOverride,
+  }) async {
+    final expectedGeneration = generation ?? _attachGeneration;
+    final vault = _fileVault;
+    final engine = _fileSyncEngine;
+    if (vault == null || !vault.isOpen || engine == null || isMobile) {
       return false;
     }
-    final server = DirectShelfServer(vault: vault);
+    final targetPort = portOverride ?? _config.desktopServerPort;
+    final server = FileDirectShelfServer(
+      engine: engine,
+      protocolVersion: currentFileSyncProtocolVersion,
+    );
     try {
-      await server.start(
-        host: _config.desktopServerBindHost,
-        port: _config.desktopServerPort,
-      );
+      await server.start(host: _config.desktopServerBindHost, port: targetPort);
+      if (_isDisposed ||
+          _isStopping ||
+          expectedGeneration != _attachGeneration ||
+          !identical(_fileSyncEngine, engine)) {
+        await server.stop();
+        return false;
+      }
       _server = server;
       await refreshLocalHostAddresses();
       await refreshPairedDevices();
+      if (_isDisposed ||
+          _isStopping ||
+          expectedGeneration != _attachGeneration ||
+          !identical(_server, server)) {
+        await _stopDesktopHostInternal();
+        return false;
+      }
 
       if (!isQuiet) {
         final advertiseIp = _localHostAddresses.firstWhere(
           (ip) => ip != '127.0.0.1',
           orElse: () => '127.0.0.1',
         );
+        final shortDeviceId = vault.deviceId.length >= 8
+            ? vault.deviceId.substring(0, 8)
+            : vault.deviceId;
         try {
           await _lanDiscovery.startAdvertising(
             LanPeerAnnouncement(
-              instanceName:
-                  'blink-${expectedChannel.wireValue}-${vault.localDeviceId.substring(0, 8)}',
+              instanceName: 'blink-${expectedChannel.wireValue}-$shortDeviceId',
               channel: expectedChannel,
-              vaultId: vault.metadata.vaultId,
-              deviceId: vault.localDeviceId,
-              deviceName: vault.localDeviceName,
+              vaultId: vault.meta.vaultId,
+              deviceId: vault.deviceId,
+              deviceName: vault.deviceName,
               port: server.port,
+              protocolVersion: currentFileSyncProtocolVersion,
               hostAddress: advertiseIp,
             ),
           );
@@ -3063,11 +3341,15 @@ class BlinkSyncController extends ChangeNotifier {
       return true;
     } catch (error) {
       await server.stop();
-      _server = null;
-      _setError(
-        BlinkErrorCode.ioError,
-        '无法在 ${_config.desktopServerBindHost}:${_config.desktopServerPort} 启动桌面直连同步服务。',
-      );
+      if (identical(_server, server)) {
+        _server = null;
+      }
+      if (!_isDisposed && expectedGeneration == _attachGeneration) {
+        _setError(
+          BlinkErrorCode.ioError,
+          '无法在 ${_config.desktopServerBindHost}:$targetPort 启动桌面直连同步服务。',
+        );
+      }
       return false;
     }
   }
@@ -3082,38 +3364,6 @@ class BlinkSyncController extends ChangeNotifier {
     if (server != null) {
       await server.stop();
     }
-  }
-
-  void _handleVaultStatusSnapshot(SyncStatusSnapshot snapshot) {
-    final localAdvanced =
-        !_isSyncing &&
-        snapshot.latestSeqId > _lastObservedSeqId &&
-        snapshot.pendingOutboxCount > 0;
-
-    _pendingOutboxCount = snapshot.pendingOutboxCount;
-    _openConflictCount = snapshot.openConflictCount;
-    _lastSyncedAtUtc = snapshot.lastSyncedAtUtc;
-    if (!_isSyncing) {
-      _lastObservedSeqId = snapshot.latestSeqId;
-    }
-
-    if (!_isSyncing &&
-        _uiStatus != BlinkSyncUiStatus.deviceRevoked &&
-        _uiStatus != BlinkSyncUiStatus.channelMismatch &&
-        _uiStatus != BlinkSyncUiStatus.peerAsleep &&
-        _uiStatus != BlinkSyncUiStatus.privacyBlocked) {
-      _recomputeBaselineStatus();
-    }
-
-    if (localAdvanced &&
-        !_isStopping &&
-        !_isDisposed &&
-        _config.autoSyncEnabled &&
-        isConfigured &&
-        _uiStatus != BlinkSyncUiStatus.deviceRevoked) {
-      _scheduleWriteDebouncedSync();
-    }
-    _safeNotify();
   }
 
   void _scheduleWriteDebouncedSync() {
@@ -3143,15 +3393,18 @@ class BlinkSyncController extends ChangeNotifier {
 
   Future<void> _connectSseOnce() async {
     final generation = ++_sseGeneration;
+    final attachGeneration = _attachGeneration;
     await _tearDownSseResources();
     if (generation != _sseGeneration ||
+        attachGeneration != _attachGeneration ||
         _isDisposed ||
         _isStopping ||
         !enableSseWakeup ||
         !_config.autoSyncEnabled ||
         !isDirectConfigured ||
-        _vault == null ||
-        !_vault!.isOpen) {
+        _fileVault == null ||
+        !_fileVault!.isOpen ||
+        _fileSyncEngine == null) {
       return;
     }
     final uri = _parseSyncUri(_config.directPeerUrl ?? '');
@@ -3168,6 +3421,7 @@ class BlinkSyncController extends ChangeNotifier {
       return;
     }
     if (generation != _sseGeneration ||
+        attachGeneration != _attachGeneration ||
         boundVaultId != _activeVaultId ||
         token == null ||
         token.isEmpty ||
@@ -3176,7 +3430,7 @@ class BlinkSyncController extends ChangeNotifier {
       return;
     }
 
-    final transport = DirectShelfTransport(
+    final transport = DirectShelfTransport.forFileSync(
       baseUri: uri,
       expectedChannel: expectedChannel,
       deviceToken: token,
@@ -3187,7 +3441,10 @@ class BlinkSyncController extends ChangeNotifier {
 
     _sseSub = transport.watchSeqEvents().listen(
       (remoteSeq) {
-        if (generation != _sseGeneration || _isDisposed || _isStopping) {
+        if (generation != _sseGeneration ||
+            attachGeneration != _attachGeneration ||
+            _isDisposed ||
+            _isStopping) {
           return;
         }
         _sseReconnectAttempt = 0;
@@ -3209,11 +3466,16 @@ class BlinkSyncController extends ChangeNotifier {
         }
       },
       onError: (Object error) {
-        if (generation != _sseGeneration || _isDisposed || _isStopping) {
+        if (generation != _sseGeneration ||
+            attachGeneration != _attachGeneration ||
+            _isDisposed ||
+            _isStopping) {
           return;
         }
         if (error is BlinkException &&
-            error.code == BlinkErrorCode.deviceRevoked) {
+            (error.code == BlinkErrorCode.deviceRevoked ||
+                error.code == BlinkErrorCode.channelMismatch ||
+                error.code == BlinkErrorCode.protocolMismatch)) {
           _applyBlinkException(error);
           unawaited(_stopSseWakeupLoop());
           return;
@@ -3222,10 +3484,12 @@ class BlinkSyncController extends ChangeNotifier {
       },
       onDone: () {
         if (generation == _sseGeneration &&
+            attachGeneration == _attachGeneration &&
             !_isDisposed &&
             !_isStopping &&
             isDirectConfigured &&
-            _uiStatus != BlinkSyncUiStatus.deviceRevoked) {
+            _uiStatus != BlinkSyncUiStatus.deviceRevoked &&
+            _uiStatus != BlinkSyncUiStatus.channelMismatch) {
           _scheduleSseReconnect();
         }
       },
@@ -3290,7 +3554,6 @@ class BlinkSyncController extends ChangeNotifier {
   }
 
   void _resetDetachedState() {
-    _vault = null;
     _fileVault = null;
     _overrideFileSyncTransport = null;
     _activeVaultId = null;
@@ -3543,7 +3806,6 @@ class BlinkSyncController extends ChangeNotifier {
     _writeDebounceTimer?.cancel();
     _writeDebounceTimer = null;
     await _stopSseWakeupLoop();
-    await _cancelVaultSubscriptions();
     final inFlight = _syncInFlight;
     if (inFlight != null) {
       try {
@@ -3570,7 +3832,6 @@ class BlinkSyncController extends ChangeNotifier {
     _isSyncing = false;
     await _stopDesktopHostInternal();
     await _detachFileSyncEngine();
-    _vault = null;
     _activeVaultId = null;
     _activeVaultDisplayName = null;
   }
@@ -3582,6 +3843,7 @@ class BlinkSyncController extends ChangeNotifier {
     _fileRulesSub = null;
     await _fileReconcileSub?.cancel();
     _fileReconcileSub = null;
+    _captureInFlight = false;
     _oversizedSkippedFiles = const <OversizedSyncSkippedFile>[];
     final engine = _fileSyncEngine;
     final owned = _ownsFileSyncEngine;
@@ -3596,13 +3858,6 @@ class BlinkSyncController extends ChangeNotifier {
     if (engine != null && owned) {
       await engine.dispose();
     }
-  }
-
-  Future<void> _cancelVaultSubscriptions() async {
-    await _statusSub?.cancel();
-    await _conflictsSub?.cancel();
-    _statusSub = null;
-    _conflictsSub = null;
   }
 
   static bool _hasUriUserInfo(String raw) {
@@ -3680,18 +3935,37 @@ class BlinkSyncController extends ChangeNotifier {
     }
   }
 
-  static SyncRunResult _mergeRunResults(SyncRunResult a, SyncRunResult b) =>
-      SyncRunResult(
-        pushedOps: a.pushedOps + b.pushedOps,
-        duplicateOps: a.duplicateOps + b.duplicateOps,
-        pulledOps: a.pulledOps + b.pulledOps,
-        appliedOps: a.appliedOps + b.appliedOps,
-        skippedPrivateOps: a.skippedPrivateOps + b.skippedPrivateOps,
-        conflictsCreated: a.conflictsCreated + b.conflictsCreated,
-        blobsUploaded: a.blobsUploaded + b.blobsUploaded,
-        blobsDownloaded: a.blobsDownloaded + b.blobsDownloaded,
-        completedAtUtc: b.completedAtUtc,
-      );
+  static FileSyncRunResult _mergeRunResults(
+    FileSyncRunResult a,
+    FileSyncRunResult b,
+  ) {
+    final oversizedByPath = <String, OversizedSyncSkippedFile>{
+      for (final item in a.skippedOversizedFiles) item.relPath: item,
+      for (final item in b.skippedOversizedFiles) item.relPath: item,
+    };
+    final mergedOversized = oversizedByPath.values.toList(growable: false)
+      ..sort((x, y) => x.relPath.compareTo(y.relPath));
+    return FileSyncRunResult(
+      pushedOps: a.pushedOps + b.pushedOps,
+      duplicateOps: a.duplicateOps + b.duplicateOps,
+      pulledOps: a.pulledOps + b.pulledOps,
+      appliedOps: a.appliedOps + b.appliedOps,
+      skippedPrivateOps: a.skippedPrivateOps + b.skippedPrivateOps,
+      skippedBlockedDeleteOps:
+          a.skippedBlockedDeleteOps + b.skippedBlockedDeleteOps,
+      skippedIgnoredOps: a.skippedIgnoredOps + b.skippedIgnoredOps,
+      skippedOversizedOps: a.skippedOversizedOps + b.skippedOversizedOps,
+      skippedOversizedFiles: List<OversizedSyncSkippedFile>.unmodifiable(
+        mergedOversized,
+      ),
+      conflictsCreated: a.conflictsCreated + b.conflictsCreated,
+      placeholdersCreated: a.placeholdersCreated + b.placeholdersCreated,
+      noticesCreated: a.noticesCreated + b.noticesCreated,
+      blobsUploaded: a.blobsUploaded + b.blobsUploaded,
+      blobsDownloaded: a.blobsDownloaded + b.blobsDownloaded,
+      completedAtUtc: b.completedAtUtc,
+    );
+  }
 
   void _safeNotify() {
     if (!_isDisposed) {

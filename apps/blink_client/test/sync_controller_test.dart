@@ -25,6 +25,13 @@ class _InMemoryRelayObjectStore implements RelayObjectStore {
   String get storeId => 'memory-relay';
 
   final Map<String, Uint8List> objects = <String, Uint8List>{};
+  int putCount = 0;
+  int putBytesTotal = 0;
+
+  void resetWriteCounters() {
+    putCount = 0;
+    putBytesTotal = 0;
+  }
 
   @override
   Future<void> checkConnection() async {}
@@ -57,6 +64,8 @@ class _InMemoryRelayObjectStore implements RelayObjectStore {
     Uint8List bytes, {
     String contentType = 'application/octet-stream',
   }) async {
+    putCount += 1;
+    putBytesTotal += bytes.length;
     objects[key] = Uint8List.fromList(bytes);
   }
 
@@ -92,6 +101,57 @@ class _BlockingRelayObjectStore extends _InMemoryRelayObjectStore {
       await releaseFirstCycle.future;
     }
   }
+}
+
+/// Quiet in-memory LAN discovery adapter that supports inspecting advertised
+/// protocol versions and returning mixed protocol announcements to verify v3
+/// filtering without touching multicast sockets.
+class _RecordingLanDiscoveryAdapter implements LanDiscoveryAdapter {
+  _RecordingLanDiscoveryAdapter({List<LanPeerAnnouncement>? sharedRegistry})
+    : registry = sharedRegistry ?? <LanPeerAnnouncement>[];
+
+  final List<LanPeerAnnouncement> registry;
+  LanPeerAnnouncement? _current;
+
+  @override
+  Future<void> startAdvertising(LanPeerAnnouncement announcement) async {
+    await stopAdvertising();
+    _current = announcement;
+    registry.add(announcement);
+  }
+
+  @override
+  Future<void> stopAdvertising() async {
+    if (_current != null) {
+      registry.remove(_current);
+      _current = null;
+    }
+  }
+
+  @override
+  Future<List<DiscoveredLanPeer>> discover({
+    required BlinkChannel expectedChannel,
+    Duration timeout = const Duration(milliseconds: 800),
+  }) async {
+    return registry
+        .where((item) => item.channel == expectedChannel)
+        .map(
+          (item) => DiscoveredLanPeer(
+            instanceName: item.instanceName,
+            host: item.hostAddress ?? '127.0.0.1',
+            port: item.port,
+            channel: item.channel,
+            vaultId: item.vaultId,
+            deviceId: item.deviceId,
+            deviceName: item.deviceName,
+            protocolVersion: item.protocolVersion,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  Future<void> dispose() => stopAdvertising();
 }
 
 class _GatedSecretStore implements BlinkSecretStore {
@@ -223,10 +283,10 @@ void main() {
     });
   });
 
-  group('BlinkSyncController loopback DirectShelfServer, E2EE relay & conflicts', () {
+  group('BlinkSyncController loopback FileDirectShelfServer (v3), E2EE relay & conflicts', () {
     late Directory rootTemp;
-    late VaultManager desktopVault;
-    late VaultManager mobileVault;
+    late FileVault desktopVault;
+    late FileVault mobileVault;
     late BlinkPaths desktopPaths;
     late BlinkPaths mobilePaths;
     late InMemoryBlinkSecretStore desktopSecrets;
@@ -238,7 +298,7 @@ void main() {
     setUp(() async {
       // TestWidgetsFlutterBinding (initialized by widget tests in this file)
       // installs a fake HttpOverrides that returns 400 for all HttpClient
-      // calls including loopback DirectShelfServer. Clear it during this group.
+      // calls including loopback FileDirectShelfServer. Clear it during this group.
       previousHttpOverrides = HttpOverrides.current;
       HttpOverrides.global = null;
       rootTemp = Directory.systemTemp.createTempSync('blink_sync_ctrl_');
@@ -250,19 +310,17 @@ void main() {
         dataRoot: Directory('${rootTemp.path}/mobile_app'),
         defaultVaultDir: Directory('${rootTemp.path}/mobile_vault'),
       );
-      desktopVault = await VaultManager.open(
-        VaultConfig(
+      desktopVault = await FileVault.create(
+        FileVaultConfig(
           vaultDir: desktopPaths.vaultDir,
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
           deviceName: 'Desktop-Win',
         ),
       );
-      mobileVault = await VaultManager.open(
-        VaultConfig(
+      mobileVault = await FileVault.create(
+        FileVaultConfig(
           vaultDir: mobilePaths.vaultDir,
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
           deviceName: 'Android-Dev',
         ),
       );
@@ -275,7 +333,7 @@ void main() {
         expectedChannel: BlinkChannel.blinkDev,
         secretStore: desktopSecrets,
         lanDiscovery: LanDiscovery(
-          adapter: InMemoryLanDiscoveryAdapter(
+          adapter: _RecordingLanDiscoveryAdapter(
             sharedRegistry: sharedLanRegistry,
           ),
         ),
@@ -289,7 +347,7 @@ void main() {
         expectedChannel: BlinkChannel.blinkDev,
         secretStore: mobileSecrets,
         lanDiscovery: LanDiscovery(
-          adapter: InMemoryLanDiscoveryAdapter(
+          adapter: _RecordingLanDiscoveryAdapter(
             sharedRegistry: sharedLanRegistry,
           ),
         ),
@@ -299,8 +357,8 @@ void main() {
         sseReconnectBaseDelay: const Duration(milliseconds: 80),
       );
 
-      await desktopSync.attachVault(desktopVault);
-      await mobileSync.attachVault(mobileVault);
+      await desktopSync.attachFileVault(desktopVault);
+      await mobileSync.attachFileVault(mobileVault);
     });
 
     tearDown(() async {
@@ -309,10 +367,10 @@ void main() {
       mobileSync.dispose();
       desktopSync.dispose();
       if (mobileVault.isOpen) {
-        await mobileVault.checkpointAndClose();
+        await mobileVault.close();
       }
       if (desktopVault.isOpen) {
-        await desktopVault.checkpointAndClose();
+        await desktopVault.close();
       }
       if (rootTemp.existsSync()) {
         rootTemp.deleteSync(recursive: true);
@@ -320,7 +378,7 @@ void main() {
       HttpOverrides.global = previousHttpOverrides;
     });
 
-    test('pairs over loopback DirectShelfServer, enforces INV-08 zero vault secrets, handles peerAsleep, auto+manual sync, and deviceRevoked', () async {
+    test('pairs over loopback FileDirectShelfServer (v3), enforces INV-08 zero vault secrets, handles peerAsleep, auto+manual sync, SSE wakeup, and deviceRevoked', () async {
       // Start embedded desktop server on quiet loopback ephemeral port.
       final started = await desktopSync.setDesktopServerEnabled(
         true,
@@ -333,10 +391,30 @@ void main() {
       final port = desktopSync.activeServerPort!;
       expect(port, greaterThan(0));
 
-      // Seed desktop note prior to pairing.
-      final desktopEntry = await desktopVault.raw.createEntry(
-        bodyMd: '桌面端初始闪念 #desktop',
+      // Verify embedded host enforces format 2 protocol v3 and rejects v2 peers.
+      final v2Transport = DirectShelfTransport(
+        baseUri: desktopSync.activeServerBaseUri!,
+        expectedChannel: BlinkChannel.blinkDev,
+        protocolVersion: 2,
       );
+      addTearDown(v2Transport.close);
+      await expectLater(
+        v2Transport.checkHealth(),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.protocolMismatch,
+          ),
+        ),
+      );
+
+      // Seed desktop note prior to pairing.
+      final desktopInitial = await desktopSync.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'notes/desktop_init.md',
+            content: '桌面端初始闪念 #desktop',
+          );
 
       final pairingCode = desktopSync.generatePairingCode();
       expect(pairingCode, isNotNull);
@@ -347,17 +425,19 @@ void main() {
         pairingCode: pairingCode!.code,
       );
       expect(paired, isNotNull);
+      expect(paired!.protocolVersion, currentFileSyncProtocolVersion);
       expect(mobileSync.isDirectConfigured, isTrue);
       expect(mobileSync.uiStatus, BlinkSyncUiStatus.idleSynced);
+      expect(mobileSync.lastRunResult, isA<FileSyncRunResult>());
 
       // Verify token lives ONLY in vault-scoped SecretStore key, NEVER in
       // unscoped legacy key, sync.json, or either vault (`INV-08`).
       final scopedTokenKey = BlinkSecretKeys.forVault(
-        mobileVault.metadata.vaultId,
+        mobileVault.meta.vaultId,
         BlinkSecretKeys.directDeviceToken,
       );
       final storedToken = await mobileSecrets.read(scopedTokenKey);
-      expect(storedToken, paired!.deviceToken);
+      expect(storedToken, paired.deviceToken);
       expect(
         await mobileSecrets.read(BlinkSecretKeys.directDeviceToken),
         isNull,
@@ -367,17 +447,27 @@ void main() {
       _expectZeroSecretInDirectory(desktopPaths.vaultDir, storedToken);
       _expectZeroSecretInDirectory(mobilePaths.vaultDir, storedToken);
 
-      // Mobile received desktop entry via initial sync.
-      expect(await mobileVault.raw.getEntryById(desktopEntry.id), isNotNull);
+      // Mobile received desktop file via initial sync.
+      expect(mobileVault.index.byId(desktopInitial.file.fileId), isNotNull);
+      expect(
+        mobileVault.layout.fileOf('notes/desktop_init.md').readAsStringSync(),
+        '桌面端初始闪念 #desktop',
+      );
 
       // Stop desktop server -> create offline note on mobile -> verify honest peerAsleep!
       await desktopSync.setDesktopServerEnabled(false);
       expect(desktopSync.isHostRunning, isFalse);
 
-      final offlineEntry = await mobileVault.raw.createEntry(
-        bodyMd: '手机断网离线记录 #offline',
+      final offlineFile = await mobileSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: 'notes/mobile_offline.md',
+        content: '手机断网离线记录 #offline',
       );
-      expect(mobileVault.pendingOutboxCount, greaterThanOrEqualTo(1));
+      expect(
+        mobileSync.fileSyncEngine!.getPendingOutboxCount(),
+        greaterThanOrEqualTo(1),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(mobileSync.pendingOutboxCount, greaterThanOrEqualTo(1));
 
       await mobileSync.syncNow(manual: true);
       expect(mobileSync.uiStatus, BlinkSyncUiStatus.peerAsleep);
@@ -391,35 +481,60 @@ void main() {
       );
       expect(restarted, isTrue);
 
-      final desktopSecond = await desktopVault.raw.createEntry(
-        bodyMd: '桌面端恢复上线后的新记录 #online',
-      );
+      final desktopSecond = await desktopSync.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'notes/desktop_online.md',
+            content: '桌面端恢复上线后的新记录 #online',
+          );
       await mobileSync.syncNow(manual: true);
       expect(mobileSync.uiStatus, BlinkSyncUiStatus.idleSynced);
       expect(mobileSync.pendingOutboxCount, 0);
-      expect(await desktopVault.raw.getEntryById(offlineEntry.id), isNotNull);
-      expect(await mobileVault.raw.getEntryById(desktopSecond.id), isNotNull);
-
-      // Auto debounced sync on local write + SSE wakeup.
-      final autoMobileEntry = await mobileVault.raw.createEntry(
-        bodyMd: '防抖自动同步验证 #autosync',
+      expect(desktopVault.index.byId(offlineFile.file.fileId), isNotNull);
+      expect(
+        desktopVault.layout
+            .fileOf('notes/mobile_offline.md')
+            .readAsStringSync(),
+        '手机断网离线记录 #offline',
       );
-      for (var i = 0; i < 30; i++) {
-        if (await desktopVault.raw.getEntryById(autoMobileEntry.id) != null) {
+      expect(mobileVault.index.byId(desktopSecond.file.fileId), isNotNull);
+      expect(
+        mobileVault.layout.fileOf('notes/desktop_online.md').readAsStringSync(),
+        '桌面端恢复上线后的新记录 #online',
+      );
+
+      // Auto debounced sync on local write (mobile -> desktop).
+      final autoMobileFile = await mobileSync.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'notes/auto_mobile.md',
+            content: '防抖自动同步验证 #autosync',
+          );
+      for (var i = 0; i < 40; i++) {
+        if (desktopVault.index.byId(autoMobileFile.file.fileId) != null) {
           break;
         }
         await Future<void>.delayed(const Duration(milliseconds: 40));
       }
-      expect(
-        await desktopVault.raw.getEntryById(autoMobileEntry.id),
-        isNotNull,
-      );
+      expect(desktopVault.index.byId(autoMobileFile.file.fileId), isNotNull);
+
+      // Real-time SSE wakeup on desktop write (desktop -> mobile).
+      final sseDesktopFile = await desktopSync.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'notes/sse_desktop.md',
+            content: 'SSE 实时唤醒验证 #sse',
+          );
+      for (var i = 0; i < 40; i++) {
+        if (mobileVault.index.byId(sseDesktopFile.file.fileId) != null) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      expect(mobileVault.index.byId(sseDesktopFile.file.fileId), isNotNull);
 
       // Device revocation must surface `deviceRevoked` honestly (`INV-11`).
       await desktopSync.refreshPairedDevices();
       expect(desktopSync.pairedDevices, isNotEmpty);
       final revoked = await desktopSync.revokePairedDevice(
-        mobileVault.localDeviceId,
+        mobileVault.deviceId,
       );
       expect(revoked, isTrue);
 
@@ -427,7 +542,83 @@ void main() {
       expect(mobileSync.uiStatus, BlinkSyncUiStatus.deviceRevoked);
     });
 
-    test('preserves dual-copy conflict on concurrent offline edits and resolves keepLocal / keepRemote / customMerge accurately', () async {
+    test(
+      'advertises and discovers LAN peers strictly on protocol v3',
+      () async {
+        final sharedRegistry = <LanPeerAnnouncement>[
+          const LanPeerAnnouncement(
+            instanceName: 'blink-blink-dev-legacyv2',
+            channel: BlinkChannel.blinkDev,
+            vaultId: 'legacy-vault',
+            deviceId: 'legacy-v2-device',
+            deviceName: 'Legacy-V2',
+            port: 48231,
+            protocolVersion: 2,
+            hostAddress: '127.0.0.1',
+          ),
+        ];
+        final lanDesktop = BlinkSyncController(
+          paths: desktopPaths,
+          expectedChannel: BlinkChannel.blinkDev,
+          secretStore: desktopSecrets,
+          lanDiscovery: LanDiscovery(
+            adapter: _RecordingLanDiscoveryAdapter(
+              sharedRegistry: sharedRegistry,
+            ),
+          ),
+          isQuiet: false,
+          isMobilePlatform: false,
+          enableSseWakeup: false,
+        );
+        final lanMobile = BlinkSyncController(
+          paths: mobilePaths,
+          expectedChannel: BlinkChannel.blinkDev,
+          secretStore: mobileSecrets,
+          lanDiscovery: LanDiscovery(
+            adapter: _RecordingLanDiscoveryAdapter(
+              sharedRegistry: sharedRegistry,
+            ),
+          ),
+          isQuiet: false,
+          isMobilePlatform: true,
+          enableSseWakeup: false,
+        );
+        addTearDown(() async {
+          await lanMobile.stopForShutdown();
+          await lanDesktop.stopForShutdown();
+          lanMobile.dispose();
+          lanDesktop.dispose();
+        });
+
+        await lanDesktop.attachFileVault(desktopVault);
+        await lanMobile.attachFileVault(mobileVault);
+
+        expect(
+          await lanDesktop.setDesktopServerEnabled(
+            true,
+            bindHost: '127.0.0.1',
+            port: 0,
+          ),
+          isTrue,
+        );
+        expect(lanDesktop.isLanAdvertising, isTrue);
+
+        final v3Announcement = sharedRegistry.firstWhere(
+          (a) => a.deviceId == desktopVault.deviceId,
+        );
+        expect(v3Announcement.protocolVersion, currentFileSyncProtocolVersion);
+
+        final discovered = await lanMobile.discoverLanPeers();
+        expect(discovered, hasLength(1));
+        expect(discovered.single.deviceId, desktopVault.deviceId);
+        expect(
+          discovered.single.protocolVersion,
+          currentFileSyncProtocolVersion,
+        );
+      },
+    );
+
+    test('preserves dual-copy conflict on concurrent offline edits and resolves keepLocal / keepRemote / customMerge accurately (text & binary)', () async {
       final started = await desktopSync.setDesktopServerEnabled(
         true,
         bindHost: '127.0.0.1',
@@ -437,25 +628,28 @@ void main() {
       final port = desktopSync.activeServerPort!;
       final code = desktopSync.generatePairingCode()!;
 
-      final baseEntry = await desktopVault.raw.createEntry(bodyMd: '初始原文基线');
+      const notePath = 'notes/conflict_doc.md';
+      final baseFile = await desktopSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '初始原文基线',
+      );
       await mobileSync.pairWithDirectPeer(
         baseUrl: 'http://127.0.0.1:$port',
         pairingCode: code.code,
       );
       await mobileSync.setAutoSyncEnabled(false);
 
-      // Stop server and concurrently edit the same entry on both devices.
+      // Round 1: concurrent offline edits -> customMerge.
       await desktopSync.setDesktopServerEnabled(false);
-      await desktopVault.raw.updateEntry(
-        id: baseEntry.id,
-        bodyMd: '桌面端并发修改正文 Alpha',
+      await desktopSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '桌面端并发修改正文 Alpha',
       );
-      await mobileVault.raw.updateEntry(
-        id: baseEntry.id,
-        bodyMd: '移动端并发修改正文 Beta',
+      await mobileSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '移动端并发修改正文 Beta',
       );
 
-      // Restart server and sync -> conflict MUST be preserved on mobile!
       await desktopSync.setDesktopServerEnabled(
         true,
         bindHost: '127.0.0.1',
@@ -466,12 +660,13 @@ void main() {
       expect(mobileSync.openConflictCount, 1);
       expect(mobileSync.uiStatus, BlinkSyncUiStatus.conflictPending);
       final conflict = mobileSync.openConflicts.single;
+      expect(mobileSync.conflictDisplayPath(conflict), notePath);
+      expect(mobileSync.isTextualConflict(conflict), isTrue);
       expect(
         <String>{conflict.localBodyMd, conflict.remoteBodyMd},
         <String>{'桌面端并发修改正文 Alpha', '移动端并发修改正文 Beta'},
       );
 
-      // Resolve with custom merge -> updates entry and closes conflict.
       const merged = '合并后的完整正文：Alpha + Beta';
       final resolved = await mobileSync.resolveConflictCustomMerge(
         conflict,
@@ -479,19 +674,20 @@ void main() {
       );
       expect(resolved?.status, SyncConflictStatus.resolved);
       expect(mobileSync.openConflictCount, 0);
-      final afterMerge = await mobileVault.raw.getEntryById(baseEntry.id);
-      expect(afterMerge?.bodyMd, merged);
+      expect(mobileVault.layout.fileOf(notePath).readAsStringSync(), merged);
+      expect(mobileVault.index.byId(conflict.localCopyId)?.isDeleted, isTrue);
 
-      // Trigger a second concurrent conflict to verify keepLocal & keepRemote.
+      // Round 2: keepLocal when mobile edits AFTER desktop (keepCurrent path).
       await mobileSync.syncNow(manual: true);
       await desktopSync.setDesktopServerEnabled(false);
-      await desktopVault.raw.updateEntry(
-        id: baseEntry.id,
-        bodyMd: '第二轮远端版本 RemoteV2',
+      await desktopSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '第二轮远端版本 RemoteV2',
       );
-      await mobileVault.raw.updateEntry(
-        id: baseEntry.id,
-        bodyMd: '第二轮本机版本 LocalV2',
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await mobileSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '第二轮本机版本 LocalV2',
       );
       await desktopSync.setDesktopServerEnabled(
         true,
@@ -503,19 +699,22 @@ void main() {
       final conflict2 = mobileSync.openConflicts.single;
       await mobileSync.resolveConflictKeepLocal(conflict2);
       expect(mobileSync.openConflictCount, 0);
-      final afterLocal = await mobileVault.raw.getEntryById(baseEntry.id);
-      expect(afterLocal?.bodyMd, conflict2.localBodyMd);
+      expect(
+        mobileVault.layout.fileOf(notePath).readAsStringSync(),
+        conflict2.localBodyMd,
+      );
 
-      // Trigger a third concurrent conflict to verify keepRemote explicitly.
+      // Round 3: keepLocal when desktop edits AFTER mobile (keepConflictCopy path).
       await mobileSync.syncNow(manual: true);
       await desktopSync.setDesktopServerEnabled(false);
-      await desktopVault.raw.updateEntry(
-        id: baseEntry.id,
-        bodyMd: '第三轮远端版本 RemoteV3',
+      await mobileSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '第三轮本机版本 LocalV3',
       );
-      await mobileVault.raw.updateEntry(
-        id: baseEntry.id,
-        bodyMd: '第三轮本机版本 LocalV3',
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await desktopSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '第三轮远端版本 RemoteV3',
       );
       await desktopSync.setDesktopServerEnabled(
         true,
@@ -525,13 +724,78 @@ void main() {
       await mobileSync.syncNow(manual: true);
       expect(mobileSync.openConflictCount, 1);
       final conflict3 = mobileSync.openConflicts.single;
-      await mobileSync.resolveConflictKeepRemote(conflict3);
+      await mobileSync.resolveConflictKeepLocal(conflict3);
       expect(mobileSync.openConflictCount, 0);
-      final afterRemote = await mobileVault.raw.getEntryById(baseEntry.id);
-      expect(afterRemote?.bodyMd, conflict3.remoteBodyMd);
+      expect(
+        mobileVault.layout.fileOf(notePath).readAsStringSync(),
+        '第三轮本机版本 LocalV3',
+      );
+
+      // Round 4: keepRemote explicitly.
+      await mobileSync.syncNow(manual: true);
+      await desktopSync.setDesktopServerEnabled(false);
+      await desktopSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '第四轮远端版本 RemoteV4',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await mobileSync.fileSyncEngine!.writeAndRecordString(
+        osRelPath: notePath,
+        content: '第四轮本机版本 LocalV4',
+      );
+      await desktopSync.setDesktopServerEnabled(
+        true,
+        bindHost: '127.0.0.1',
+        port: port,
+      );
+      await mobileSync.syncNow(manual: true);
+      expect(mobileSync.openConflictCount, 1);
+      final conflict4 = mobileSync.openConflicts.single;
+      await mobileSync.resolveConflictKeepRemote(conflict4);
+      expect(mobileSync.openConflictCount, 0);
+      expect(
+        mobileVault.layout.fileOf(notePath).readAsStringSync(),
+        '第四轮远端版本 RemoteV4',
+      );
+      expect(mobileVault.index.byId(baseFile.file.fileId)?.isDeleted, isFalse);
+
+      // Round 5: binary conflict resolves via exact raw bytes (never preview text!).
+      const binPath = 'assets/sample.bin';
+      final baseBytes = Uint8List.fromList(<int>[1, 2, 3, 4, 5, 6, 7, 8]);
+      final remoteBytes = Uint8List.fromList(<int>[10, 20, 30, 40, 50, 60]);
+      final localBytes = Uint8List.fromList(<int>[99, 88, 77, 66, 55, 44, 33]);
+      await desktopSync.fileSyncEngine!.writeAndRecordFile(
+        osRelPath: binPath,
+        bytes: baseBytes,
+      );
+      await mobileSync.syncNow(manual: true);
+      expect(mobileVault.layout.fileOf(binPath).readAsBytesSync(), baseBytes);
+
+      await desktopSync.setDesktopServerEnabled(false);
+      await mobileSync.fileSyncEngine!.writeAndRecordFile(
+        osRelPath: binPath,
+        bytes: localBytes,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await desktopSync.fileSyncEngine!.writeAndRecordFile(
+        osRelPath: binPath,
+        bytes: remoteBytes,
+      );
+      await desktopSync.setDesktopServerEnabled(
+        true,
+        bindHost: '127.0.0.1',
+        port: port,
+      );
+      await mobileSync.syncNow(manual: true);
+      expect(mobileSync.openConflictCount, 1);
+      final binConflict = mobileSync.openConflicts.single;
+      expect(mobileSync.isTextualConflict(binConflict), isFalse);
+      await mobileSync.resolveConflictKeepLocal(binConflict);
+      expect(mobileSync.openConflictCount, 0);
+      expect(mobileVault.layout.fileOf(binPath).readAsBytesSync(), localBytes);
     });
 
-    test('Channel B E2EE relay encrypts all payloads, blocks #private with 0 bytes uploaded by default, and recovers via recovery code', () async {
+    test('Channel B E2EE relay (v3) encrypts all payloads, blocks #private tag & .blink-private folder with 0 bytes uploaded by default, and recovers via recovery code', () async {
       final fakeRelay = _InMemoryRelayObjectStore();
 
       final relayDeviceA = BlinkSyncController(
@@ -559,8 +823,8 @@ void main() {
         relayDeviceB.dispose();
       });
 
-      await relayDeviceA.attachVault(desktopVault);
-      await relayDeviceB.attachVault(mobileVault);
+      await relayDeviceA.attachFileVault(desktopVault);
+      await relayDeviceB.attachFileVault(mobileVault);
 
       // Generate E2EE master key on A and import recovery code on B.
       final recoveryCode = await relayDeviceA.generateAndStoreRelayMasterKey();
@@ -600,41 +864,103 @@ void main() {
         'super-secret-webdav-password',
       );
 
-      // Write one normal entry and one `#private` sentinel entry on A.
+      // Write one normal file, one `#private` tagged file, and one `.blink-private` folder file on A.
       const normalBody = '常规可中继同步笔记 NORMAL_SENTINEL_2026';
       const privateBody = '绝不上云私密笔记 PRIVATE_ZERO_EGRESS_SENTINEL #private';
-      final normalEntry = await desktopVault.raw.createEntry(
-        bodyMd: normalBody,
+      const privateFolderBody = '私密文件夹内容 PRIVATE_FOLDER_ZERO_EGRESS';
+      final normalFile = await relayDeviceA.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'notes/public.md',
+            content: normalBody,
+          );
+      final privateFile = await relayDeviceA.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'notes/secret.md',
+            content: privateBody,
+          );
+      await relayDeviceA.fileSyncEngine!.createAndRecordFolder(
+        'vault_private',
+        isPrivate: true,
       );
-      final privateEntry = await desktopVault.raw.createEntry(
-        bodyMd: privateBody,
-      );
+      final folderPrivateFile = await relayDeviceA.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'vault_private/diary.md',
+            content: privateFolderBody,
+          );
 
       final resA = await relayDeviceA.syncNow(manual: true);
-      expect(resA, isNotNull);
+      expect(resA, isA<FileSyncRunResult>());
       expect(resA!.pushedOps, greaterThanOrEqualTo(1));
-      expect(resA.skippedPrivateOps, greaterThanOrEqualTo(1));
+      expect(resA.skippedPrivateOps, greaterThanOrEqualTo(2));
+
+      // Verify strict protocol v3 key prefixing (`v3/oplogs/` & `v3/blobs/`).
+      expect(fakeRelay.objects, isNotEmpty);
+      expect(
+        fakeRelay.objects.keys.any((k) => k.startsWith('v3/oplogs/')),
+        isTrue,
+      );
+      expect(
+        fakeRelay.objects.keys.any((k) => k.startsWith('v3/blobs/')),
+        isTrue,
+      );
+      expect(
+        fakeRelay.objects.keys.any((k) => k.startsWith('oplogs/')),
+        isFalse,
+      );
+      expect(
+        fakeRelay.objects.keys.any((k) => k.startsWith('blobs/')),
+        isFalse,
+      );
 
       // Relay store must contain ONLY ciphertext (0 plaintext bytes of normal OR private!).
-      expect(fakeRelay.objects, isNotEmpty);
       for (final entry in fakeRelay.objects.entries) {
         final text = latin1.decode(entry.value, allowInvalid: true);
         expect(text, isNot(contains('NORMAL_SENTINEL_2026')));
         expect(text, isNot(contains('PRIVATE_ZERO_EGRESS_SENTINEL')));
+        expect(text, isNot(contains('PRIVATE_FOLDER_ZERO_EGRESS')));
       }
 
-      // Device B pulls from E2EE relay -> receives normal entry, ZERO private entry!
+      // Device B pulls from E2EE relay -> receives normal file, ZERO private files!
       await relayDeviceB.syncNow(manual: true);
+      expect(mobileVault.index.byId(normalFile.file.fileId), isNotNull);
       expect(
-        (await mobileVault.raw.getEntryById(normalEntry.id))?.bodyMd,
+        mobileVault.layout.fileOf('notes/public.md').readAsStringSync(),
         normalBody,
       );
-      expect(await mobileVault.raw.getEntryById(privateEntry.id), isNull);
+      expect(mobileVault.index.byId(privateFile.file.fileId), isNull);
+      expect(mobileVault.index.byId(folderPrivateFile.file.fileId), isNull);
 
-      // When only `#private` pending ops remain, next relay sync reports honest `privacyBlocked`.
-      await desktopVault.raw.createEntry(bodyMd: '第二条私密条目 #private');
+      // When only `#private` pending ops remain, next relay sync uploads 0 bytes
+      // and reports honest `privacyBlocked` (`INV-03`).
+      fakeRelay.resetWriteCounters();
+      await relayDeviceA.fileSyncEngine!.writeAndRecordString(
+        osRelPath: 'notes/secret2.md',
+        content: '第二条私密条目 #private',
+      );
       await relayDeviceA.syncNow(manual: true);
+      expect(fakeRelay.putCount, 0);
+      expect(fakeRelay.putBytesTotal, 0);
       expect(relayDeviceA.uiStatus, BlinkSyncUiStatus.privacyBlocked);
+
+      // Verify S3 relay configuration persists credentials strictly in SecretStore.
+      expect(
+        await relayDeviceA.saveRelayConfiguration(
+          enabled: true,
+          protocol: RelayProtocol.s3,
+          endpoint: 'https://s3.example.test',
+          bucket: 'blink-sync-bucket',
+          region: 'us-west-2',
+          keyPrefix: 'blink-v3',
+          accessKeyId: 'AKIA_TEST_KEY_ID',
+          secretAccessKey: 'S3_TEST_SECRET_KEY_VALUE',
+        ),
+        isTrue,
+      );
+      expect(relayDeviceA.config.relayProtocol, RelayProtocol.s3);
+      expect(relayDeviceA.hasS3Credentials, isTrue);
+      final s3SyncJson = desktopPaths.syncSettingsFile.readAsStringSync();
+      expect(s3SyncJson, isNot(contains('AKIA_TEST_KEY_ID')));
+      expect(s3SyncJson, isNot(contains('S3_TEST_SECRET_KEY_VALUE')));
     });
 
     test('DesktopLifecycleController stops embedded sync server BEFORE flush & WAL checkpoint', () async {
@@ -762,7 +1088,7 @@ void main() {
       );
       addTearDown(ctrl.dispose);
 
-      await ctrl.attachVault(mobileVault);
+      await ctrl.attachFileVault(mobileVault);
       await ctrl.generateAndStoreRelayMasterKey();
       expect(
         await ctrl.saveRelayConfiguration(
@@ -799,7 +1125,7 @@ void main() {
       expect(started, isTrue);
       final code = desktopSync.generatePairingCode()!;
 
-      await ctrl.attachVault(mobileVault);
+      await ctrl.attachFileVault(mobileVault);
       await ctrl.pairWithDirectPeer(
         baseUrl: 'http://127.0.0.1:${desktopSync.activeServerPort!}',
         pairingCode: code.code,
@@ -808,8 +1134,8 @@ void main() {
 
       gatedSecrets.readStarted = Completer<void>();
       gatedSecrets.allowReadCompletion = Completer<void>();
-      // Re-attach triggers async _connectSseOnce() which suspends on secretStore.read().
-      final reattachFuture = ctrl.attachVault(mobileVault);
+      // Re-attach triggers async secret read / _connectSseOnce() which suspends on secretStore.read().
+      final reattachFuture = ctrl.attachFileVault(mobileVault);
       await gatedSecrets.readStarted!.future;
       final stopDuringSse = ctrl.stopForShutdown();
       gatedSecrets.allowReadCompletion!.complete();
@@ -817,12 +1143,14 @@ void main() {
       // Calling onAppResumed after stopForShutdown must not trigger any sync,
       // and a new desktop write must not arrive via any leaked SSE stream.
       ctrl.onAppResumed();
-      final afterStopDesktop = await desktopVault.raw.createEntry(
-        bodyMd: '退出后桌面端写入不得经残留 SSE 拉取',
-      );
+      final afterStopDesktop = await desktopSync.fileSyncEngine!
+          .writeAndRecordString(
+            osRelPath: 'notes/after_stop.md',
+            content: '退出后桌面端写入不得经残留 SSE 拉取',
+          );
       await Future<void>.delayed(const Duration(milliseconds: 120));
       expect(ctrl.isSyncing, isFalse);
-      expect(await mobileVault.raw.getEntryById(afterStopDesktop.id), isNull);
+      expect(mobileVault.index.byId(afterStopDesktop.file.fileId), isNull);
     });
 
     test('desktop server clears stale error status after port-occupied failure recovers or disables (INV-11)', () async {
@@ -912,6 +1240,7 @@ void main() {
       final store = SyncSettingsStore(file: appPaths.syncSettingsFile);
       store.saveSync(
         const SyncClientConfig(
+          autoSyncEnabled: false,
           relayEnabled: true,
           relayProtocol: RelayProtocol.webdav,
           relayEndpoint: 'https://dav.example.test/legacy-v1/',
@@ -1036,16 +1365,15 @@ void main() {
         dataRoot: Directory('${rootTemp.path}/detach_app'),
         defaultVaultDir: Directory('${rootTemp.path}/detach_vault'),
       );
-      final vault = await VaultManager.open(
-        VaultConfig(
+      final vault = await FileVault.create(
+        FileVaultConfig(
           vaultDir: appPaths.vaultDir,
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
         ),
       );
       addTearDown(() async {
         if (vault.isOpen) {
-          await vault.checkpointAndClose();
+          await vault.close();
         }
       });
 
@@ -1074,7 +1402,7 @@ void main() {
         syncCtrl.dispose();
       });
 
-      await syncCtrl.attachVault(vault, vaultDisplayName: '测试库');
+      await syncCtrl.attachFileVault(vault, vaultDisplayName: '测试库');
       await syncCtrl.generateAndStoreRelayMasterKey();
       expect(
         await syncCtrl.saveRelayConfiguration(
@@ -1151,21 +1479,33 @@ void main() {
         });
 
         await tester.runAsync(() async {
-          await syncCtrl.attachFileVault(vaultA, vaultDisplayName: '工作笔记');
+          await syncCtrl.attachFileVault(
+            vaultA,
+            vaultDisplayName: '工作笔记',
+            startServices: false,
+          );
           await syncCtrl.saveRelayConfiguration(
             enabled: true,
             protocol: RelayProtocol.webdav,
             endpoint: 'https://dav.example.test/work/',
             username: 'work_user',
           );
-          await syncCtrl.attachFileVault(vaultB, vaultDisplayName: '个人日记');
+          await syncCtrl.attachFileVault(
+            vaultB,
+            vaultDisplayName: '个人日记',
+            startServices: false,
+          );
           await syncCtrl.saveRelayConfiguration(
             enabled: false,
             protocol: RelayProtocol.webdav,
             endpoint: 'https://dav.example.test/personal/',
             username: 'personal_user',
           );
-          await syncCtrl.attachFileVault(vaultA, vaultDisplayName: '工作笔记');
+          await syncCtrl.attachFileVault(
+            vaultA,
+            vaultDisplayName: '工作笔记',
+            startServices: false,
+          );
         });
 
         await tester.pumpWidget(
@@ -1221,7 +1561,11 @@ void main() {
 
         // Switch active vault to Vault B -> UI must re-sync and wipe sensitive inputs!
         await tester.runAsync(
-          () => syncCtrl.attachFileVault(vaultB, vaultDisplayName: '个人日记'),
+          () => syncCtrl.attachFileVault(
+            vaultB,
+            vaultDisplayName: '个人日记',
+            startServices: false,
+          ),
         );
         await tester.pumpAndSettle();
 
@@ -1364,18 +1708,16 @@ void main() {
           );
         },
       );
-      final vaultA = await VaultManager.open(
-        VaultConfig(
-          vaultDir: Directory('${rootTemp.path}/p1_2_f1_a'),
+      final vaultA = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: Directory('${rootTemp.path}/p1_2_f2_sync_a'),
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
         ),
       );
-      final vaultB = await VaultManager.open(
-        VaultConfig(
-          vaultDir: Directory('${rootTemp.path}/p1_2_f1_b'),
+      final vaultB = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: Directory('${rootTemp.path}/p1_2_f2_sync_b'),
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
         ),
       );
       addTearDown(() async {
@@ -1385,14 +1727,14 @@ void main() {
         await syncCtrl.stopForShutdown();
         syncCtrl.dispose();
         if (vaultA.isOpen) {
-          await vaultA.checkpointAndClose();
+          await vaultA.close();
         }
         if (vaultB.isOpen) {
-          await vaultB.checkpointAndClose();
+          await vaultB.close();
         }
       });
 
-      await syncCtrl.attachVault(vaultA, vaultDisplayName: '库 A');
+      await syncCtrl.attachFileVault(vaultA, vaultDisplayName: '库 A');
       await syncCtrl.generateAndStoreRelayMasterKey();
       await syncCtrl.saveRelayConfiguration(
         enabled: true,
@@ -1409,8 +1751,8 @@ void main() {
 
       // Switch to Vault B while Vault A's transport is still hung -> bounded wait lets switch proceed.
       onVaultB = true;
-      await syncCtrl.attachVault(vaultB, vaultDisplayName: '库 B');
-      expect(syncCtrl.activeVaultId, vaultB.metadata.vaultId);
+      await syncCtrl.attachFileVault(vaultB, vaultDisplayName: '库 B');
+      expect(syncCtrl.activeVaultId, vaultB.meta.vaultId);
       expect(syncCtrl.isSyncing, isFalse);
       expect(syncCtrl.uiStatus, BlinkSyncUiStatus.unconfigured);
       expect(syncCtrl.lastErrorCode, isNull);
@@ -1433,7 +1775,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
       // Vault B state MUST remain completely unpolluted and follow-up must not have fired.
-      expect(syncCtrl.activeVaultId, vaultB.metadata.vaultId);
+      expect(syncCtrl.activeVaultId, vaultB.meta.vaultId);
       expect(syncCtrl.isSyncing, isFalse);
       expect(syncCtrl.uiStatus, BlinkSyncUiStatus.unconfigured);
       expect(syncCtrl.lastErrorCode, isNull);
@@ -1487,6 +1829,7 @@ void main() {
       f2SyncCtrl.settingsStore.saveForVaultSync(
         f2VaultA.meta.vaultId,
         const SyncClientConfig(
+          autoSyncEnabled: false,
           directEnabled: true,
           directPeerUrl: 'http://127.0.0.1:1',
         ),
@@ -1498,7 +1841,11 @@ void main() {
         ),
         'token-a',
       );
-      await f2SyncCtrl.attachFileVault(f2VaultA, vaultDisplayName: 'F2 A');
+      await f2SyncCtrl.attachFileVault(
+        f2VaultA,
+        vaultDisplayName: 'F2 A',
+        startServices: false,
+      );
 
       gatedSecrets
         ..readStarted = dlStarted
@@ -1512,7 +1859,11 @@ void main() {
         ..allowReadCompletion = null;
 
       // Switch to F2 Vault B while Vault A download is blocked.
-      await f2SyncCtrl.attachFileVault(f2VaultB, vaultDisplayName: 'F2 B');
+      await f2SyncCtrl.attachFileVault(
+        f2VaultB,
+        vaultDisplayName: 'F2 B',
+        startServices: false,
+      );
       expect(f2SyncCtrl.activeVaultId, f2VaultB.meta.vaultId);
       expect(f2SyncCtrl.isFileDownloading(targetFileId), isFalse);
 
