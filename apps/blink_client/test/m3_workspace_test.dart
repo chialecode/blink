@@ -16,6 +16,8 @@ import 'package:blink_client/platform/file_picker.dart';
 import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/paths.dart';
 
+import 'test_helpers.dart';
+
 class _NoopWindowAdapter implements DesktopWindowAdapter {
   @override
   Future<WindowGeometrySnapshot?> captureGeometry() async => null;
@@ -78,24 +80,11 @@ class _FakeFilePicker implements BlinkFilePicker {
   Future<String?> pickDirectory({String? title}) async => directoryResult;
 }
 
-/// Drains multi-step `dart:io` futures triggered from UI `onPressed` callbacks
-/// inside Flutter's `FakeAsync` widget test zone until [until] succeeds.
 Future<void> _drainRealIo(
   WidgetTester tester, {
   bool Function()? until,
-  int maxRounds = 40,
-}) async {
-  for (var i = 0; i < maxRounds; i++) {
-    await tester.pump();
-    if (until != null && until()) {
-      break;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
-}
+  Duration timeout = const Duration(seconds: 5),
+}) => drainRealIo(tester, until: until, timeout: timeout);
 
 void main() {
   group('SPK-02 CJK IME 5 rules unit tests', () {
@@ -970,7 +959,14 @@ void main() {
           () => fixture.workspace.switchVaultDirectory(vaultBDir.path),
         );
         expect(switched, isTrue);
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () => tester
+              .widget<TextField>(find.byKey(const Key('editor_text_field')))
+              .controller!
+              .text
+              .isEmpty,
+        );
 
         // Editor must be completely cleared on Vault B (zero Vault A leak).
         final editorField = tester.widget<TextField>(
@@ -1032,7 +1028,14 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${entry1.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${entry1.id}')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () => tester
+              .widget<TextField>(find.byKey(const Key('editor_text_field')))
+              .controller!
+              .text
+              .contains('第一条待删小记'),
+        );
         expect(
           tester
               .widget<TextField>(find.byKey(const Key('editor_text_field')))
@@ -1042,7 +1045,14 @@ void main() {
         );
 
         await tester.tap(find.byKey(Key('memo_delete_${entry1.id}')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () => tester
+              .widget<TextField>(find.byKey(const Key('editor_text_field')))
+              .controller!
+              .text
+              .isEmpty,
+        );
         expect(
           tester
               .widget<TextField>(find.byKey(const Key('editor_text_field')))
@@ -1055,7 +1065,14 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${entry2.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${entry2.id}')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () => tester
+              .widget<TextField>(find.byKey(const Key('editor_text_field')))
+              .controller!
+              .text
+              .contains('第二条将被后台清除的小记'),
+        );
         await tester.runAsync(() async {
           await fixture.vault.raw.softDeleteEntry(entry2.id);
           await fixture.vault.raw.purgeEntryPermanently(entry2.id);
@@ -1180,7 +1197,10 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${privMemo.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${privMemo.id}')));
-        await _drainRealIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('memo_edit_cancel_button')),
+        );
 
         await tester.tap(find.byKey(const Key('composer_private_toggle')));
         await tester.pumpAndSettle();
@@ -1377,12 +1397,27 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${m1.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${m1.id}')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () => tester
+              .widget<TextField>(find.byKey(const Key('editor_text_field')))
+              .controller!
+              .text
+              .contains('编辑中点菜单取消私密'),
+        );
 
         await tester.tap(find.byKey(Key('memo_more_${m1.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_menu_toggle_private_${m1.id}')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              tester
+                  .widget<TextField>(find.byKey(const Key('editor_text_field')))
+                  .controller!
+                  .text ==
+              '编辑中点菜单取消私密',
+        );
 
         final composerAfterMenu = tester.widget<TextField>(
           find.byKey(const Key('editor_text_field')),
@@ -1390,7 +1425,10 @@ void main() {
         expect(composerAfterMenu.controller!.text, '编辑中点菜单取消私密');
 
         await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(tester);
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('memo_edit_cancel_button')),
+        );
         final m1AfterSave = (await tester.runAsync(
           () => fixture.vault.raw.getEntryById(m1.id),
         ))!;
@@ -1401,11 +1439,18 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${m2.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${m2.id}')));
-        await _drainRealIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('memo_edit_cancel_button')),
+        );
         await tester.tap(find.byKey(const Key('composer_private_toggle')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('memo_edit_cancel_button')));
-        await _drainRealIo(tester);
+        await pumpUntilAsync(
+          tester,
+          () async =>
+              (await fixture.vault.raw.loadDraft('entry:${m2.id}')) == null,
+        );
         expect(
           await tester.runAsync(
             () => fixture.vault.raw.loadDraft('entry:${m2.id}'),
@@ -1430,9 +1475,21 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${m2.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${m2.id}')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () => tester
+              .widget<TextField>(find.byKey(const Key('editor_text_field')))
+              .controller!
+              .text
+              .contains('过期草稿不应取消私密'),
+        );
         await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(tester);
+        await pumpUntilAsync(
+          tester,
+          () async =>
+              (await fixture.vault.raw.getEntryById(m2.id))?.bodyMd ==
+              '过期草稿不应取消私密',
+        );
         final m2AfterStaleDraft = (await tester.runAsync(
           () => fixture.vault.raw.getEntryById(m2.id),
         ))!;
@@ -1457,9 +1514,20 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${m2.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${m2.id}')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              tester
+                  .widget<TextField>(find.byKey(const Key('editor_text_field')))
+                  .controller!
+                  .text ==
+              '草稿取消私密测试',
+        );
         await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(tester);
+        await pumpUntilAsync(tester, () async {
+          final e = await fixture.vault.raw.getEntryById(m2.id);
+          return e != null && !e.isPrivate && e.bodyMd == '草稿取消私密测试';
+        });
 
         final m2AfterRestoredSave = (await tester.runAsync(
           () => fixture.vault.raw.getEntryById(m2.id),
@@ -1472,11 +1540,20 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${mAttachOnly.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${mAttachOnly.id}')));
-        await _drainRealIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('memo_edit_cancel_button')),
+        );
         await tester.tap(find.byKey(const Key('composer_private_toggle')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(tester);
+        await pumpUntilAsync(
+          tester,
+          () async =>
+              (await fixture.vault.raw.getEntryById(mAttachOnly.id))
+                  ?.isPrivate ==
+              false,
+        );
 
         final attachAfter = (await tester.runAsync(
           () => fixture.vault.raw.getEntryById(mAttachOnly.id),
@@ -1495,7 +1572,12 @@ void main() {
         await tester.tap(
           find.byKey(Key('memo_menu_toggle_private_${mTagOnly.id}')),
         );
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.bannerIsError &&
+              (fixture.workspace.bannerMessage?.contains('正文为空') ?? false),
+        );
         expect(fixture.workspace.bannerIsError, isTrue);
         expect(fixture.workspace.bannerMessage, contains('正文为空'));
         expect(
@@ -1509,22 +1591,36 @@ void main() {
         await tester.tap(find.byKey(Key('memo_bubble_${mTagOnly.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${mTagOnly.id}')));
-        await _drainRealIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('memo_edit_cancel_button')),
+        );
         await tester.tap(find.byKey(const Key('composer_private_toggle')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.bannerIsError &&
+              (fixture.workspace.bannerMessage?.contains('正文为空') ?? false),
+        );
         expect(fixture.workspace.bannerIsError, isTrue);
         expect(fixture.workspace.bannerMessage, contains('正文为空'));
         await tester.tap(find.byKey(const Key('memo_edit_cancel_button')));
-        await _drainRealIo(tester);
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('memo_edit_cancel_button')),
+        );
 
         // P1 #2-B3: Edit private memo -> toggle 私密 OFF -> switch tab (Memos -> Notes -> Memos)
         // -> click 保存 -> must preserve explicit downgrade intent and downgrade to normal!
         await tester.tap(find.byKey(Key('memo_bubble_${mTabSwitch.id}')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('memo_edit_${mTabSwitch.id}')));
-        await _drainRealIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('memo_edit_cancel_button')),
+        );
         await tester.tap(find.byKey(const Key('composer_private_toggle')));
         await tester.pumpAndSettle();
 
@@ -1534,7 +1630,13 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(tester);
+        await pumpUntilAsync(
+          tester,
+          () async =>
+              (await fixture.vault.raw.getEntryById(mTabSwitch.id))
+                  ?.isPrivate ==
+              false,
+        );
 
         final mTabSwitchAfter = (await tester.runAsync(
           () => fixture.vault.raw.getEntryById(mTabSwitch.id),

@@ -438,7 +438,7 @@ void main() {
       final asleepTransport = DirectShelfTransport(
         baseUri: Uri.parse('http://127.0.0.1:$unusedPort'),
         expectedChannel: BlinkChannel.blinkDev,
-        requestTimeout: const Duration(seconds: 2),
+        requestTimeout: const Duration(milliseconds: 300),
       );
       addTearDown(asleepTransport.close);
 

@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'test_helpers.dart';
+
 import 'package:blink_client/app/blink_app.dart';
 import 'package:blink_client/application/file_opener_registry.dart';
 import 'package:blink_client/application/workspace_controller.dart';
@@ -132,16 +134,6 @@ class _OpenerFixture {
       } catch (_) {}
     }
   }
-}
-
-Future<void> _drainIo(WidgetTester tester, {int rounds = 18}) async {
-  for (var i = 0; i < rounds; i++) {
-    await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -601,7 +593,12 @@ void main() {
         await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
         await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
         await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.layout.fileOf('备忘.txt').readAsStringSync() ==
+              '更新后的纯文本内容',
+        );
 
         expect(
           fixture.fileVault.layout.fileOf('备忘.txt').readAsStringSync(),

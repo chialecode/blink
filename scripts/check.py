@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
@@ -259,7 +260,13 @@ def check_flutter_version_step(root: Path, runner: RunnerFn, tool_finder: ToolFi
     return StepResult("flutter-version", "passed", time.monotonic() - t0, f"Flutter {installed}")
 
 
-def check_python_tests_step(root: Path, runner: RunnerFn) -> StepResult:
+def check_python_tests_step(
+    root: Path,
+    runner: RunnerFn,
+    *,
+    skip_live_repo_doc_test: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+) -> StepResult:
     t0 = time.monotonic()
     scripts_dir = root / "scripts"
     test_files = sorted(scripts_dir.glob("test_*.py")) if scripts_dir.is_dir() else []
@@ -267,8 +274,21 @@ def check_python_tests_step(root: Path, runner: RunnerFn) -> StepResult:
         return StepResult("python-tests", "failed", time.monotonic() - t0, "no scripts/test_*.py files found")
 
     env = build_tool_env()
-    for test_file in test_files:
-        res = runner([sys.executable, "-B", str(test_file)], root, env)
+    if skip_live_repo_doc_test:
+        env["BLINK_SKIP_LIVE_REPO_DOC_TEST"] = "1"
+    if extra_env:
+        env.update(extra_env)
+
+    def _run_one(test_file: Path) -> tuple[Path, CommandResult]:
+        return test_file, runner([sys.executable, "-B", str(test_file)], root, env)
+
+    if len(test_files) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(test_files), 6)) as pool:
+            suite_results = list(pool.map(_run_one, test_files))
+    else:
+        suite_results = [_run_one(test_files[0])]
+
+    for test_file, res in suite_results:
         if res.returncode != 0:
             return StepResult(
                 "python-tests",
@@ -461,8 +481,17 @@ def check_dart_packages_analyze_step(
         return StepResult("dart-analyze", "failed", time.monotonic() - t0, "dart executable not found")
 
     env = build_tool_env(dart)
-    for pkg_dir in packages:
-        res = runner([dart, "analyze", "--fatal-infos"], pkg_dir, env)
+
+    def _analyze_pkg(pkg_dir: Path) -> tuple[Path, CommandResult]:
+        return pkg_dir, runner([dart, "analyze", "--fatal-infos"], pkg_dir, env)
+
+    if len(packages) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(packages), 4)) as pool:
+            pkg_results = list(pool.map(_analyze_pkg, packages))
+    else:
+        pkg_results = [_analyze_pkg(packages[0])]
+
+    for pkg_dir, res in pkg_results:
         if res.returncode != 0:
             return StepResult(
                 "dart-analyze",
@@ -585,17 +614,40 @@ def run_gate(
     exec_cmd = runner if runner is not None else default_runner
     locate = tool_finder if tool_finder is not None else (lambda name: find_tool(name, platform=effective_platform))
 
+    # Phase 1: independent read-only / non-hook checks run in parallel.
+    # Phase 2 (`dart-test` then `flutter-test`) runs strictly serially to avoid
+    # build-hook contention on shared `.dart_tool/hooks_runner/` and
+    # `apps/blink_client/build/native_assets/windows/sqlite3.dll` (LESSONS.md #77).
+    phase1_tasks: dict[str, Callable[[], StepResult]] = {
+        "docs": lambda: check_docs_step(root, exec_cmd),
+        "git-diff": lambda: check_git_diff_step(root, exec_cmd, locate),
+        "flutter-version": lambda: check_flutter_version_step(root, exec_cmd, locate),
+        "python-tests": lambda: check_python_tests_step(root, exec_cmd),
+        "inv02-deps": lambda: check_inv02_dependencies_step(root),
+        "dart-format": lambda: check_dart_format_step(root, exec_cmd, locate),
+        "dart-analyze": lambda: check_dart_packages_analyze_step(root, exec_cmd, locate),
+        "flutter-analyze": lambda: check_flutter_analyze_step(root, exec_cmd, locate),
+    }
+    phase1_results: dict[str, StepResult] = {}
+    with ThreadPoolExecutor(max_workers=min(len(phase1_tasks), 6)) as pool:
+        futures = {name: pool.submit(fn) for name, fn in phase1_tasks.items()}
+        for name, fut in futures.items():
+            phase1_results[name] = fut.result()
+
+    dart_test_res = check_dart_packages_test_step(root, exec_cmd, locate)
+    flutter_test_res = check_flutter_test_step(root, exec_cmd, locate)
+
     results: list[StepResult] = [
-        check_docs_step(root, exec_cmd),
-        check_git_diff_step(root, exec_cmd, locate),
-        check_flutter_version_step(root, exec_cmd, locate),
-        check_python_tests_step(root, exec_cmd),
-        check_inv02_dependencies_step(root),
-        check_dart_format_step(root, exec_cmd, locate),
-        check_dart_packages_analyze_step(root, exec_cmd, locate),
-        check_dart_packages_test_step(root, exec_cmd, locate),
-        check_flutter_analyze_step(root, exec_cmd, locate),
-        check_flutter_test_step(root, exec_cmd, locate),
+        phase1_results["docs"],
+        phase1_results["git-diff"],
+        phase1_results["flutter-version"],
+        phase1_results["python-tests"],
+        phase1_results["inv02-deps"],
+        phase1_results["dart-format"],
+        phase1_results["dart-analyze"],
+        dart_test_res,
+        phase1_results["flutter-analyze"],
+        flutter_test_res,
     ]
 
     if mode == "full":

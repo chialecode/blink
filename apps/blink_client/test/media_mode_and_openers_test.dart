@@ -23,6 +23,8 @@ import 'package:blink_client/platform/os_shell_launcher.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/ui/default_file_openers.dart';
 
+import 'test_helpers.dart';
+
 /// Valid 1x1 red PNG image bytes (68 bytes).
 final Uint8List _validPngBytes = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -230,16 +232,6 @@ class _MediaFixture {
       } catch (_) {}
     }
   }
-}
-
-Future<void> _drainIo(WidgetTester tester, {int rounds = 16}) async {
-  for (var i = 0; i < rounds; i++) {
-    await tester.pump();
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 10)),
-    );
-  }
-  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -599,7 +591,10 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('file_media_sidebar')),
+        );
 
         // Sidebar real-time counts: all=4, image=2, video=1, audio=1, unreferenced=3.
         expect(find.byKey(const Key('file_media_sidebar')), findsOneWidget);
@@ -693,7 +688,19 @@ void main() {
           '归档',
         );
         await tester.tap(find.byKey(const Key('media_move_confirm_button')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.layout.fileOf('归档/未引用图.png').existsSync() &&
+              !fixture.fileVault.layout.fileOf('相册/未引用图.png').existsSync() &&
+              fixture.workspace.fileWorkspace.allMedia.any(
+                (m) => m.osRelPath == '归档/未引用图.png',
+              ) &&
+              find
+                  .byKey(const Key('media_batch_move_button'))
+                  .evaluate()
+                  .isEmpty,
+        );
 
         expect(
           fixture.fileVault.layout.fileOf('归档/未引用图.png').existsSync(),
@@ -710,7 +717,12 @@ void main() {
         await tester.tap(find.byKey(Key('media_select_checkbox_$unrefImgId')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('media_batch_trash_button')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              !fixture.fileVault.layout.fileOf('归档/未引用图.png').existsSync() &&
+              fixture.workspace.fileWorkspace.trashItems.length == 1,
+        );
 
         expect(
           fixture.fileVault.layout.fileOf('归档/未引用图.png').existsSync(),
@@ -720,7 +732,10 @@ void main() {
 
         // Single-click video item opens Video Player tab cleanly.
         await tester.tap(find.byKey(Key('file_media_item_$videoId')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('blink_video_player_viewer')),
+        );
         expect(fixture.workspace.destination, BlinkNavDestination.explorer);
         expect(
           find.byKey(const Key('blink_video_player_viewer')),
@@ -797,7 +812,10 @@ void main() {
 
           // 1. Clean colorful SVG renders natively via SvgPicture.string.
           fixture.workspace.fileWorkspace.openFile(cleanSvgId, activate: true);
-          await _drainIo(tester);
+          await pumpUntilFound(
+            tester,
+            find.byKey(const Key('image_viewer_svg_picture')),
+          );
           expect(
             find.byKey(const Key('image_viewer_svg_picture')),
             findsOneWidget,
@@ -815,7 +833,10 @@ void main() {
 
           // 2. SVG with <script> & onload is sanitized in-memory (original file on disk UNTOUCHED per INV-01).
           fixture.workspace.fileWorkspace.openFile(scriptSvgId, activate: true);
-          await _drainIo(tester);
+          await pumpUntilFound(
+            tester,
+            find.byKey(const Key('image_viewer_svg_picture')),
+          );
           expect(
             find.byKey(const Key('image_viewer_svg_picture')),
             findsOneWidget,
@@ -831,7 +852,10 @@ void main() {
 
           // 3. XXE / DOCTYPE SVG is hard-blocked with honest reason & OS default fallback.
           fixture.workspace.fileWorkspace.openFile(xxeSvgId, activate: true);
-          await _drainIo(tester);
+          await pumpUntilFound(
+            tester,
+            find.byKey(const Key('image_viewer_error_fallback')),
+          );
           expect(
             find.byKey(const Key('image_viewer_error_fallback')),
             findsOneWidget,
@@ -905,7 +929,10 @@ void main() {
         await tester.pumpAndSettle();
 
         fixture.workspace.fileWorkspace.openFile(vid1Id, activate: true);
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('blink_video_player_viewer')),
+        );
 
         expect(
           find.byKey(const Key('blink_video_player_viewer')),
@@ -964,7 +991,12 @@ void main() {
 
         // Continuous playback (`连播`): finishing video 1 advances to video 2.
         activeCtrl.simulateComplete();
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.fileWorkspace.activeTabFileId == vid2Id &&
+              find.text('2/2').evaluate().isNotEmpty,
+        );
         expect(fixture.workspace.fileWorkspace.activeTabFileId, vid2Id);
         expect(find.text('2/2'), findsOneWidget);
 
@@ -1031,7 +1063,10 @@ void main() {
 
         // 1. Open ep01, enter fullscreen, click Next inside fullscreen.
         fixture.workspace.fileWorkspace.openFile(vid1Id, activate: true);
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('video_player_fullscreen_button')),
+        );
 
         await tester.tap(
           find.byKey(const Key('video_player_fullscreen_button')),
@@ -1048,7 +1083,15 @@ void main() {
             matching: find.byKey(const Key('video_player_next_button')),
           ),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.fileWorkspace.activeTabFileId == vid2Id &&
+              find
+                  .byKey(const Key('video_player_fullscreen_overlay'))
+                  .evaluate()
+                  .isEmpty,
+        );
 
         expect(tester.takeException(), isNull);
         expect(
@@ -1059,7 +1102,15 @@ void main() {
 
         // 2. Switch back to ep01, enter fullscreen, trigger EOF auto-advance.
         fixture.workspace.fileWorkspace.openFile(vid1Id, activate: true);
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.fileWorkspace.activeTabFileId == vid1Id &&
+              find
+                  .byKey(const Key('video_player_fullscreen_button'))
+                  .evaluate()
+                  .isNotEmpty,
+        );
         final ep1Ctrl = createdControllers.last;
 
         await tester.tap(
@@ -1072,7 +1123,15 @@ void main() {
         );
 
         ep1Ctrl.simulateComplete();
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.fileWorkspace.activeTabFileId == vid2Id &&
+              find
+                  .byKey(const Key('video_player_fullscreen_overlay'))
+                  .evaluate()
+                  .isEmpty,
+        );
 
         expect(tester.takeException(), isNull);
         expect(
@@ -1117,7 +1176,10 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('media_select_mode_button')),
+        );
 
         // Enter multi-select in 全部媒体 and select both the image and the video.
         await tester.tap(find.byKey(const Key('media_select_mode_button')));
@@ -1134,7 +1196,13 @@ void main() {
 
         // Batch trash MUST trash ONLY the visible image and leave the invisible video intact.
         await tester.tap(find.byKey(const Key('media_batch_trash_button')));
-        await _drainIo(tester);
+        await pumpUntil(tester, () {
+          final img = fixture.fileVault.repository.getFile(imgId);
+          return (img == null || img.isDeleted) &&
+              !fixture.fileVault.layout
+                  .fileOf('素材/keep_or_trash.png')
+                  .existsSync();
+        });
 
         final imgRec = fixture.fileVault.repository.getFile(imgId);
         final vidRec = fixture.fileVault.repository.getFile(vidId);
@@ -1163,7 +1231,10 @@ void main() {
             ),
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('media_varied_extent_list')),
+        );
         expect(
           find.byKey(const Key('media_varied_extent_list')),
           findsOneWidget,
@@ -1233,7 +1304,10 @@ void main() {
 
         // 1. Valid audio playback + speed + @t[01:15] jump.
         fixture.workspace.fileWorkspace.openFile(audioId, activate: true);
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('blink_audio_player_viewer')),
+        );
 
         expect(
           find.byKey(const Key('blink_audio_player_viewer')),
@@ -1274,7 +1348,10 @@ void main() {
 
         // 2. Empty (0-byte) audio shows honest decode failure + 用系统默认程序打开.
         fixture.workspace.fileWorkspace.openFile(emptyAudioId, activate: true);
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('audio_player_error_fallback')),
+        );
         expect(
           find.byKey(const Key('audio_player_error_fallback')),
           findsOneWidget,
@@ -1292,7 +1369,10 @@ void main() {
         // 3. Simulated Linux platform unsupported video shows honest fallback + OS default open.
         simulateLinux = true;
         fixture.workspace.fileWorkspace.openFile(brokenVidId, activate: true);
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('video_player_error_fallback')),
+        );
         expect(
           find.byKey(const Key('video_player_error_fallback')),
           findsOneWidget,

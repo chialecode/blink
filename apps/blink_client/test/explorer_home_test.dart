@@ -17,6 +17,8 @@ import 'package:blink_client/platform/os_shell_launcher.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/ui/file_explorer_sidebar.dart';
 
+import 'test_helpers.dart';
+
 class _NoopWindowAdapter implements DesktopWindowAdapter {
   @override
   Future<WindowGeometrySnapshot?> captureGeometry() async => null;
@@ -160,20 +162,9 @@ class _ExplorerTestFixture {
 
 Future<void> _drainIo(
   WidgetTester tester, {
-  int maxRounds = 50,
+  Duration timeout = const Duration(seconds: 5),
   bool Function()? until,
-}) async {
-  for (var i = 0; i < maxRounds; i++) {
-    await tester.pump();
-    if (until != null && until()) {
-      break;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 5)),
-    );
-  }
-  await tester.pumpAndSettle();
-}
+}) => drainRealIo(tester, until: until, timeout: timeout);
 
 void main() {
   const forbiddenJargon = <String>[
@@ -407,7 +398,10 @@ void main() {
           '资料库',
         );
         await tester.tap(find.byKey(const Key('new_folder_confirm_button')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('file_tree_row_资料库')),
+        );
         expect(find.byKey(const Key('file_tree_row_资料库')), findsOneWidget);
 
         // 2. Select folder & create note inside it.
@@ -478,7 +472,13 @@ void main() {
 
         // Click `还原` restores file to disk.
         await tester.tap(find.byKey(const Key('file_action_toast_action')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fw.trashItems.isEmpty &&
+              File(fixture.fileVault.layout.absolutePathOf(createdRel))
+                  .existsSync(),
+        );
         expect(
           File(fixture.fileVault.layout.absolutePathOf(createdRel))
               .existsSync(),
@@ -504,7 +504,12 @@ void main() {
         await tester.pump(const Duration(milliseconds: 650));
         expect(explorer.expandedFolders.contains('归档'), isTrue);
         await gesture.up();
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              File(fixture.fileVault.layout.absolutePathOf('归档/待归档.md'))
+                  .existsSync(),
+        );
         expect(
           File(fixture.fileVault.layout.absolutePathOf('归档/待归档.md'))
               .existsSync(),
@@ -560,7 +565,10 @@ void main() {
           '新目标',
         );
         await tester.tap(find.byKey(const Key('rename_node_confirm_button')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('move_link_update_dialog')),
+        );
 
         // Confirmation dialog asks to update 1 note's link.
         expect(
@@ -581,7 +589,16 @@ void main() {
         await tester.tap(
           find.byKey(const Key('move_link_dialog_update_links')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              File(fixture.fileVault.layout.absolutePathOf('新目标.md'))
+                  .existsSync() &&
+              File(fixture.fileVault.layout.absolutePathOf('索引.md'))
+                  .readAsStringSync()
+                  .contains('[[新目标]]') &&
+              find.byKey(const Key('file_action_toast')).evaluate().isNotEmpty,
+        );
 
         expect(
           File(fixture.fileVault.layout.absolutePathOf('新目标.md')).existsSync(),
@@ -597,7 +614,19 @@ void main() {
         expect(find.byKey(const Key('file_action_toast')), findsOneWidget);
         expect(find.text('撤销'), findsOneWidget);
         await tester.tap(find.byKey(const Key('file_action_toast_action')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              File(fixture.fileVault.layout.absolutePathOf('目标.md'))
+                  .existsSync() &&
+              File(fixture.fileVault.layout.absolutePathOf('索引.md'))
+                  .readAsStringSync()
+                  .contains('[[目标]]') &&
+              find
+                  .byKey(const Key('file_tree_row_目标.md'))
+                  .evaluate()
+                  .isNotEmpty,
+        );
 
         expect(
           File(fixture.fileVault.layout.absolutePathOf('目标.md')).existsSync(),
@@ -622,9 +651,21 @@ void main() {
           '仅改名目标',
         );
         await tester.tap(find.byKey(const Key('rename_node_confirm_button')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('move_link_dialog_rename_only')),
+        );
         await tester.tap(find.byKey(const Key('move_link_dialog_rename_only')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              File(fixture.fileVault.layout.absolutePathOf('仅改名目标.md'))
+                  .existsSync() &&
+              find
+                  .byKey(const Key('file_tree_row_仅改名目标.md'))
+                  .evaluate()
+                  .isNotEmpty,
+        );
 
         expect(
           File(fixture.fileVault.layout.absolutePathOf('仅改名目标.md'))
@@ -689,7 +730,11 @@ void main() {
         expect(explorer.selectedPath, '工作/周报.md');
 
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fw.openTabs.length == 1 && fw.activeTab?.osRelPath == '工作/周报.md',
+        );
         expect(fw.openTabs, hasLength(1));
         expect(fw.activeTab?.osRelPath, '工作/周报.md');
 
@@ -914,7 +959,12 @@ void main() {
 
         // Tap private toggle in bottom toolbar -> MUST refuse cleanly!
         await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.bannerIsError &&
+              (fixture.workspace.bannerMessage?.contains('私密文件夹') ?? false),
+        );
 
         expect(fixture.workspace.bannerIsError, isTrue);
         expect(fixture.workspace.bannerMessage, contains('私密文件夹'));
@@ -929,7 +979,10 @@ void main() {
         await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
         await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
         await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () => diskFile.readAsStringSync().contains('追加记录 #private'),
+        );
         expect(diskFile.readAsStringSync(), contains('追加记录 #private'));
 
         // Format 2 memo edit inside a private blinks folder preserves composer text on refusal!
@@ -955,7 +1008,12 @@ void main() {
         await tester.tap(find.byKey(const Key('file_memo_private_toggle')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('file_memo_submit_button')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.bannerIsError &&
+              (fixture.workspace.bannerMessage?.contains('私密文件夹') ?? false),
+        );
 
         expect(fixture.workspace.bannerIsError, isTrue);
         expect(fixture.workspace.bannerMessage, contains('私密文件夹'));
@@ -1360,7 +1418,20 @@ void main() {
         expect(find.byKey(const Key('move_target_root')), findsOneWidget);
 
         await tester.tap(find.byKey(const Key('move_target_root')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              (File(fixture.fileVault.layout.absolutePathOf('目标.md'))
+                      .existsSync() &&
+                  find
+                      .byKey(const Key('file_tree_row_目标.md'))
+                      .evaluate()
+                      .isNotEmpty) ||
+              find
+                  .byKey(const Key('move_link_dialog_update_links'))
+                  .evaluate()
+                  .isNotEmpty,
+        );
         // Dismiss link dialog if shown for path-level link update.
         if (find
             .byKey(const Key('move_link_dialog_update_links'))
@@ -1369,7 +1440,16 @@ void main() {
           await tester.tap(
             find.byKey(const Key('move_link_dialog_update_links')),
           );
-          await _drainIo(tester);
+          await pumpUntil(
+            tester,
+            () =>
+                File(fixture.fileVault.layout.absolutePathOf('目标.md'))
+                    .existsSync() &&
+                find
+                    .byKey(const Key('file_tree_row_目标.md'))
+                    .evaluate()
+                    .isNotEmpty,
+          );
         }
         expect(
           File(fixture.fileVault.layout.absolutePathOf('目标.md')).existsSync(),
@@ -1389,11 +1469,23 @@ void main() {
           '新目标',
         );
         await tester.tap(find.byKey(const Key('rename_node_confirm_button')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('move_link_dialog_update_links')),
+        );
         await tester.tap(
           find.byKey(const Key('move_link_dialog_update_links')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              tester
+                  .widget<TextField>(find.byKey(const Key('note_source_input')))
+                  .controller
+                  ?.text
+                  .contains('[[新目标]]') ??
+              false,
+        );
 
         // Open `索引.md` editor MUST immediately reflect `[[新目标]]`!
         expect(
@@ -1406,7 +1498,16 @@ void main() {
 
         // Click `撤销` -> open `索引.md` editor MUST immediately revert to `[[目标]]`!
         await tester.tap(find.byKey(const Key('file_action_toast_action')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              tester
+                  .widget<TextField>(find.byKey(const Key('note_source_input')))
+                  .controller
+                  ?.text
+                  .contains('[[目标]]') ??
+              false,
+        );
         expect(
           tester
               .widget<TextField>(find.byKey(const Key('note_source_input')))

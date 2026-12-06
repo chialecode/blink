@@ -591,12 +591,18 @@ def read_flutter_version(flutter_exe: Path, env: Mapping[str, str] | None = None
 
 
 def invalidate_windows_cmake_version_cache(client_dir: Path = CLIENT_DIR) -> None:
-    """Clear generated CMake/resource cache artifacts under build/windows/ without dirtying tracked files."""
+    """Clear generated version/resource outputs under build/windows/ without dirtying tracked files.
+
+    Preserves `CMakeCache.txt` so MSVC/SDK/plugin configuration stays cached
+    across consecutive builds (`flutter build windows` unconditionally re-runs
+    CMake configure, and `windows/runner/CMakeLists.txt` reads `BLINK_*`
+    metadata directly from uncached environment variables into `blink_version.h`).
+    """
     win_build_dir = client_dir / "build" / "windows"
     if not win_build_dir.is_dir():
         return
 
-    for target_name in ("CMakeCache.txt", "blink_version.h", "Runner.res", "blink_client.exe"):
+    for target_name in ("blink_version.h", "Runner.res", "blink_client.exe"):
         for match in win_build_dir.rglob(target_name):
             if match.is_file():
                 try:

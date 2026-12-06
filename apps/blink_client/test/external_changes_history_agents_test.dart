@@ -19,6 +19,8 @@ import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/os_shell_launcher.dart';
 import 'package:blink_client/platform/paths.dart';
 
+import 'test_helpers.dart';
+
 class _NoopWindowAdapter implements DesktopWindowAdapter {
   @override
   Future<WindowGeometrySnapshot?> captureGeometry() async => null;
@@ -187,20 +189,9 @@ class _TestFixture {
 
 Future<void> _drainIo(
   WidgetTester tester, {
-  int maxRounds = 60,
+  Duration timeout = const Duration(seconds: 15),
   bool Function()? until,
-}) async {
-  for (var i = 0; i < maxRounds; i++) {
-    await tester.pump();
-    if (until != null && until()) {
-      break;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 5)),
-    );
-  }
-  await tester.pumpAndSettle();
-}
+}) => drainRealIo(tester, until: until, timeout: timeout);
 
 void main() {
   const forbiddenJargon = <String>[
@@ -324,7 +315,10 @@ void main() {
         await tester.tap(
           find.byKey(const Key('explorer_external_changes_slot')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('external_changes_dialog')),
+        );
 
         expect(
           find.byKey(const Key('external_changes_dialog')),
@@ -348,7 +342,18 @@ void main() {
 
         // Undo single item (doc A) -> disk restores original content.
         await tester.tap(find.byKey(const Key('external_change_detail_undo')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.layout
+                      .fileOf(mod1.osRelPath)
+                      .readAsStringSync() ==
+                  '# 文档A\n原始第一行\n原始第二行\n' &&
+              find
+                  .byKey(Key('external_change_row_${mod1.fileId}'))
+                  .evaluate()
+                  .isEmpty,
+        );
 
         expect(
           fixture.fileVault.layout.fileOf(mod1.osRelPath).readAsStringSync(),
@@ -363,7 +368,16 @@ void main() {
         await tester.tap(
           find.byKey(Key('external_change_undo_${del1.fileId}')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.layout.fileOf(del1.osRelPath).existsSync() &&
+              fixture.fileVault.index.byId(del1.fileId)?.isDeleted == false &&
+              find
+                  .byKey(Key('external_change_undo_${del1.fileId}'))
+                  .evaluate()
+                  .isEmpty,
+        );
 
         expect(
           fixture.fileVault.layout.fileOf(del1.osRelPath).existsSync(),
@@ -379,7 +393,16 @@ void main() {
         await tester.tap(
           find.byKey(const Key('external_changes_undo_all_button')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.layout
+                      .fileOf(mod2.osRelPath)
+                      .readAsStringSync() ==
+                  '# 文档B\n旧正文内容\n' &&
+              !fixture.fileVault.layout.fileOf('笔记/外部新建.md').existsSync() &&
+              fixture.fileVault.layout.fileOf(mov1.osRelPath).existsSync(),
+        );
 
         // mod2 restored, external added moved to .blink/trash/ (not lost!), mov1 moved back.
         expect(
@@ -409,7 +432,10 @@ void main() {
         await tester.tap(
           find.byKey(const Key('external_changes_close_button')),
         );
-        await _drainIo(tester);
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('explorer_external_changes_slot')),
+        );
         expect(
           find.byKey(const Key('explorer_external_changes_slot')),
           findsNothing,
@@ -562,7 +588,10 @@ void main() {
         await tester.tap(
           find.byKey(const Key('explorer_external_changes_slot')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('external_privacy_reviews_section')),
+        );
 
         expect(
           find.byKey(const Key('external_privacy_reviews_section')),
@@ -575,7 +604,12 @@ void main() {
             Key('privacy_review_downgrade_${privDowngradeNote.fileId}'),
           ),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () => !fixture.fileVault.privacy
+              .getPrivacy(privDowngradeNote.fileId)
+              .isPrivate,
+        );
 
         expect(
           fixture.fileVault.privacy
@@ -588,7 +622,10 @@ void main() {
         await tester.tap(
           find.byKey(Key('privacy_review_keep_${privKeepNote.fileId}')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('privacy_writeback_confirm_dialog')),
+        );
         expect(
           find.byKey(const Key('privacy_writeback_confirm_dialog')),
           findsOneWidget,
@@ -596,7 +633,18 @@ void main() {
         await tester.tap(
           find.byKey(const Key('privacy_writeback_confirm_button')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.layout
+                  .fileOf(privKeepNote.osRelPath)
+                  .readAsStringSync()
+                  .contains('#private') &&
+              find
+                  .byKey(Key('privacy_review_keep_${privKeepNote.fileId}'))
+                  .evaluate()
+                  .isEmpty,
+        );
 
         expect(
           fixture.fileVault.privacy.getPrivacy(privKeepNote.fileId).isPrivate,
@@ -613,7 +661,10 @@ void main() {
         await tester.tap(
           find.byKey(Key('privacy_review_keep_${privBinary.fileId}')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () => fixture.fileVault.privacy.listPendingReviewEvents().isEmpty,
+        );
 
         final binPriv = fixture.fileVault.privacy.getPrivacy(privBinary.fileId);
         expect(binPriv.isPrivate, isTrue);
@@ -666,13 +717,27 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_editor_more_button')),
+        );
 
         // 1. Open Version History from editor bottom toolbar `⋯ → 历史版本`.
         await tester.tap(find.byKey(const Key('note_editor_more_button')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_editor_history_item')),
+        );
         await tester.tap(find.byKey(const Key('note_editor_history_item')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              find
+                  .byKey(const Key('file_history_dialog'))
+                  .evaluate()
+                  .isNotEmpty &&
+              find.text('应用').evaluate().isNotEmpty,
+        );
 
         expect(find.byKey(const Key('file_history_dialog')), findsOneWidget);
         expect(find.text('应用'), findsWidgets);
@@ -683,7 +748,10 @@ void main() {
         await tester.tap(
           find.byKey(Key('file_history_rev_${oldestRev.revisionId}')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('blink_line_diff_list')),
+        );
         expect(find.byKey(const Key('blink_line_diff_list')), findsOneWidget);
         expect(
           find.descendant(
@@ -702,7 +770,11 @@ void main() {
 
         // Restore oldest revision -> writes NEW revision (count 3 -> 4), NEVER deletes old history!
         await tester.tap(find.byKey(const Key('file_history_restore_button')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.history.listRevisions(note.fileId).length == 4,
+        );
 
         final revsAfterRestore = fixture.fileVault.history.listRevisions(
           note.fileId,
@@ -718,21 +790,30 @@ void main() {
         );
 
         await tester.tap(find.byKey(const Key('file_history_close_button')));
-        await _drainIo(tester);
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('file_history_dialog')),
+        );
 
         // 2. Also verify sidebar right-click `历史版本` opens the history dialog.
         fixture.workspace.fileWorkspace.explorer.expandFolder('笔记');
-        await _drainIo(tester);
         final rowFinder = find.byKey(Key('file_tree_row_${note.osRelPath}'));
+        await pumpUntilFound(tester, rowFinder);
         expect(rowFinder, findsOneWidget);
         await tester.tap(rowFinder, buttons: kSecondaryMouseButton);
-        await _drainIo(tester);
+        await pumpUntilFound(tester, find.byKey(const Key('tree_ctx_history')));
         expect(find.byKey(const Key('tree_ctx_history')), findsOneWidget);
         await tester.tap(find.byKey(const Key('tree_ctx_history')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('file_history_dialog')),
+        );
         expect(find.byKey(const Key('file_history_dialog')), findsOneWidget);
         await tester.tap(find.byKey(const Key('file_history_close_button')));
-        await _drainIo(tester);
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('file_history_dialog')),
+        );
 
         // 3. Backdate old revisions in DB (plus an old single-revision file) and
         //    verify Settings → 文件与文件夹 cleanup prunes old revisions while
@@ -767,7 +848,10 @@ void main() {
         fixture.workspace.openSettingsCategory(
           SettingsCategory.filesAndFolders,
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('settings_history_section')),
+        );
 
         expect(
           find.byKey(const Key('settings_history_section')),
@@ -784,7 +868,10 @@ void main() {
         await tester.tap(
           find.byKey(const Key('settings_history_cleanup_button')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('history_cleanup_confirm_dialog')),
+        );
         expect(
           find.byKey(const Key('history_cleanup_confirm_dialog')),
           findsOneWidget,
@@ -792,7 +879,11 @@ void main() {
         await tester.tap(
           find.byKey(const Key('history_cleanup_confirm_button')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.history.listRevisions(note.fileId).length == 1,
+        );
 
         // `note` keeps its latest revision (old 3 pruned); `singleOldRevNote` keeps its ONLY revision!
         expect(fixture.fileVault.history.listRevisions(note.fileId).length, 1);
@@ -836,7 +927,10 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_source_input')),
+        );
 
         expect(
           find.byKey(const Key('editor_external_reload_notice')),
@@ -909,7 +1003,10 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_source_input')),
+        );
 
         // --- Branch A: Keep Mine (`保留我的版本`) + Compare (`对比`) ---
         await tester.enterText(
@@ -943,7 +1040,10 @@ void main() {
         await tester.tap(
           find.byKey(const Key('external_modify_compare_button')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('external_modify_compare_dialog')),
+        );
         expect(
           find.byKey(const Key('external_modify_compare_dialog')),
           findsOneWidget,
@@ -968,7 +1068,17 @@ void main() {
         await tester.tap(
           find.byKey(const Key('external_modify_dialog_keep_mine')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              find
+                  .byKey(const Key('external_modify_conflict_banner'))
+                  .evaluate()
+                  .isEmpty &&
+              fixture.fileVault.index
+                  .activeUnder('笔记')
+                  .any((r) => r.osRelPath.contains('冲突副本')),
+        );
 
         expect(
           find.byKey(const Key('external_modify_conflict_banner')),
@@ -994,7 +1104,14 @@ void main() {
 
         // --- Branch B: Adopt External (`采用外部版本`) ---
         fixture.workspace.fileWorkspace.openFile(noteAdopt.fileId);
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () => tester
+              .widget<TextField>(find.byKey(const Key('note_source_input')))
+              .controller!
+              .text
+              .contains('冲突采用外部'),
+        );
 
         const unsavedLocalText = '# 冲突采用外部\n将被记入历史的本地编辑\n';
         await tester.enterText(
@@ -1021,7 +1138,21 @@ void main() {
         await tester.tap(
           find.byKey(const Key('external_modify_adopt_external_button')),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              find
+                  .byKey(const Key('external_modify_conflict_banner'))
+                  .evaluate()
+                  .isEmpty &&
+              tester
+                      .widget<TextField>(
+                        find.byKey(const Key('note_source_input')),
+                      )
+                      .controller!
+                      .text ==
+                  '# 冲突采用外部\n磁盘最新外部版本\n',
+        );
 
         expect(
           find.byKey(const Key('external_modify_conflict_banner')),
@@ -1101,7 +1232,10 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('settings_generate_agents_md_button')),
+        );
 
         await tester.ensureVisible(
           find.byKey(const Key('settings_generate_agents_md_button')),
@@ -1109,7 +1243,10 @@ void main() {
         await tester.tap(
           find.byKey(const Key('settings_generate_agents_md_button')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('generate_agents_md_dialog')),
+        );
 
         // Confirmation dialog must appear with explicit external-AI privacy warning.
         expect(
@@ -1123,18 +1260,24 @@ void main() {
         await tester.tap(
           find.byKey(const Key('generate_agents_md_cancel_button')),
         );
-        await _drainIo(tester);
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('generate_agents_md_dialog')),
+        );
         expect(agentsFile.existsSync(), isFalse);
 
         // Confirming writes AGENTS.md atomically.
         await tester.tap(
           find.byKey(const Key('settings_generate_agents_md_button')),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('generate_agents_md_confirm_button')),
+        );
         await tester.tap(
           find.byKey(const Key('generate_agents_md_confirm_button')),
         );
-        await _drainIo(tester);
+        await pumpUntil(tester, () => agentsFile.existsSync());
 
         expect(agentsFile.existsSync(), isTrue);
         final generated = agentsFile.readAsStringSync();
@@ -1189,7 +1332,10 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('desktop_rail_migration_entry')),
+        );
 
         expect(
           find.byKey(const Key('desktop_rail_migration_entry')),
@@ -1221,7 +1367,10 @@ void main() {
 
         // Close migration dialog and verify Settings → 存储与备份 also mounts entry.
         await tester.tap(find.byTooltip('关闭'));
-        await _drainIo(tester);
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('migration_run_dry_run_btn')),
+        );
 
         fixture.workspace.openSettingsCategory(SettingsCategory.storage);
         await _drainIo(
@@ -1373,7 +1522,22 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              find
+                  .byKey(const Key('note_source_input'))
+                  .evaluate()
+                  .isNotEmpty &&
+              (tester
+                      .widget<TextField>(
+                        find.byKey(const Key('note_source_input')),
+                      )
+                      .controller
+                      ?.text
+                      .contains('私密冲突切换模块') ??
+                  false),
+        );
 
         // 1. Dirty local edit on privateA, then external write -> conflict banner.
         await tester.enterText(
@@ -1399,7 +1563,20 @@ void main() {
 
         // Switch left-rail module to Settings WITHOUT resolving banner -> dispose().
         await tester.tap(find.byKey(const Key('nav_settings')));
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.fileWorkspace.allNotes.any(
+                (n) =>
+                    n.record.osRelPath.contains('私密冲突切换模块') &&
+                    n.record.osRelPath.contains('冲突副本') &&
+                    n.isPrivate,
+              ) &&
+              (fixture.workspace.fileWorkspace.activeToast?.message.contains(
+                    '私密冲突切换模块',
+                  ) ??
+                  false),
+        );
 
         // Original external file stays untouched; conflict copy holds local edit
         // AND inherits sticky privacy (`INV-01` + `INV-03`).
@@ -1432,12 +1609,30 @@ void main() {
         // 2. Return to explorer, open privateB, trigger conflict, then switch
         //    to otherNote (`didUpdateWidget`) without resolving banner.
         await tester.tap(find.byKey(const Key('nav_explorer')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('note_source_input')),
+        );
         fixture.workspace.fileWorkspace.openFile(
           privateB.fileId,
           activate: true,
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              find
+                  .byKey(const Key('note_source_input'))
+                  .evaluate()
+                  .isNotEmpty &&
+              (tester
+                      .widget<TextField>(
+                        find.byKey(const Key('note_source_input')),
+                      )
+                      .controller
+                      ?.text
+                      .contains('私密冲突切换文件') ??
+                  false),
+        );
 
         await tester.enterText(
           find.byKey(const Key('note_source_input')),
@@ -1464,7 +1659,20 @@ void main() {
           otherNote.fileId,
           activate: true,
         );
-        await _drainIo(tester);
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.workspace.fileWorkspace.allNotes.any(
+                (n) =>
+                    n.record.osRelPath.contains('私密冲突切换文件') &&
+                    n.record.osRelPath.contains('冲突副本') &&
+                    n.isPrivate,
+              ) &&
+              (fixture.workspace.fileWorkspace.activeToast?.message.contains(
+                    '私密冲突切换文件',
+                  ) ??
+                  false),
+        );
 
         expect(
           fixture.fileVault.layout
@@ -1622,7 +1830,10 @@ void main() {
             workspaceController: fixture.workspace,
           ),
         );
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('desktop_rail_migration_entry')),
+        );
 
         // Open migration dialog from desktop left rail.
         await tester.tap(find.byKey(const Key('desktop_rail_migration_entry')));
@@ -1638,7 +1849,6 @@ void main() {
         await tester.tap(find.byKey(const Key('migration_run_dry_run_btn')));
         await _drainIo(
           tester,
-          maxRounds: 400,
           until: () => find
               .byKey(const Key('migration_start_btn'))
               .evaluate()
@@ -1650,13 +1860,15 @@ void main() {
           find.byKey(const Key('migration_start_btn')),
         );
         await tester.tap(find.byKey(const Key('migration_start_btn')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('migration_confirm_execute_dialog_btn')),
+        );
         await tester.tap(
           find.byKey(const Key('migration_confirm_execute_dialog_btn')),
         );
         await _drainIo(
           tester,
-          maxRounds: 600,
           until: () =>
               fixture.workspace.isFileNativeMode &&
               find
@@ -1689,13 +1901,15 @@ void main() {
           find.byKey(const Key('migration_rollback_btn')),
         );
         await tester.tap(find.byKey(const Key('migration_rollback_btn')));
-        await _drainIo(tester);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('migration_confirm_rollback_dialog_btn')),
+        );
         await tester.tap(
           find.byKey(const Key('migration_confirm_rollback_dialog_btn')),
         );
         await _drainIo(
           tester,
-          maxRounds: 600,
           until: () =>
               fixture.workspace.isLegacyFormat1 &&
               find

@@ -10,6 +10,8 @@ import 'package:blink_core/blink_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'test_helpers.dart';
+
 String _join(List<String> parts) => parts.join(Platform.pathSeparator);
 
 Future<Directory> _createFormat1SampleVault({
@@ -40,21 +42,15 @@ Future<Directory> _createFormat1SampleVault({
   return dir;
 }
 
-Future<void> _waitForControllerIdle(
+Future<void> _waitForControllerCondition(
   WidgetTester tester,
   BlinkMigrationController controller,
-) async {
-  for (var i = 0; i < 400; i++) {
-    await tester.pump(const Duration(milliseconds: 5));
-    if (!controller.isBusy) {
-      break;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 5)),
-    );
-  }
-  await tester.pumpAndSettle();
-}
+  bool Function() ready,
+) => pumpUntil(
+  tester,
+  () => !controller.isBusy && ready(),
+  timeout: const Duration(seconds: 15),
+);
 
 void main() {
   group('SPK-FV-05 R2: BlinkPaths Android co-rooted probe routing', () {
@@ -233,7 +229,14 @@ void main() {
 
         // Step 1: Run read-only dry-run rehearsal.
         await tester.tap(find.byKey(const Key('migration_run_dry_run_btn')));
-        await _waitForControllerIdle(tester, controller);
+        await _waitForControllerCondition(
+          tester,
+          controller,
+          () => find
+              .byKey(const Key('migration_start_btn'))
+              .evaluate()
+              .isNotEmpty,
+        );
 
         expect(find.textContaining('演练完成'), findsOneWidget);
         expect(find.byKey(const Key('migration_start_btn')), findsOneWidget);
@@ -250,7 +253,14 @@ void main() {
         await tester.tap(
           find.byKey(const Key('migration_confirm_execute_dialog_btn')),
         );
-        await _waitForControllerIdle(tester, controller);
+        await _waitForControllerCondition(
+          tester,
+          controller,
+          () =>
+              pausedCalls == 1 &&
+              resumedCalls == 1 &&
+              find.text('文件即正本（format 2）').evaluate().isNotEmpty,
+        );
 
         expect(pausedCalls, 1);
         expect(resumedCalls, 1);
@@ -276,7 +286,14 @@ void main() {
         await tester.tap(
           find.byKey(const Key('migration_confirm_rollback_dialog_btn')),
         );
-        await _waitForControllerIdle(tester, controller);
+        await _waitForControllerCondition(
+          tester,
+          controller,
+          () =>
+              pausedCalls == 2 &&
+              resumedCalls == 2 &&
+              find.text('数据库正本（format 1）').evaluate().isNotEmpty,
+        );
 
         expect(pausedCalls, 2);
         expect(resumedCalls, 2);
@@ -300,7 +317,17 @@ void main() {
         await tester.tap(
           find.byKey(const Key('migration_confirm_cleanup_dialog_btn')),
         );
-        await _waitForControllerIdle(tester, controller);
+        await _waitForControllerCondition(
+          tester,
+          controller,
+          () =>
+              !Directory(_join(<String>[vaultDir.path, '.blink', 'legacy']))
+                  .existsSync() &&
+              find
+                  .textContaining('已清理 .blink/legacy/ 旧档')
+                  .evaluate()
+                  .isNotEmpty,
+        );
 
         expect(find.textContaining('已清理 .blink/legacy/ 旧档'), findsOneWidget);
         expect(
@@ -430,7 +457,11 @@ void main() {
         );
 
         await tester.tap(find.byKey(const Key('migration_recover_btn')));
-        await _waitForControllerIdle(tester, controller);
+        await _waitForControllerCondition(
+          tester,
+          controller,
+          () => find.textContaining('幂等前滚完成').evaluate().isNotEmpty,
+        );
 
         expect(find.text('文件即正本（format 2）'), findsOneWidget);
         expect(find.textContaining('幂等前滚完成'), findsOneWidget);

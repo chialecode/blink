@@ -26,6 +26,34 @@ final class SynF1StdFixture {
   final SynF1Ids ids;
   final SynF1BlobShas blobShas;
 
+  /// Recursively copies all files and subdirectories from [source] to
+  /// [destination] so test files can reuse a pristine template built in
+  /// `setUpAll` without repeating SQLite schema/FTS5 creation per test.
+  static void cloneDirectorySync(Directory source, Directory destination) {
+    destination.createSync(recursive: true);
+    for (final entity in source.listSync(followLinks: false)) {
+      final name = p.basename(entity.path);
+      if (entity is Directory) {
+        cloneDirectorySync(entity, Directory(p.join(destination.path, name)));
+      } else if (entity is File) {
+        entity.copySync(p.join(destination.path, name));
+      }
+    }
+  }
+
+  /// Clones this fixture's on-disk directory into [destination] and returns a
+  /// new [SynF1StdFixture] handle bound to [destination].
+  SynF1StdFixture cloneTo(Directory destination) {
+    cloneDirectorySync(vaultDir, destination);
+    return SynF1StdFixture._(
+      vaultDir: destination,
+      vaultId: vaultId,
+      deviceId: deviceId,
+      ids: ids,
+      blobShas: blobShas,
+    );
+  }
+
   /// Captures a deterministic snapshot of all files under [dir]
   /// (`relPath -> byteSize:sha256`) for `zeroDiff` and byte-equality checks.
   static Map<String, String> snapshotDirectory(

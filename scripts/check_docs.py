@@ -162,6 +162,29 @@ DISALLOWED_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+def _scoped_pattern(pat: re.Pattern[str]) -> str:
+    raw = pat.pattern
+    if raw.startswith("(?i)"):
+        return f"(?i:{raw[4:]})"
+    if pat.flags & re.IGNORECASE:
+        return f"(?i:{raw})"
+    return f"(?:{raw})"
+
+
+# Combined single-pass prefilter for per-line path and secret checks.
+# Files with zero hits (the overwhelming majority) skip line-by-line scanning
+# while matching files fall back to the exact per-line diagnostic loop.
+COMBINED_LINE_HYGIENE_RE = re.compile(
+    "|".join(
+        _scoped_pattern(pat)
+        for pat in (
+            WIN_ABS_PATH_RE,
+            UNIX_HOME_PATH_RE,
+            *(rule_re for _, rule_re in DISALLOWED_CONTENT_PATTERNS),
+        )
+    )
+)
+
 TEXT_EXTENSIONS = {
     ".md",
     ".json",
@@ -602,20 +625,37 @@ def check(
                         errors.append(f"{rel}: docs Markdown filename must use lowercase kebab-case.md")
 
             if rel != "scripts/check_docs.py":
-                for line_no, line in enumerate(text.splitlines(), start=1):
-                    if WIN_ABS_PATH_RE.search(line):
-                        errors.append(f"{rel}:{line_no}: contains machine-specific Windows absolute path")
-                    if UNIX_HOME_PATH_RE.search(line):
-                        errors.append(f"{rel}:{line_no}: contains machine-specific Unix home path")
-                    for rule_id, rule_re in DISALLOWED_CONTENT_PATTERNS:
-                        if rule_re.search(line):
-                            label = DISALLOWED_CONTENT_LABELS[rule_id]
-                            errors.append(f"{rel}:{line_no}: contains forbidden {label}")
+                if COMBINED_LINE_HYGIENE_RE.search(text):
+                    for line_no, line in enumerate(text.splitlines(), start=1):
+                        if WIN_ABS_PATH_RE.search(line):
+                            errors.append(f"{rel}:{line_no}: contains machine-specific Windows absolute path")
+                        if UNIX_HOME_PATH_RE.search(line):
+                            errors.append(f"{rel}:{line_no}: contains machine-specific Unix home path")
+                        for rule_id, rule_re in DISALLOWED_CONTENT_PATTERNS:
+                            if rule_re.search(line):
+                                label = DISALLOWED_CONTENT_LABELS[rule_id]
+                                errors.append(f"{rel}:{line_no}: contains forbidden {label}")
 
                 if forbidden_terms:
-                    stripped_urls_text = EXTERNAL_URL_STRIP_RE.sub(" ", text)
+                    text_lower = text.lower()
+                    stripped_urls_text: str | None = None
+                    stripped_urls_lower: str | None = None
                     for term, term_re, strip_urls in forbidden_terms:
-                        haystack = stripped_urls_text if strip_urls else text
+                        term_lower = term.lower()
+                        is_ascii_term = term_lower.isascii()
+                        if strip_urls:
+                            if is_ascii_term and term_lower not in text_lower:
+                                continue
+                            if stripped_urls_text is None:
+                                stripped_urls_text = EXTERNAL_URL_STRIP_RE.sub(" ", text)
+                                stripped_urls_lower = stripped_urls_text.lower()
+                            if is_ascii_term and term_lower not in stripped_urls_lower:
+                                continue
+                            haystack = stripped_urls_text
+                        else:
+                            if is_ascii_term and term_lower not in text_lower:
+                                continue
+                            haystack = text
                         if term_re.search(haystack):
                             errors.append(
                                 f"{rel}: contains forbidden reference or sibling repository name ({term})"

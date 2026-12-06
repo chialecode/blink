@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'test_helpers.dart';
+
 import 'package:blink_client/app/blink_app.dart';
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/editor_controller.dart';
@@ -145,20 +147,9 @@ class _QuickNoteTestFixture {
 
 Future<void> _drainIo(
   WidgetTester tester, {
-  int maxRounds = 40,
+  Duration timeout = const Duration(seconds: 5),
   bool Function()? until,
-}) async {
-  for (var i = 0; i < maxRounds; i++) {
-    await tester.pump();
-    if (until != null && until()) {
-      break;
-    }
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 15)),
-    );
-  }
-  await tester.pumpAndSettle();
-}
+}) => drainRealIo(tester, until: until, timeout: timeout);
 
 Widget _buildStandaloneHarness({
   required BlinkSyntaxTextController controller,
