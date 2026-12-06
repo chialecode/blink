@@ -87,6 +87,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   bool _lastLayoutIsMobile = false;
   bool _suppressNextMobileSettingsAutoOpen = false;
   SettingsCategory? _pendingMobileSettingsCategory;
+  int _mobileSettingsDeepLinkNonce = 0;
   VaultMigrationStatusSnapshot? _migrationStatus;
   String? _lastMigrationInspectedPath;
   VaultStorageFormat? _lastMigrationInspectedFormat;
@@ -260,6 +261,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     _suppressNextMobileSettingsAutoOpen = false;
     if (_lastLayoutIsMobile) {
       _pendingMobileSettingsCategory = category;
+      _mobileSettingsDeepLinkNonce++;
     }
     widget.workspace.openSettingsCategory(category);
     if (alreadyOnSettings && _lastLayoutIsMobile && mounted) {
@@ -300,6 +302,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             _lastLayoutIsMobile) {
           _pendingMobileSettingsCategory =
               widget.workspace.selectedSettingsCategory;
+          _mobileSettingsDeepLinkNonce++;
         }
       } else {
         _suppressNextMobileSettingsAutoOpen = false;
@@ -739,8 +742,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
                                 syncBannerAtTop && useImmersiveChrome,
                             onOpenConflicts: () =>
                                 unawaited(_openSyncConflictDialog()),
-                            onOpenSyncSettings: () => widget.workspace
-                                .openSettingsCategory(SettingsCategory.sync),
+                            onOpenSyncSettings: () =>
+                                _openSettingsCategory(SettingsCategory.sync),
                           ),
                         if (showBannerMessage)
                           _StatusBanner(
@@ -1530,6 +1533,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           initialMobileCategoryToOpen: isMobile
               ? _pendingMobileSettingsCategory
               : null,
+          initialMobileCategoryNonce: _mobileSettingsDeepLinkNonce,
           onMobileCategoryOpened: () {
             _pendingMobileSettingsCategory = null;
           },

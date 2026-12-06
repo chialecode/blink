@@ -299,6 +299,7 @@ class BlinkSettingsPage extends StatefulWidget {
     this.onExpandSidebar,
     this.showExpandSidebarButton = false,
     this.initialMobileCategoryToOpen,
+    this.initialMobileCategoryNonce = 0,
     this.onMobileCategoryOpened,
     super.key,
   });
@@ -323,6 +324,10 @@ class BlinkSettingsPage extends StatefulWidget {
   /// Optional one-shot category to automatically push when [isMobile] is true
   /// (used for direct deep-links such as "管理数据文件夹" -> `存储与备份`).
   final SettingsCategory? initialMobileCategoryToOpen;
+
+  /// Monotonic counter differentiating repeated deep-links to the same
+  /// [initialMobileCategoryToOpen].
+  final int initialMobileCategoryNonce;
 
   /// Callback fired when [initialMobileCategoryToOpen] has been consumed.
   final VoidCallback? onMobileCategoryOpened;
@@ -380,8 +385,10 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
       widget.workspace.addListener(_onWorkspaceChanged);
     }
     if (widget.initialMobileCategoryToOpen != null &&
-        widget.initialMobileCategoryToOpen !=
-            oldWidget.initialMobileCategoryToOpen) {
+        (widget.initialMobileCategoryToOpen !=
+                oldWidget.initialMobileCategoryToOpen ||
+            widget.initialMobileCategoryNonce !=
+                oldWidget.initialMobileCategoryNonce)) {
       _maybeHandleInitialMobileCategory();
     }
   }

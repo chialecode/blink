@@ -717,6 +717,21 @@ void main() {
         tester.view.physicalSize = const Size(360, 780);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+
+        // Tapping `前往设置` on mobile deep-links directly into Settings -> 存储与备份.
+        final mobileSettingsBtn = find.byKey(
+          const Key('tasks_unavailable_settings_button'),
+        );
+        await tester.ensureVisible(mobileSettingsBtn);
+        await tester.tap(mobileSettingsBtn);
+        await tester.pumpAndSettle();
+        expect(fixture.workspace.destination, BlinkNavDestination.settings);
+        expect(
+          fixture.workspace.selectedSettingsCategory,
+          SettingsCategory.storage,
+        );
+        expect(find.byKey(const Key('vault_settings_section')), findsOneWidget);
+        expect(tester.takeException(), isNull);
       },
     );
 

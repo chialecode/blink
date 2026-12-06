@@ -73,7 +73,7 @@ class _VaultFilterItem {
 
 /// Maps [VaultTaskReport.state] to plain, non-technical Chinese copy (`DEC-033`,
 /// `INV-11`) without exposing raw stack traces or internal engine identifiers.
-String describeVaultUnavailableReason(VaultTaskReport report) {
+String _describeVaultUnavailableReason(VaultTaskReport report) {
   switch (report.state) {
     case VaultTaskLoadState.ok:
       return '正常';
@@ -425,7 +425,7 @@ class BlinkGlobalTasksSidebar extends StatelessWidget {
                       isActive: vault.isActive,
                       isUnavailable: vault.isUnavailable,
                       unavailableReason: vault.isUnavailable
-                          ? describeVaultUnavailableReason(vault.report!)
+                          ? _describeVaultUnavailableReason(vault.report!)
                           : null,
                       unavailableDotKey: Key(
                         'global_tasks_vault_unavailable_${vault.id}',
@@ -1118,7 +1118,7 @@ class _BlinkGlobalTasksPageState extends State<BlinkGlobalTasksPage> {
                     selected: selectedVaultId == vault.id,
                     showWarningDot: vault.isUnavailable,
                     tooltip: vault.isUnavailable
-                        ? '不可用：${describeVaultUnavailableReason(vault.report!)}'
+                        ? '不可用：${_describeVaultUnavailableReason(vault.report!)}'
                         : null,
                     onTap: () => globalTasks.setVaultFilter(vault.id),
                   ),
@@ -1212,7 +1212,7 @@ class _BlinkGlobalTasksPageState extends State<BlinkGlobalTasksPage> {
       iconColor = tokens.statusWarn;
       title = '数据文件夹「${selectedVaultItem.displayName}」当前不可用';
       subtitle =
-          '${describeVaultUnavailableReason(selectedVaultItem.report!)}。你可以切换查看全部数据文件夹，或前往设置检查该目录。';
+          '${_describeVaultUnavailableReason(selectedVaultItem.report!)}。你可以切换查看全部数据文件夹，或前往设置检查该目录。';
       actions.addAll(<Widget>[
         FilledButton(
           onPressed: () => globalTasks.setVaultFilter(null),
@@ -1383,7 +1383,7 @@ class _UnavailableVaultsBanner extends StatelessWidget {
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(
-                          '• ${report.displayName}：${describeVaultUnavailableReason(report)}',
+                          '• ${report.displayName}：${_describeVaultUnavailableReason(report)}',
                           style: BlinkTypography.metaLabel(
                             tokens,
                             color: tokens.textSecondary,

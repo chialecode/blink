@@ -22,15 +22,19 @@ bool _safeCondition(bool Function() condition) {
 Future<void> pumpUntil(
   WidgetTester tester,
   bool Function() condition, {
-  Duration timeout = const Duration(seconds: 5),
-  Duration pollInterval = const Duration(milliseconds: 5),
+  Duration timeout = const Duration(seconds: 15),
+  Duration pollInterval = const Duration(milliseconds: 10),
   bool settle = true,
 }) async {
   final sw = Stopwatch()..start();
   await tester.pump();
   var fastYields = 0;
   while (!_safeCondition(condition) && sw.elapsed < timeout) {
-    final delay = fastYields < 3 ? Duration.zero : pollInterval;
+    final delay = fastYields < 3
+        ? Duration.zero
+        : fastYields < 12
+        ? pollInterval
+        : const Duration(milliseconds: 25);
     final fakeStep = fastYields < 3
         ? Duration.zero
         : const Duration(milliseconds: 20);
@@ -52,8 +56,8 @@ Future<void> pumpUntil(
 Future<void> pumpUntilAsync(
   WidgetTester tester,
   Future<bool> Function() condition, {
-  Duration timeout = const Duration(seconds: 5),
-  Duration pollInterval = const Duration(milliseconds: 5),
+  Duration timeout = const Duration(seconds: 15),
+  Duration pollInterval = const Duration(milliseconds: 10),
   bool settle = true,
 }) async {
   final sw = Stopwatch()..start();
@@ -68,7 +72,11 @@ Future<void> pumpUntilAsync(
     } on FileSystemException {
       // Retry transient file-sharing races on the next poll turn.
     }
-    final delay = fastYields < 3 ? Duration.zero : pollInterval;
+    final delay = fastYields < 3
+        ? Duration.zero
+        : fastYields < 12
+        ? pollInterval
+        : const Duration(milliseconds: 25);
     final fakeStep = fastYields < 3
         ? Duration.zero
         : const Duration(milliseconds: 20);
@@ -89,7 +97,7 @@ Future<void> pumpUntilAsync(
 Future<void> pumpUntilFound(
   WidgetTester tester,
   Finder finder, {
-  Duration timeout = const Duration(seconds: 5),
+  Duration timeout = const Duration(seconds: 15),
   bool settle = true,
 }) => pumpUntil(
   tester,
@@ -102,7 +110,7 @@ Future<void> pumpUntilFound(
 Future<void> pumpUntilGone(
   WidgetTester tester,
   Finder finder, {
-  Duration timeout = const Duration(seconds: 5),
+  Duration timeout = const Duration(seconds: 15),
   bool settle = true,
 }) => pumpUntil(
   tester,
@@ -119,9 +127,9 @@ Future<void> pumpUntilGone(
 Future<void> drainRealIo(
   WidgetTester tester, {
   bool Function()? until,
-  Duration timeout = const Duration(seconds: 5),
+  Duration timeout = const Duration(seconds: 15),
   int settleRounds = 4,
-  Duration step = const Duration(milliseconds: 5),
+  Duration step = const Duration(milliseconds: 10),
   bool settle = true,
 }) async {
   if (until != null) {

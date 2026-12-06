@@ -89,6 +89,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
     this.enableMirrorExporter = true,
     bool? preferLegacyFormat1ForNewVault,
     bool? isMobilePlatformOverride,
+    bool? runInactiveTasksInIsolate,
   }) : assert(
          initialVault == null || initialFileVault == null,
          'Pass at most one of initialVault (format 1) or initialFileVault (format 2).',
@@ -157,6 +158,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
       onBanner: (message, {bool isError = false}) =>
           showBanner(message, isError: isError),
       taskService: globalTaskService,
+      runInactiveInIsolate: runInactiveTasksInIsolate ?? !lifecycle.isQuiet,
     );
   }
 
@@ -2640,7 +2642,9 @@ class BlinkWorkspaceController extends ChangeNotifier {
         _buildFileVaultConfig(canonicalDir),
       );
       try {
-        await created.scanAndDerive();
+        if (!switchImmediately) {
+          await created.scanAndDerive();
+        }
         createdVaultId = created.meta.vaultId;
       } finally {
         await created.close();
@@ -2951,7 +2955,10 @@ class BlinkWorkspaceController extends ChangeNotifier {
   }
 
   /// Safely switches the active vault to the registered entry [entryId].
-  Future<bool> switchToRegisteredVault(String entryId) async {
+  Future<bool> switchToRegisteredVault(
+    String entryId, {
+    bool awaitGlobalTasksRefresh = true,
+  }) async {
     if (_isDisposed) {
       return false;
     }
@@ -2975,6 +2982,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
       targetEntry: entry,
       allowInitializeIfMissing: canInitDefault,
       emitSamePathBanner: false,
+      awaitGlobalTasksRefresh: awaitGlobalTasksRefresh,
     );
   }
 
@@ -3011,6 +3019,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
     required RegisteredVaultEntry? targetEntry,
     required bool allowInitializeIfMissing,
     required bool emitSamePathBanner,
+    bool awaitGlobalTasksRefresh = true,
   }) async {
     final trimmed = targetPath.trim();
     if (trimmed.isEmpty || _isDisposed) {
@@ -3227,7 +3236,11 @@ class BlinkWorkspaceController extends ChangeNotifier {
       }
 
       // 7. Refresh cross-vault global tasks and announce switch.
-      await _globalTasks.refresh(force: true);
+      if (awaitGlobalTasksRefresh) {
+        await _globalTasks.refresh(force: true);
+      } else {
+        _globalTasks.scheduleRefresh();
+      }
       showBanner('已切换至“$activeVaultDisplayName”。');
       return true;
     } on BlinkException catch (error) {
@@ -3417,7 +3430,10 @@ class BlinkWorkspaceController extends ChangeNotifier {
         showBanner(msg, isError: true);
         return TaskSourceJumpResult(success: false, errorMessage: msg);
       }
-      final switched = await switchToRegisteredVault(task.vaultTargetId);
+      final switched = await switchToRegisteredVault(
+        task.vaultTargetId,
+        awaitGlobalTasksRefresh: false,
+      );
       if (!switched) {
         final msg =
             _vaultErrorMessage ?? '无法切换到数据文件夹“${task.vaultDisplayName}”。';
