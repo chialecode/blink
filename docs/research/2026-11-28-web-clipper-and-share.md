@@ -109,7 +109,7 @@ flowchart TD
 | `dompurify`（`github.com/cure53/DOMPurify`、`npmjs.com/package/dompurify`） | `3.5.0`（2026-11-22，实现锁定前核验满 7 天冷却） | 活跃维护 | **`MPL-2.0 OR Apache-2.0` 双许可** / 0 运行时依赖 | 仅用于扩展浮层预览纵深防御，纯离线 | **✅ 仅在随包声明中显式选用 `Apache-2.0` 许可分支时放行**（严禁选 `MPL-2.0`）；落库前仍以纯 Dart `packages/blink_sanitizer` 为唯一权威门禁（`INV-13`） |
 | `flutter_inappwebview`（`pub.dev/packages/flutter_inappwebview`） | `6.1.5`（已在 [DEC-024](../decisions.md#dec-024) 锁定选型） | 稳定维护 | **`Apache-2.0`** / 全宽松依赖 | Windows / macOS / Android / iOS 四端可用（Linux 仍走 `DEC-026` 独立路径）；提供 `InAppWebView`、`HeadlessInAppWebView`、`CookieManager` | 复用既有选型，零新增 WebView 引擎；**✅ 采用（Surface 2 + 移动端内置浏览器与前台无头抓取）** |
 | `package:html`（`pub.dev/packages/html`，Dart 官方） | `0.15.7`（已锁定于 `pubspec.lock`） | 活跃维护 | **`MIT` + `BSD-3-Clause`**（已登记第三方声明） | 五端 + `dart build cli` 全纯 Dart 离线可用 | 零新增包；**✅ 复用（M5 纯 Dart CJK Readability 与 `packages/blink_sanitizer` 底座）** |
-| `rrweb-snapshot` / `freeze-dry` | `2.2.0`（2026-10～11）/ `1.0.0`（2022-09 停滞） | 活跃 / 已停滞 | `MIT` / `Unlicense` | `rrweb-snapshot` 输出 JSON AST 而非直出离线 HTML；`freeze-dry` 早于 MV3 SW 与 `adoptedStyleSheets` | **跳过引入**，仅借鉴思路自研 ~300–600 行 `Apache-2.0` MV3 视觉快照内联器 |
+| `rrweb-snapshot` / `freeze-dry` | `2.2.0`（2026-10～11）/ `1.0.0`（2022-09 停滞） | 活跃 / 已停滞 | `MIT` / `Unlicense` | `rrweb-snapshot` 输出 JSON AST 而非直出离线 HTML；`freeze-dry` 早于 MV3 SW 与 `adoptedStyleSheets` | **跳过引入**，仅借鉴思路自研 ~300–600 行 `MIT` MV3 视觉快照内联器 |
 | `receive_sharing_intent` / `share_handler`（`pub.dev`） | `1.8.1`～`1.9.0+` / `0.0.25` | 问题积压多 / pre-1.0 | `Apache-2.0` / `MIT` | 两者均会强行拉起 Flutter 全屏界面（破坏零切屏体验），且均缺少 Android `ACTION_PROCESS_TEXT` 划词捕获 | **跳过引入**（遵循 [DEC-032](../decisions.md#dec-032) 零额外插件标准），自研 ~150 行透明 Kotlin `ShareReceiverActivity` 与原生 Swift Share Extension |
 | SingleFile、SimpRead、Omnivore、Karakeep、Readeck、Wallabag Android | — | 部分停更/归档或活跃 | **`AGPL-3.0` / `GPL-3.0` / `LGPL-3.0-only`**（SimpRead v2.x 闭源） | — | **⛔ 硬拒绝（违反 `DEC-007` 传染性许可红线，严禁依赖、复制或翻译代码）** |
 
@@ -231,7 +231,7 @@ CREATE VIEW IF NOT EXISTS v_normal_chapters AS
 
 ### 4.1 共享扩展包 `packages/blink_clipper_web` 目录与模块职责
 
-新建独立前端扩展目录 `packages/blink_clipper_web/`（Apache-2.0，TypeScript + MV3，不依赖亦不破坏 `packages/*` 纯 Dart 分层 `INV-02`），一套捕获核心同步构建 **Chromium（Chrome/Edge/Brave）**、**Firefox** 与 **macOS/iOS Safari（`.appex`）** 三类目标产物：
+新建独立前端扩展目录 `packages/blink_clipper_web/`（MIT，TypeScript + MV3，不依赖亦不破坏 `packages/*` 纯 Dart 分层 `INV-02`），一套捕获核心同步构建 **Chromium（Chrome/Edge/Brave）**、**Firefox** 与 **macOS/iOS Safari（`.appex`）** 三类目标产物：
 
 ```text
 packages/blink_clipper_web/
@@ -249,7 +249,7 @@ packages/blink_clipper_web/
 │   │   ├── lazy_media.ts              # 懒加载属性归一化: data-src(微信)、data-actualsrc(知乎)、data-original、
 │   │   │                              # data-lazy-src、<picture><source srcset>、img.currentSrc
 │   │   ├── extractor.ts               # defuddle 主提取 + @mozilla/readability 兜底 + 可选 turndown 转 BFM 小记
-│   │   └── snapshot_inliner.ts        # 自研 ~300–600 行 Apache-2.0 视觉快照内联器（零 AGPL SingleFile）：
+│   │   └── snapshot_inliner.ts        # 自研 ~300–600 行 MIT 视觉快照内联器（零 AGPL SingleFile）：
 │   │                                  # 剥离 script/on*/base/meta-refresh，内联 CSSOM，图片占位转 blink-blob://
 │   ├── background/
 │   │   ├── media_fetcher.ts           # SW 侧原图拉取（credentials:'include', cache:'force-cache'）+ 临时 DNR Referer 规则
@@ -260,7 +260,7 @@ packages/blink_clipper_web/
 └── tests/                             # 静态夹具单测：微信/知乎/SPA/CSS-in-JS/Shadow DOM/防盗链规则清理
 ```
 
-### 4.2 最小权限、防盗链拉图与自研 Apache-2.0 快照内联器
+### 4.2 最小权限、防盗链拉图与自研 MIT 快照内联器
 
 1. **安装期最小权限 + 按需提权**：
    - 初始 `manifest.json` 仅请求 `activeTab`、`scripting`、`nativeMessaging`，安装时不触发 `<all_urls>` 权限恐吓弹窗与商店深度审查。
@@ -268,7 +268,7 @@ packages/blink_clipper_web/
 2. **禁止 `<canvas>` 导图与两级二进制抓图**：
    - 跨域图片无 CORS 头绘制到 `<canvas>` 会污染画布抛出 `SecurityError`，且会破坏原图 `SHA-256` 与动图 GIF/WebP。
    - **正确链路**：Content Script **绝不经 `runtime.sendMessage` 传图片二进制**（规避 64 MiB JSON 序列化膨胀），仅传 `{placeholderId, url, pageOrigin}` 给 MV3 Service Worker。SW 先在同源/允许缓存下以 `fetch(url, {credentials: 'include', cache: 'force-cache'})` 拉取原始字节；遇到 `mmbiz.qpic.cn`、`picx.zhimg.com` 等强校验 `Referer` 的防盗链 CDN，通过 `chrome.declarativeNetRequest.updateSessionRules` 为该次剪藏目标域名临时注册 `modifyHeaders` 规则设置 `Referer: <pageOrigin>/`（限定 `resourceTypes: ['xmlhttprequest', 'image']`），拉取完成后在 `finally` 块**立即移除**临时规则；SW 直接用 `crypto.subtle.digest('SHA-256', buf)` 计算哈希并询问本地 BLINK 缺失清单，**仅上传库中尚未存在的字节块**。
-3. **自研 ~300–600 行 Apache-2.0 视觉快照内联器**：
+3. **自研 ~300–600 行 MIT 视觉快照内联器**：
    - 克隆已水合 DOM（同步 `<input>`/`<textarea>`/`<select>` 运行期值），合并 `document.styleSheets` 与 `document.adoptedStyleSheets`（防止 Emotion / styled-components 空 `<style>` 丢样式），将 Open/Closed Shadow Root 序列化为 Declarative Shadow DOM 或扁平子树；剥离全部 `<script>`、`on*`、`<base>`、`<meta http-equiv="refresh">` 与不可达远程 `<iframe>`；将图片重写为占位符由 SW 替换为 `blink-blob://<sha256>`，送入 `packages/blink_sanitizer`（`SanitizeProfile.webSnapshot`）做最终权威净化并注入离线 CSP。
 
 ### 4.3 `blink clip ingest-native` 四步分块二进制协议
@@ -418,7 +418,7 @@ Native Messaging 采用 Chrome / Edge / Brave / Firefox 通用标准二进制管
 | 阶段 | 核心交付模块与工程任务 | 关联验收与用户价值 |
 | --- | --- | --- |
 | **Phase 1（M5 核心）** | ① `packages/blink_core` Schema v3 迁移（`raw_source_blobs`、`raw_sources` 捕获元数据、`v_normal_chapters`）；② 补齐 `SqliteBlobStore.gcUnreferencedBlobs()` 与 `SyncEngine`（`normalReferenced` `#private` 过滤、`raw_sources` 升级合并、`raw_source_chapters` 同步）；③ `packages/blink_sanitizer` 新增 `SanitizeProfile.webSnapshot` 与离线 CSP；④ `mirror_exporter.dart` 导出 `mirror/markdown/sources/articles/` 与 `0700 private/`；⑤ 纯 Dart 防 SSRF HTTP + CJK Readability（含微信 `data-src`/防盗链图本地化与 `xhslink.(com\|cn)`/`b23.tv` 清洗）；⑥ Android 零插件透明 Kotlin `ShareReceiverActivity`（`ACTION_SEND`/`ACTION_PROCESS_TEXT`/`EXTRA_STREAM`）+ `share_inbox/` 队列；⑦ `flutter_inappwebview 6.1.5` **交互式内置浏览器“一次登录 + 一键保存”** + 前台受控 `HeadlessInAppWebView`（附 SSRF/Scheme 拦截与 `SPK-WC-02`） | 对齐 `AC-06`；Android 与全端即刻拥有 Pocket 零切屏秒存 + 公开/公众号/登录墙页面高成功率离线保存图文 |
-| **Phase 2（M6 协同）** | ① 完成 `SPK-WC-01` 并新建共享 MV3 扩展包 `packages/blink_clipper_web`（`defuddle` MIT + `@mozilla/readability` Apache-2.0 + 自研 Apache-2.0 快照内联器 + SW 防盗链 DNR `Referer` 抓图 + SHA-256 去重）；② `packages/blink_cli` 新增 `blink clip ingest-native`（四步分块协议，复用 `ipc.json` 在线刷新与冷 WAL 落盘）及 `blink extension install\|uninstall`；③ 集成进 `apps/blink_client/windows/packaging/blink.nsi` 自动注册与卸载 Windows HKCU 双通道 Native Messaging 主机（`io.github.chialecode.blink` / `blink_dev`）；④ 打通“手机待补全链接 → 电脑插件一键补抓 → 自动回传手机离线阅读”闭环 | 电脑端 Chrome/Edge/Firefox 拥有实时 DOM、登录态与离线视觉快照剪藏能力，且零额外常驻同步助手进程 |
+| **Phase 2（M6 协同）** | ① 完成 `SPK-WC-01` 并新建共享 MV3 扩展包 `packages/blink_clipper_web`（`defuddle` MIT + `@mozilla/readability` Apache-2.0 + 自研 MIT 快照内联器 + SW 防盗链 DNR `Referer` 抓图 + SHA-256 去重）；② `packages/blink_cli` 新增 `blink clip ingest-native`（四步分块协议，复用 `ipc.json` 在线刷新与冷 WAL 落盘）及 `blink extension install\|uninstall`；③ 集成进 `apps/blink_client/windows/packaging/blink.nsi` 自动注册与卸载 Windows HKCU 双通道 Native Messaging 主机（`io.github.chialecode.blink` / `blink_dev`）；④ 打通“手机待补全链接 → 电脑插件一键补抓 → 自动回传手机离线阅读”闭环 | 电脑端 Chrome/Edge/Firefox 拥有实时 DOM、登录态与离线视觉快照剪藏能力，且零额外常驻同步助手进程 |
 | **Phase 3（M7 苹果生态与进阶）** | ① 完成 `SPK-WC-04` 并交付原生 **iOS Swift Share Extension**（App Group `share_inbox/`、`NSExtensionJavaScriptPreprocessingFile`、`.webarchive`）；② 将同一套 `packages/blink_clipper_web` TS 核心打包为 **iOS & macOS Safari Web Extension（`.appex`）**；③ Surface 2 离线网页原貌快照查看器（基于 `SanitizeProfile.webSnapshot`）；④ 可选进阶：Linux Flatpak/Snap 独立回环 HTTP 兜底（`SPK-WC-03`）与 Firefox/Edge Android 扩展 `navigator.share({files})` 联动 | iOS/macOS Safari 获得与桌面端同级的免切屏登录态抓取，达成完整五端离线剪藏闭环 |
 
 ### 6.4 核查信息来源

@@ -62,7 +62,8 @@ blink/
 ├── REVIEW.md                          # 审查顺序、严重度与结论写法
 ├── SECURITY.md                        # 私密漏洞报告、#private 四层边界与密钥轮换规程
 ├── CHANGELOG.md                       # 正式版发布变更记录（v0.1.1 起）
-├── LICENSE                            # Apache-2.0 许可证正本
+├── LICENSE                            # MIT 许可证正本
+├── THIRD-PARTY-NOTICES.txt            # 第三方依赖许可与归属声明（含 Apache-2.0 完整文本等）
 ├── .flutter-version                   # 固定 Flutter 稳定版本（3.50.0，已实现）
 ├── pubspec.yaml                       # Dart Workspace 根配置与锁文件 pubspec.lock（已实现）
 ├── docs/                              # 二代精简文档体系（需求、决定、界面、设计、研究、交付、规则）

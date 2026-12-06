@@ -43,12 +43,12 @@
 | `dart format --output=none --set-exit-if-changed .` | 全纯 Dart / Flutter 工作区（`apps/blink_client` 及后续 `packages/*`）统一代码格式校验 | **已实现** |
 | `flutter analyze --fatal-infos` 与 `dart analyze --fatal-infos` | 静态分析与类型安全校验（零警告零 info；由 `check.py` 自动发现 `packages/*` 并与 `apps/blink_client` 统一编排） | **已实现** |
 | `flutter test` 与 `dart test` | 纯 Dart 共享包（`packages/*`）单元测试、对抗安全测试与 Flutter 桌面外壳、生命周期与原生通道单元/组件测试 | **已实现** |
-| `dart build cli -t packages/blink_cli/bin/blink.dart -o dist/blink-cli/` | 构建包含原生 `libsqlite3` Build Hooks 的统一自包含 CLI / MCP / 无头同步捆绑目录包（**禁用旧命令 `dart compile exe`**） | **已实现（M4 无头同步）** |
+| `dart build cli -t packages/blink_cli/bin/blink.dart -o dist/blink-cli/` | 构建包含原生 `libsqlite3` Build Hooks 的统一自包含 CLI / MCP / 无头同步捆绑目录包（**禁用旧命令 `dart compile exe`**；对外分发须随附 `LICENSE` 与 `THIRD-PARTY-NOTICES.txt`，见 [DEC-039](../decisions.md#dec-039)） | **已实现（M4 无头同步）** |
 | `python scripts/check.py --quick` | 日常快速门禁（预算 ≤ 5～10 分钟，10 项）：`check_docs.py`、`git diff --check`、`.flutter-version` 核对、`scripts/test_*.py` 全量 Python 单测、`INV-02` 单向依赖检查、`dart format`、`packages/*` `dart analyze --fatal-infos` 与 `dart test`、`flutter analyze --fatal-infos` 与 `flutter test`；另支持 `--ci`（Linux CI 子集）、`--install-linux-flutter <dir>` 与 `--install-windows-flutter <dir>`（均按 `scripts/flutter-checksums.json` 先验 SHA-256 再安全解压） | **已实现** |
 | `python scripts/check.py` | 完整阶段门禁（14 项）：在 `--quick` 之上追加 `deps.py --audit`，并在 Windows 上执行 `package.py --channel blink-dev`、`--channel blink --version 0.1.0` 与 `--rehearsal`（非 Windows 对应打包项记 `not-run`） | **已实现** |
 | `python scripts/deps.py [--audit]` | [7 天冷却期依赖盘点与 OSV 漏洞审计](workflow.md#dependency-inventory)：核对 pub.dev 直接依赖冷却期、`pubspec.lock` 全量托管包 OSV 漏洞（例外表 `scripts/deps-exceptions.json`）、`.flutter-version` 与官方 Windows/Linux 校验和、`.github/workflows/*.yml` Action SHA 与白名单策略，结果原子写 `artifacts/audit/deps.json`；断网记 `not-run` 并以非零退出 | **已实现** |
 | `python scripts/package.py [--channel blink-dev\|blink] [--version <ver>] [--install] [--rehearsal]` | 构建 Windows 桌面客户端并用 NSIS `3.13` 产出按用户安装包（`dist/<通道>/`，附 `SHA256SUMS.txt` 与 `build-info.json`，单份留新原子替换）；`--install` 按 [§2.2](#dev-install) 静默安装或更新本机 `blink-dev`（首次也自动安装）并写 `artifacts/package/install-dev.json`；`--rehearsal` 以测试身份 `blink-dev-test` 在临时目录执行安装/运行中升级/退出/卸载与宿主快照比对并写 `artifacts/package/rehearsal.json` | **已实现** |
-| `python scripts/package.py --cli` | 单独产出跨平台无头 `dist/blink-cli/` 捆绑包（随 CLI/同步阶段落地） | 待实现（M4/M7） |
+| `python scripts/package.py --cli` | 单独产出跨平台无头 `dist/blink-cli/` 捆绑包（落地时须调用 `stage_license_files()` 随附 `LICENSE` 与 `THIRD-PARTY-NOTICES.txt`，见 [DEC-039](../decisions.md#dec-039)） | 待实现（M4/M7） |
 
 <a id="channels"></a>
 ### 2.1 全小写 `blink` / `blink-dev` 双通道路径隔离
