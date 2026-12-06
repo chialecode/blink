@@ -538,11 +538,14 @@ class ReferenceNameTests(FixtureCase):
             f"《{spaces}nomatch",
             f"github.com/{'a' * 50_000}nomatch",
         )
-        t0 = time.perf_counter()
+        # Measure process CPU time rather than wall-clock time so parallel CI
+        # jobs on shared 4-core runners do not cause scheduler-wait flakes while
+        # still catching super-linear / catastrophic backtracking reliably.
+        t0 = time.process_time()
         for payload in payloads:
             self.assertIsNone(pat.search(payload))
-        elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 1.0, f"expected linear-time regex scan, took {elapsed:.3f}s")
+        elapsed = time.process_time() - t0
+        self.assertLess(elapsed, 1.0, f"expected linear-time regex scan, took {elapsed:.3f}s CPU")
 
 
 class CliTests(FixtureCase):

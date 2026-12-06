@@ -523,7 +523,8 @@ def check_python_tests_step(
         return test_file, runner([sys.executable, "-B", str(test_file)], root, env)
 
     if len(test_files) > 1:
-        with ThreadPoolExecutor(max_workers=min(len(test_files), 6)) as pool:
+        max_workers = min(len(test_files), max(2, min((os.cpu_count() or 4) // 2, 4)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
             suite_results = list(pool.map(_run_one, test_files))
     else:
         suite_results = [_run_one(test_files[0])]
@@ -734,7 +735,8 @@ def check_dart_packages_analyze_step(
         return pkg_dir, runner([dart, "analyze", "--fatal-infos"], pkg_dir, env)
 
     if len(packages) > 1:
-        with ThreadPoolExecutor(max_workers=min(len(packages), 4)) as pool:
+        max_workers = min(len(packages), max(2, min((os.cpu_count() or 4) // 2, 4)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
             pkg_results = list(pool.map(_analyze_pkg, packages))
     else:
         pkg_results = [_analyze_pkg(packages[0])]
@@ -968,7 +970,8 @@ def run_gate(
         ),
     }
     phase1_results: dict[str, StepResult] = {}
-    with ThreadPoolExecutor(max_workers=min(len(phase1_tasks), 6)) as pool:
+    phase1_workers = min(len(phase1_tasks), max(2, min(os.cpu_count() or 4, 6)))
+    with ThreadPoolExecutor(max_workers=phase1_workers) as pool:
         futures = {name: pool.submit(fn) for name, fn in phase1_tasks.items()}
         for name, fut in futures.items():
             phase1_results[name] = fut.result()
