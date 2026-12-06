@@ -308,6 +308,15 @@ void main() {
         );
         expect(dataRootText.style?.fontFamily, BlinkTypography.monoFontFamily);
         expect(find.text('应用配置目录'), findsOneWidget);
+        expect(find.byKey(const Key('about_license')), findsOneWidget);
+        expect(
+          find.text('MIT License · Copyright (c) 2026 ChialeCode'),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('about_open_licenses_button')),
+          findsOneWidget,
+        );
       },
     );
 

@@ -2135,6 +2135,28 @@ class _AboutSection extends StatelessWidget {
             valueStyle: BlinkTypography.monoValue(tokens),
             labelWidth: labelWidth,
           ),
+          _InfoRow(
+            label: '开源许可',
+            value: 'MIT License · Copyright (c) 2026 ChialeCode',
+            valueKey: const Key('about_license'),
+            valueStyle: BlinkTypography.metaValue(tokens),
+            labelWidth: labelWidth,
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            key: const Key('about_open_licenses_button'),
+            onPressed: () {
+              showLicensePage(
+                context: context,
+                applicationName: buildInfo.productName,
+                applicationVersion: buildInfo.version,
+                applicationLegalese:
+                    'Copyright (c) 2026 ChialeCode · MIT License',
+              );
+            },
+            icon: const Icon(Icons.description_outlined, size: 16),
+            label: const Text('查看第三方开源许可'),
+          ),
         ],
       ),
     );

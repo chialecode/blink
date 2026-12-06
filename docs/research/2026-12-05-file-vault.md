@@ -95,7 +95,7 @@ M5 全部五项预研合计仅新增 **4 个直接依赖**（全部为宽松开�
 | **`directory_monitor`**（[pub.dev](https://pub.dev/packages/directory_monitor)） | `1.0.1`（`2025-07-10`，满冷却） | 源仓库 GitHub 返回 404（维护 `unknown`，1 like）；OSV：0 | BSD-3-Clause / `ffi`、`path`、`package_config` | 面向 CLI，拉入不必要依赖 | 上游失联不可审计 | **拒绝** |
 | **`watch_recursively`**（[pub.dev](https://pub.dev/packages/watch_recursively)） | `0.9.3`（`2020-05-02`） | 停维 6 年+，不兼容 Dart 3；OSV：0 | **`license:unknown`** | 不兼容 Dart 3 | 无法集成 | **拒绝** |
 | **`dispatch_source_watcher`**（[pub.dev](https://pub.dev/packages/dispatch_source_watcher)） | `0.2.1`（`2022-07-20`） | 4 年未更新；OSV：0 | MIT | 仅 iOS Flutter 插件（违反 `INV-02`） | 原生维护债 | **拒绝** |
-| **自研三端原生 FFI（Win/macOS/Linux）** | 仓内自研 | 随仓维护 | Apache-2.0 | 理论上可调大本地缓冲或读溢出位，但 Windows SMB 仍死锁 64 KiB | **极高**：三端 C/ObjC/FFI Build Hooks | **暂不引入（过度设计）**：纯 Dart 独立 Isolate + 补扫对账已 100% 闭合；仅 `apps/blink_client` 复用既有 `win32 6.4.0` 调 `GetDriveTypeW` 探测网络盘 |
+| **自研三端原生 FFI（Win/macOS/Linux）** | 仓内自研 | 随仓维护 | MIT | 理论上可调大本地缓冲或读溢出位，但 Windows SMB 仍死锁 64 KiB | **极高**：三端 C/ObjC/FFI Build Hooks | **暂不引入（过度设计）**：纯 Dart 独立 Isolate + 补扫对账已 100% 闭合；仅 `apps/blink_client` 复用既有 `win32 6.4.0` 调 `GetDriveTypeW` 探测网络盘 |
 
 ### 2.3 本机 Windows 实测原型证据
 

@@ -37,6 +37,7 @@ NSI_PATH = CLIENT_DIR / "windows" / "packaging" / "blink.nsi"
 RESOURCES_DIR = CLIENT_DIR / "windows" / "runner" / "resources"
 DIST_ROOT = REPO_ROOT / "dist"
 ARTIFACTS_PACKAGE_DIR = REPO_ROOT / "artifacts" / "package"
+REQUIRED_LICENSE_FILES = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
 
 # The pinned NSIS build (DEC-029). package.py fetches this exact archive once into
 # the ignored .tools/ folder and checks its SHA-256 before using it; blink.nsi also
@@ -1299,6 +1300,26 @@ def _locate_windows_release_dir(client_dir: Path, exe_name: str = "blink_client.
     raise PackageError("Windows release executable not found after flutter build")
 
 
+def stage_license_files(repo_root: Path, staged_app_dir: Path) -> list[Path]:
+    """Copy root LICENSE and THIRD-PARTY-NOTICES.txt into a staged distribution directory.
+
+    Used by `build_windows_package()` and required for future `--cli`
+    (`dart build cli` -> `dist/blink-cli/`) packaging (DEC-039): pure-Dart CLI
+    bundles compile in Apache-2.0 dependencies (`cryptography`, `shelf_router`,
+    `http_methods`, `clock`) without Flutter's `NOTICES.Z` and must ship both
+    files alongside the executable.
+    """
+    staged: list[Path] = []
+    for filename in REQUIRED_LICENSE_FILES:
+        src = repo_root / filename
+        if not src.is_file() or src.stat().st_size == 0:
+            raise PackageError(f"Required license file missing or empty: {src}")
+        dst = staged_app_dir / filename
+        shutil.copy2(src, dst)
+        staged.append(dst)
+    return staged
+
+
 def compile_nsis_installer(
     makensis_exe: Path,
     nsi_path: Path,
@@ -1420,6 +1441,7 @@ def build_windows_package(
         staged_out_dir.mkdir(parents=True, exist_ok=True)
 
         shutil.copytree(release_dir, staged_app_dir)
+        stage_license_files(repo_root, staged_app_dir)
         original_exe = staged_app_dir / "blink_client.exe"
         renamed_exe = staged_app_dir / spec.exe_name
         if original_exe.is_file() and original_exe != renamed_exe:
@@ -2558,6 +2580,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Build BLINK Windows installers, auto-install blink-dev, or run isolated rehearsal."
     )
+    # NOTE (DEC-039): `--cli` (`dart build cli` -> `dist/blink-cli/`) is planned
+    # for M7/M8 and not yet implemented here; when added, its staging path MUST
+    # call `stage_license_files()` to ship `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
     parser.add_argument(
         "--channel",
         choices=("blink-dev", "blink"),
