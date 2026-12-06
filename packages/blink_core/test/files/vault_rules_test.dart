@@ -179,6 +179,7 @@ void main() {
         'bad\x00path',
         '.blink-rules.json',
         '.blink-private',
+        'Diary/.blink-private',
         'vault.json',
         '.blink',
         '.blink/db',
@@ -959,6 +960,310 @@ void main() {
         (t) => t.title == 'Archived task',
       );
       expect(restoredTask.focusDate, '2026-12-10');
+    });
+  });
+
+  group('Round 1 review regressions (P1 #1, P1 #2, P1 #3)', () {
+    test('P1 #3: non-string kind in ignore_rules / workspace_meta_docs falls back cleanly without TypeError', () async {
+      final vault = await createTestVault('malformed_kind_fallback');
+      addTearDown(vault.close);
+
+      for (final rawJson in const <String>[
+        '{"schema_version": 1, "ignore_rules": [{"kind": 123, "pattern": "scripts"}]}',
+        '{"schema_version": 1, "ignore_rules": [{"kind": true, "pattern": "scripts"}]}',
+        '{"schema_version": 1, "workspace_meta_docs": [{"kind": 42, "pattern": "AGENTS.md"}]}',
+        '{"schema_version": 1, "workspace_meta_docs": [{"kind": ["file_name"], "pattern": "AGENTS.md"}]}',
+      ]) {
+        final parsed = VaultRulesStore.parseJsonString(rawJson);
+        expect(parsed.hasError, isTrue);
+        expect(parsed.diagnosticCode, FileVaultDiagnosticCodes.rulesInvalid);
+        expect(parsed.config, VaultRulesConfig.defaults());
+
+        vault.layout.rulesFile.writeAsStringSync(rawJson);
+        await vault.reloadRulesFromDisk();
+        expect(vault.rulesLoadError, isNotNull);
+        expect(vault.layout.rulesFile.readAsStringSync(), rawJson);
+        expect(vault.rules, VaultRulesConfig.defaults());
+      }
+    });
+
+    test('P1 #1a: sticky-private files retain file_id and PrivacyLevel.private across ignore -> un-ignore and rebuildDerivedIndex', () async {
+      final vault = await createTestVault('sticky_privacy_ignore_roundtrip');
+      addTearDown(vault.close);
+
+      // 1. Markdown file whose `#private` tag is later removed externally -> sticky private.
+      writeDiskFile(
+        vault,
+        'notes/sticky.md',
+        '# Sticky Secret\n\n#private\n\nSTICKY_TOKEN_P1',
+      );
+      // 2. Non-markdown file locked sticky-private without `#private` or `.blink-private`.
+      writeDiskFile(vault, 'notes/locked.txt', 'LOCKED_TXT_P1');
+      await vault.scanAndDerive();
+
+      final stickyBefore = vault.index.activeByOsRelPath('notes/sticky.md')!;
+      final lockedBefore = vault.index.activeByOsRelPath('notes/locked.txt')!;
+      expect(
+        vault.privacy.getPrivacy(stickyBefore.fileId).privacyLevel,
+        PrivacyLevel.private,
+      );
+      vault.privacy.keepStickyPrivate(lockedBefore.fileId);
+      expect(
+        vault.privacy.getPrivacy(lockedBefore.fileId).privacyLevel,
+        PrivacyLevel.private,
+      );
+
+      // External edit removes `#private` from sticky.md -> stays sticky private (`INV-03`).
+      writeDiskFile(
+        vault,
+        'notes/sticky.md',
+        '# Sticky Secret\n\nSTICKY_TOKEN_P1',
+      );
+      await vault.scanAndDerive();
+      expect(
+        vault.privacy.getPrivacy(stickyBefore.fileId).privacyLevel,
+        PrivacyLevel.private,
+      );
+      expect(
+        vault.privacy.getPrivacy(stickyBefore.fileId).source,
+        FilePrivacySource.sticky,
+      );
+
+      // Temporarily ignore `notes/`.
+      await vault.saveRules(
+        vault.rules.copyWith(
+          ignoreRules: <VaultIgnoreRule>[
+            VaultIgnoreRule.create(
+              id: 'tmp-ign-notes',
+              kind: VaultIgnoreRuleKind.pathPrefix,
+              pattern: 'notes',
+            ),
+          ],
+        ),
+      );
+      expect(vault.index.activeByOsRelPath('notes/sticky.md'), isNull);
+      expect(vault.index.activeByOsRelPath('notes/locked.txt'), isNull);
+      expect(vault.layout.fileOf('notes/sticky.md').existsSync(), isTrue);
+      expect(vault.layout.fileOf('notes/locked.txt').existsSync(), isTrue);
+
+      // Index rebuild while ignored must NOT wipe retained `ignored_file_identities`.
+      await vault.rebuildDerivedIndex();
+
+      // Remove ignore rule -> both files re-enter with original file_ids & sticky privacy intact!
+      await vault.saveRules(
+        vault.rules.copyWith(ignoreRules: const <VaultIgnoreRule>[]),
+      );
+
+      final stickyAfter = vault.index.activeByOsRelPath('notes/sticky.md')!;
+      final lockedAfter = vault.index.activeByOsRelPath('notes/locked.txt')!;
+      expect(stickyAfter.fileId, stickyBefore.fileId);
+      expect(lockedAfter.fileId, lockedBefore.fileId);
+      expect(
+        vault.privacy.getPrivacy(stickyAfter.fileId).privacyLevel,
+        PrivacyLevel.private,
+      );
+      expect(
+        vault.privacy.getPrivacy(lockedAfter.fileId).privacyLevel,
+        PrivacyLevel.private,
+      );
+
+      // Never leaked via normal_only search or external AI (`INV-03`).
+      expect(
+        await vault.search.search(
+          'STICKY_TOKEN_P1',
+          scope: PrivacyScope.normalOnly,
+        ),
+        isEmpty,
+      );
+      expect(
+        await vault.search.search(
+          'LOCKED_TXT_P1',
+          scope: PrivacyScope.normalOnly,
+        ),
+        isEmpty,
+      );
+      expect(
+        await vault.search.search(
+          'STICKY_TOKEN_P1',
+          scope: PrivacyScope.localWithPrivate,
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('P1 #1b: synced file ignored then un-ignored on A preserves file_id and produces zero (2) duplicate on B', () async {
+      final vaultA = await createTestVault('sync_reignore_a');
+      final vaultB = await createTestVault('sync_reignore_b');
+      addTearDown(vaultA.close);
+      addTearDown(vaultB.close);
+
+      final engineA = FileSyncEngine(vault: vaultA);
+      final engineB = FileSyncEngine(vault: vaultB);
+      addTearDown(engineA.dispose);
+      addTearDown(engineB.dispose);
+
+      final serverB = FileDirectShelfServer(engine: engineB);
+      await serverB.start(host: '127.0.0.1', port: 0);
+      addTearDown(serverB.stop);
+
+      final unauthA = DirectShelfTransport.forFileSync(
+        baseUri: serverB.baseUri,
+        expectedChannel: BlinkChannel.blinkDev,
+        transportId: 'direct:reignore_b',
+      );
+      addTearDown(unauthA.close);
+      final pair = serverB.createPairingCode();
+      final paired = await unauthA.pair(
+        pairingCode: pair.code,
+        deviceId: vaultA.deviceId,
+        deviceName: vaultA.deviceName,
+      );
+      final transport = unauthA.withDeviceToken(paired.deviceToken);
+      addTearDown(transport.close);
+
+      writeDiskFile(vaultA, 'notes/shared.md', '# Shared v1\n');
+      await vaultA.scanAndDerive();
+      final originalId = vaultA.index
+          .activeByOsRelPath('notes/shared.md')!
+          .fileId;
+      await engineA.syncWithTransport(transport);
+      expect(
+        vaultB.index.activeByOsRelPath('notes/shared.md')!.fileId,
+        originalId,
+      );
+
+      // Ignore `notes/shared.md` on A, sync, then un-ignore and sync again.
+      await vaultA.saveRules(
+        vaultA.rules.copyWith(
+          ignoreRules: <VaultIgnoreRule>[
+            VaultIgnoreRule.create(
+              id: 'tmp-ign-shared',
+              kind: VaultIgnoreRuleKind.pathPrefix,
+              pattern: 'notes/shared.md',
+            ),
+          ],
+        ),
+      );
+      await engineA.syncWithTransport(transport);
+      expect(vaultB.layout.fileOf('notes/shared.md').existsSync(), isTrue);
+
+      await vaultA.saveRules(
+        vaultA.rules.copyWith(ignoreRules: const <VaultIgnoreRule>[]),
+      );
+      final restoredId = vaultA.index
+          .activeByOsRelPath('notes/shared.md')!
+          .fileId;
+      expect(restoredId, originalId);
+
+      await engineA.syncWithTransport(transport);
+      expect(vaultB.layout.fileOf('notes/shared.md').existsSync(), isTrue);
+      expect(vaultB.layout.fileOf('notes/shared (2).md').existsSync(), isFalse);
+      expect(
+        vaultB.index
+            .activeUnder('notes')
+            .where((r) => r.relPath.startsWith('notes/shared')),
+        hasLength(1),
+      );
+    });
+
+    test('P1 #2: 3-peer sync (A->B->C) with oversized skip on B and newly-ignored binary on B never fails with missing blob on C', () async {
+      final vaultA = await createTestVault('three_peer_a');
+      final vaultB = await createTestVault('three_peer_b');
+      final vaultC = await createTestVault('three_peer_c');
+      addTearDown(vaultA.close);
+      addTearDown(vaultB.close);
+      addTearDown(vaultC.close);
+
+      final engineA = FileSyncEngine(vault: vaultA);
+      final engineB = FileSyncEngine(vault: vaultB);
+      final engineC = FileSyncEngine(vault: vaultC);
+      addTearDown(engineA.dispose);
+      addTearDown(engineB.dispose);
+      addTearDown(engineC.dispose);
+
+      // Helper to pair client -> server over loopback.
+      Future<DirectShelfTransport> connectTo(
+        FileDirectShelfServer server,
+        FileVault clientVault,
+        String transportId,
+      ) async {
+        final unauth = DirectShelfTransport.forFileSync(
+          baseUri: server.baseUri,
+          expectedChannel: BlinkChannel.blinkDev,
+          transportId: transportId,
+        );
+        addTearDown(unauth.close);
+        final code = server.createPairingCode();
+        final paired = await unauth.pair(
+          pairingCode: code.code,
+          deviceId: clientVault.deviceId,
+          deviceName: clientVault.deviceName,
+        );
+        final authed = unauth.withDeviceToken(paired.deviceToken);
+        addTearDown(authed.close);
+        return authed;
+      }
+
+      final serverA = FileDirectShelfServer(engine: engineA);
+      await serverA.start(host: '127.0.0.1', port: 0);
+      addTearDown(serverA.stop);
+
+      final serverB = FileDirectShelfServer(engine: engineB);
+      await serverB.start(host: '127.0.0.1', port: 0);
+      addTearDown(serverB.stop);
+
+      // Part (a): A (100 KiB cap) has small note + 2 KiB binary + 400 B `.iso` binary.
+      await vaultA.saveRules(
+        vaultA.rules.copyWith(syncMaxFileSizeBytes: 100 * 1024),
+      );
+      writeDiskFile(vaultA, 'notes/ok.md', '# Hello C\n');
+      writeDiskBytes(
+        vaultA,
+        'assets/big.bin',
+        Uint8List.fromList(List<int>.filled(2048, 0x33)),
+      );
+      writeDiskBytes(
+        vaultA,
+        'assets/archive.iso',
+        Uint8List.fromList(List<int>.filled(400, 0x44)),
+      );
+      await vaultA.scanAndDerive();
+      await engineA.captureLocalChanges();
+
+      // B lowers its cap to 512 B (newer than A's rules) and pulls from A:
+      // B gets `notes/ok.md` & `assets/archive.iso` (400 B), skips `assets/big.bin` (2048 B).
+      await vaultB.saveRules(vaultB.rules.copyWith(syncMaxFileSizeBytes: 512));
+      final bFromA = await connectTo(serverA, vaultB, 'direct:a_for_b');
+      await engineB.syncWithTransport(bFromA);
+      expect(vaultB.layout.fileOf('notes/ok.md').existsSync(), isTrue);
+      expect(vaultB.layout.fileOf('assets/archive.iso').existsSync(), isTrue);
+      expect(vaultB.layout.fileOf('assets/big.bin').existsSync(), isFalse);
+
+      // Part (b): B now adds Layer 1 ignore rule `.iso` (pruning `assets/archive.iso`
+      // from B's `vault_files`, so B no longer serves its blob) AND raises cap to 100 KiB.
+      await vaultB.saveRules(
+        vaultB.rules.copyWith(
+          syncMaxFileSizeBytes: 100 * 1024,
+          ignoreRules: <VaultIgnoreRule>[
+            VaultIgnoreRule.create(
+              id: 'ign-iso',
+              kind: VaultIgnoreRuleKind.extension,
+              pattern: 'iso',
+            ),
+          ],
+        ),
+      );
+      await engineB.captureLocalChanges();
+
+      // Fresh peer C (100 KiB cap) pulls everything from B from seq 0:
+      // MUST succeed with zero `Required file content blob ... is missing` error!
+      final cFromB = await connectTo(serverB, vaultC, 'direct:b_for_c');
+      await engineC.syncWithTransport(cFromB);
+
+      expect(vaultC.layout.fileOf('notes/ok.md').existsSync(), isTrue);
+      expect(vaultC.layout.fileOf('assets/big.bin').existsSync(), isFalse);
+      expect(vaultC.layout.fileOf('assets/archive.iso').existsSync(), isFalse);
+      expect(vaultC.rules.ignoreRules.any((r) => r.pattern == 'iso'), isTrue);
     });
   });
 }

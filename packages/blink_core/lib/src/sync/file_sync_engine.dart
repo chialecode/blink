@@ -1953,10 +1953,24 @@ final class FileSyncEngine implements SyncStateStore {
     var nextCursor = sinceSeq;
     for (final row in slice) {
       final op = _oplogRowToEnvelope(row);
-      ops.add(op);
       if (op.seqId != null && op.seqId! > nextCursor) {
         nextCursor = op.seqId!;
       }
+      // Never serve ops for currently ignored paths, or oversized `file.put`
+      // ops whose content blob this peer does not hold locally (`INV-11`).
+      // `nextCursor` still advances so peer pull pagination always converges.
+      if (_isOpIgnoredForSync(op)) {
+        continue;
+      }
+      if (_oversizedRemotePutInfo(op) != null) {
+        final sha = op.payload['sha256'] as String?;
+        if (sha == null ||
+            !isLowerHexSha256(sha) ||
+            (await resolveContentFile(sha)) == null) {
+          continue;
+        }
+      }
+      ops.add(op);
     }
     return PullOpsResult(ops: ops, nextCursorSeq: nextCursor, hasMore: hasMore);
   }
@@ -2025,6 +2039,7 @@ final class FileSyncEngine implements SyncStateStore {
     }
 
     var acceptedCount = 0;
+    var recordedInOplogCount = 0;
     var conflictsCreated = 0;
     var placeholdersCreated = 0;
     var noticesCreated = 0;
@@ -2045,10 +2060,14 @@ final class FileSyncEngine implements SyncStateStore {
         // cleanly retryable and never silently drop updates.
         _ApplyOpOutcome outcome = const _ApplyOpOutcome();
         var reloadRulesNow = false;
-        if (supersededIndices.contains(i)) {
-          await _recordIntermediateHistoryIfAvailable(op);
-        } else if (_isOpIgnoredForSync(op)) {
+        if (_isOpIgnoredForSync(op)) {
           outcome = const _ApplyOpOutcome(skippedIgnored: true);
+        } else if (supersededIndices.contains(i)) {
+          if (_oversizedRemotePutInfo(op) != null) {
+            outcome = const _ApplyOpOutcome(skippedOversized: true);
+          } else {
+            await _recordIntermediateHistoryIfAvailable(op);
+          }
         } else {
           final oversizedInfo = _oversizedRemotePutInfo(op);
           if (oversizedInfo != null) {
@@ -2077,10 +2096,17 @@ final class FileSyncEngine implements SyncStateStore {
           }
         }
 
-        final inserted = _recordRemoteOpInOplog(op);
-        if (!inserted) {
-          duplicateClientOpIds.add(op.clientOpId);
-          continue;
+        // Do NOT pollute `sync_oplog` with blobless skipped-oversized or
+        // skipped-ignored remote ops so downstream peers pulling from this
+        // device never receive unresolvable blob references (`INV-11`).
+        // Still acknowledge `clientOpId` so pushing peers can advance cursors.
+        if (!outcome.skippedIgnored && !outcome.skippedOversized) {
+          final inserted = _recordRemoteOpInOplog(op);
+          if (!inserted) {
+            duplicateClientOpIds.add(op.clientOpId);
+            continue;
+          }
+          recordedInOplogCount += 1;
         }
 
         _hlcClock.observe(op.hlcTs);
@@ -2105,6 +2131,8 @@ final class FileSyncEngine implements SyncStateStore {
     } finally {
       if (acceptedCount > 0) {
         markFormat2SyncOccurred();
+      }
+      if (recordedInOplogCount > 0) {
         _broadcastSeq(getLatestSeqId());
       }
     }
@@ -5623,6 +5651,10 @@ final class FileSyncEngine implements SyncStateStore {
     if (matcher.config.ignoreRules.every((r) => !r.enabled)) {
       return false;
     }
+    if (op.entityType == FileSyncEntityTypes.vaultFile &&
+        vault.index.isFileIdIgnoredIdentity(op.entityId)) {
+      return true;
+    }
     switch (op.opType) {
       case FileSyncOpTypes.filePut:
       case FileSyncOpTypes.fileDelete:
@@ -5657,6 +5689,9 @@ final class FileSyncEngine implements SyncStateStore {
       default:
         final fileId = (op.payload['file_id'] as String?) ?? '';
         if (fileId.isNotEmpty) {
+          if (vault.index.isFileIdIgnoredIdentity(fileId)) {
+            return true;
+          }
           final rec = vault.index.byId(fileId);
           if (rec != null &&
               matcher.isIgnored(rec.relPath, isDirectory: false)) {

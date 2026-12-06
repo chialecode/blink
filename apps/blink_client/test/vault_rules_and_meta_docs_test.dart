@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_app.dart';
 import 'package:blink_client/app/blink_theme.dart';
+import 'package:blink_client/application/mobile_files_controller.dart';
 import 'package:blink_client/application/search_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/build_info.dart';
@@ -16,7 +17,9 @@ import 'package:blink_client/platform/file_picker.dart';
 import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/os_shell_launcher.dart';
 import 'package:blink_client/platform/paths.dart';
+import 'package:blink_client/ui/mobile_fullscreen_opener_page.dart';
 import 'package:blink_client/ui/search_modal.dart';
+import 'package:blink_client/ui/settings_page.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
 import 'package:blink_client/ui/workspace_meta_docs_panel.dart';
 
@@ -779,6 +782,297 @@ void main() {
 
         expect(find.byKey(const Key('read_only_scope_banner')), findsOneWidget);
         expect(find.textContaining('Archive/2025'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'P2 #4: .blink-rules.json stays hidden with showHiddenFiles=true and openFileByPath blocks rules/ignored files without polluting index or FTS',
+      (WidgetTester tester) async {
+        final fixture = await tester.runAsync(_RulesUiFixture.create);
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        await tester.runAsync(() async {
+          await fixture!.writeVaultText(
+            'scripts/build.py',
+            'IGNORED_BUILD_PROBE_96\n',
+          );
+          await fixture.writeVaultText('.hidden_note.md', '# Hidden Note\n');
+          await fixture.writeVaultText('notes/visible.md', '# Visible\n');
+          await fixture.vault.saveRules(
+            fixture.vault.rules.copyWith(
+              ignoreRules: <VaultIgnoreRule>[
+                VaultIgnoreRule.create(
+                  id: 'ign-scripts',
+                  kind: VaultIgnoreRuleKind.pathPrefix,
+                  pattern: 'scripts',
+                ),
+              ],
+            ),
+          );
+          fixture.lifecycle.updateFileFolderSettings(showHiddenFiles: true);
+          await fixture.rescanAndRefresh();
+        });
+
+        expect(fixture!.vault.layout.rulesFile.existsSync(), isTrue);
+
+        // Desktop explorer root children must include `.hidden_note.md` when
+        // showHiddenFiles=true, while NEVER exposing `.blink-rules.json` or `scripts`.
+        final desktopRootNames = fixture
+            .workspace
+            .fileWorkspace
+            .explorer
+            .visibleNodes
+            .map((n) => n.osRelPath)
+            .toList(growable: false);
+        expect(desktopRootNames, contains('.hidden_note.md'));
+        expect(
+          desktopRootNames,
+          isNot(contains(FileVaultLayout.rulesFileName)),
+        );
+        expect(desktopRootNames, isNot(contains('scripts')));
+
+        // Mobile files controller root items must likewise hide `.blink-rules.json` and `scripts`.
+        final mobileFiles = MobileFilesController(workspace: fixture.workspace);
+        addTearDown(mobileFiles.dispose);
+        final mobileRootPaths = mobileFiles.entries
+            .map((i) => i.osRelPath)
+            .toList(growable: false);
+        expect(mobileRootPaths, contains('.hidden_note.md'));
+        expect(mobileRootPaths, isNot(contains(FileVaultLayout.rulesFileName)));
+        expect(mobileRootPaths, isNot(contains('scripts')));
+
+        // openFileByPath must refuse `.blink-rules.json` and ignored paths BEFORE touching index/FTS!
+        final rulesTab = await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.openFileByPath(
+            FileVaultLayout.rulesFileName,
+          ),
+        );
+        expect(rulesTab, isNull);
+
+        final ignoredTab = await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.openFileByPath(
+            'scripts/build.py',
+          ),
+        );
+        expect(ignoredTab, isNull);
+        expect(
+          fixture.vault.index.activeByOsRelPath('scripts/build.py'),
+          isNull,
+        );
+        final searchHits = await tester.runAsync(
+          () => fixture.vault.search.search(
+            'IGNORED_BUILD_PROBE_96',
+            scope: PrivacyScope.localWithPrivate,
+            includeExcluded: true,
+          ),
+        );
+        expect(searchHits, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'P2 #5: Mobile (<600px) Sync "调整上限" switches detail route and meta-doc chip opens BlinkMobileFullscreenOpenerPage',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(360, 780);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(_RulesUiFixture.create);
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        await tester.runAsync(() async {
+          await fixture!.writeVaultText('AGENTS.md', '# Agent Rules\n');
+          await fixture.writeVaultBytes(
+            'assets/huge.bin',
+            List<int>.filled(4096, 0x42),
+          );
+          await fixture.vault.saveRules(
+            fixture.vault.rules.copyWith(syncMaxFileSizeBytes: 1024),
+          );
+          await fixture.rescanAndRefresh();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: BlinkTheme.day(),
+            home: Scaffold(
+              body: BlinkSettingsPage(
+                workspace: fixture!.workspace,
+                isMobile: true,
+                isMobilePlatform: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Drill into Sync mobile detail page and tap "调整上限".
+        await _scrollAndTap(
+          tester,
+          find.byKey(const Key('mobile_settings_sync')),
+        );
+        expect(
+          find.byKey(const Key('sync_oversized_files_notice')),
+          findsOneWidget,
+        );
+
+        await _scrollAndTap(
+          tester,
+          find.byKey(const Key('sync_oversized_adjust_limit_button')),
+        );
+        // Route must have switched cleanly to Files & Folders detail view!
+        expect(
+          find.byKey(const Key('settings_vault_rules_section')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('sync_settings_section')), findsNothing);
+
+        // 2. Tap AGENTS.md quick-open chip -> pushes BlinkMobileFullscreenOpenerPage.
+        final chipFinder = find.byKey(
+          const Key('settings_open_meta_doc_AGENTS.md'),
+        );
+        await tester.ensureVisible(chipFinder);
+        await tester.pumpAndSettle();
+        await tester.tap(chipFinder);
+        await _drainIo(
+          tester,
+          until: () => find
+              .byType(BlinkMobileFullscreenOpenerPage)
+              .evaluate()
+              .isNotEmpty,
+        );
+        expect(find.byType(BlinkMobileFullscreenOpenerPage), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'P2 #6: Corrupt .blink-rules.json requires explicit confirmation before overwriting (INV-07)',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 900);
+        addTearDown(tester.view.reset);
+
+        final fixture = await tester.runAsync(
+          () => _RulesUiFixture.create(
+            initialDestination: BlinkNavDestination.settings,
+            initialSettingsCategory: SettingsCategory.filesAndFolders,
+          ),
+        );
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        const corruptContent = '{ invalid json rules file';
+        await tester.runAsync(() async {
+          fixture!.vault.layout.rulesFile.writeAsStringSync(corruptContent);
+          await fixture.vault.reloadRulesFromDisk();
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+        expect(fixture!.vault.rulesLoadError, isNotNull);
+
+        await tester.pumpWidget(
+          BlinkApp(
+            controller: fixture.lifecycle,
+            workspaceController: fixture.workspace,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const Key('vault_rules_load_error_banner')),
+          findsOneWidget,
+        );
+
+        // Tapping a preset chip MUST prompt before overwriting corrupt file.
+        await _scrollAndTap(
+          tester,
+          find.byKey(const Key('settings_sync_limit_preset_50')),
+        );
+        expect(
+          find.byKey(const Key('vault_rules_overwrite_confirm_dialog')),
+          findsOneWidget,
+        );
+
+        // Cancelling keeps the corrupt disk file 100% untouched!
+        await tester.tap(
+          find.byKey(const Key('vault_rules_overwrite_cancel_button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          fixture.vault.layout.rulesFile.readAsStringSync(),
+          corruptContent,
+        );
+        expect(fixture.vault.rulesLoadError, isNotNull);
+
+        // Confirming overwrites atomically with valid 50 MiB config and clears load error.
+        await _scrollAndTap(
+          tester,
+          find.byKey(const Key('settings_sync_limit_preset_50')),
+        );
+        expect(
+          find.byKey(const Key('vault_rules_overwrite_confirm_dialog')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const Key('vault_rules_overwrite_confirm_button')),
+        );
+        await _waitForRulesSave(tester, fixture, 1);
+
+        expect(fixture.vault.rulesLoadError, isNull);
+        expect(fixture.vault.rules.syncMaxFileSizeBytes, 50 * 1024 * 1024);
+        final decoded = jsonDecode(
+          fixture.vault.layout.rulesFile.readAsStringSync(),
+        ) as Map<String, Object?>;
+        expect(
+          (decoded['sync'] as Map<String, Object?>)['max_file_size_bytes'],
+          50 * 1024 * 1024,
+        );
+      },
+    );
+
+    testWidgets(
+      'Narrow viewports (760x560 desktop & 360x780 mobile) render rules section and all 3 editor dialogs with zero overflow',
+      (WidgetTester tester) async {
+        final fixture = await tester.runAsync(
+          () => _RulesUiFixture.create(
+            initialDestination: BlinkNavDestination.settings,
+            initialSettingsCategory: SettingsCategory.filesAndFolders,
+          ),
+        );
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        for (final size in const <Size>[Size(760, 560), Size(360, 780)]) {
+          tester.view.devicePixelRatio = 1.0;
+          tester.view.physicalSize = size;
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: BlinkTheme.day(),
+              home: Scaffold(
+                body: BlinkSettingsPage(
+                  workspace: fixture!.workspace,
+                  isMobile: false,
+                  isMobilePlatform: size.width < 600,
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          for (final entry in const <(String, String)>[
+            ('settings_add_ignore_rule_button', 'ignore_rule_editor_dialog'),
+            (
+              'settings_add_meta_doc_rule_button',
+              'meta_doc_rule_editor_dialog',
+            ),
+            ('settings_add_dir_scope_button', 'dir_scope_editor_dialog'),
+          ]) {
+            await _scrollAndTap(tester, find.byKey(Key(entry.$1)));
+            expect(find.byKey(Key(entry.$2)), findsOneWidget);
+            expect(tester.takeException(), isNull);
+            await tester.tap(find.text('取消'));
+            await tester.pumpAndSettle();
+          }
+        }
+        tester.view.reset();
       },
     );
   });

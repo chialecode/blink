@@ -634,6 +634,7 @@ class FileExplorerController extends ChangeNotifier {
       final name = pathBasename(entity.path);
       final childRel = normDir.isEmpty ? name : '$normDir/$name';
       if (FileVaultLayout.isReservedRootEntry(childRel) ||
+          FileVaultLayout.isRulesFilePath(childRel) ||
           FileVaultLayout.isBlinkTempName(name) ||
           name == FileVaultLayout.privateFolderMarker) {
         continue;

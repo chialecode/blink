@@ -866,6 +866,20 @@ class FileWorkspaceController extends ChangeNotifier {
       return null;
     }
     final norm = _normalizeRel(osRelPath);
+    if (norm.isEmpty ||
+        FileVaultLayout.isReservedRootEntry(norm) ||
+        FileVaultLayout.isRulesFilePath(norm) ||
+        FileVaultLayout.isPrivateMarkerPath(norm)) {
+      _emitBanner('系统控制文件（$norm）请在「设置 → 文件与文件夹」中管理。', isError: false);
+      return null;
+    }
+    if (active.rulesMatcher.isIgnored(norm, isDirectory: false)) {
+      _emitBanner(
+        '该文件命中工作区完全忽略规则（$norm），无法在 BLINK 内打开；如需访问请在设置中停用对应忽略规则。',
+        isError: false,
+      );
+      return null;
+    }
     var record = active.index.activeByOsRelPath(norm);
     if (record == null) {
       final diskFile = active.layout.fileOf(norm);

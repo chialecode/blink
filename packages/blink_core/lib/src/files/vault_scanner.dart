@@ -562,9 +562,7 @@ final class DefaultVaultScanner implements VaultScanner {
       }
       presentIds.add(row.fileId);
       if (oversized) {
-        if (row.byteSize == entry.size &&
-            row.mtimeMs == entry.mtimeMs &&
-            row.contentSha256 == null) {
+        if (row.byteSize == entry.size && row.mtimeMs == entry.mtimeMs) {
           pass.unchanged++;
           continue;
         }

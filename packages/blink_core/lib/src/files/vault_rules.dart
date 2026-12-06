@@ -139,6 +139,7 @@ final class VaultIgnoreRule {
         final key = rules.canonicalKey(normalized);
         if (key == FileVaultLayout.rulesFileName ||
             key == FileVaultLayout.privateFolderMarker ||
+            key.endsWith('/${FileVaultLayout.privateFolderMarker}') ||
             key == FileVaultLayout.vaultJsonFileName ||
             key == FileVaultLayout.internalDirName ||
             key.startsWith('${FileVaultLayout.internalDirName}/')) {
@@ -1062,7 +1063,11 @@ abstract final class VaultRulesStore {
           if (item is! Map<String, Object?>) {
             throw FormatException('ignore_rules[$i] 必须是对象');
           }
-          final kind = VaultIgnoreRuleKind.tryParse(item['kind'] as String?);
+          final rawKind = item['kind'];
+          if (rawKind is! String) {
+            throw FormatException('ignore_rules[$i].kind 必须是字符串');
+          }
+          final kind = VaultIgnoreRuleKind.tryParse(rawKind);
           if (kind == null) {
             throw FormatException('ignore_rules[$i].kind 无效');
           }
@@ -1108,9 +1113,11 @@ abstract final class VaultRulesStore {
           if (item is! Map<String, Object?>) {
             throw FormatException('workspace_meta_docs[$i] 必须是对象');
           }
-          final kind = WorkspaceMetaDocRuleKind.tryParse(
-            item['kind'] as String?,
-          );
+          final rawKind = item['kind'];
+          if (rawKind is! String) {
+            throw FormatException('workspace_meta_docs[$i].kind 必须是字符串');
+          }
+          final kind = WorkspaceMetaDocRuleKind.tryParse(rawKind);
           if (kind == null) {
             throw FormatException('workspace_meta_docs[$i].kind 无效');
           }

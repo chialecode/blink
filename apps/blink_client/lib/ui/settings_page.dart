@@ -349,22 +349,32 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
   bool get _isMobilePlatform =>
       widget.isMobilePlatform ?? (Platform.isAndroid || Platform.isIOS);
 
-  void _openMobileCategory(BuildContext context, SettingsCategory category) {
-    widget.workspace.selectSettingsCategory(category);
-    Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => _MobileSettingsDetailScaffold(
-          title: _categoryTitle(category),
-          child: _SettingsCategoryDetailBody(
-            workspace: widget.workspace,
-            category: category,
-            isMobilePlatform: _isMobilePlatform,
-            isCompactWidth: true,
-            vaultPathController: _vaultPathController,
-          ),
+  MaterialPageRoute<void> _buildMobileCategoryRoute(SettingsCategory category) {
+    return MaterialPageRoute<void>(
+      builder: (routeContext) => _MobileSettingsDetailScaffold(
+        title: _categoryTitle(category),
+        child: _SettingsCategoryDetailBody(
+          workspace: widget.workspace,
+          category: category,
+          isMobilePlatform: _isMobilePlatform,
+          isCompactWidth: true,
+          vaultPathController: _vaultPathController,
+          onOpenFilesAndFoldersSettings: () {
+            widget.workspace.selectSettingsCategory(
+              SettingsCategory.filesAndFolders,
+            );
+            Navigator.of(routeContext).pushReplacement<void, void>(
+              _buildMobileCategoryRoute(SettingsCategory.filesAndFolders),
+            );
+          },
         ),
       ),
     );
+  }
+
+  void _openMobileCategory(BuildContext context, SettingsCategory category) {
+    widget.workspace.selectSettingsCategory(category);
+    Navigator.of(context).push<void>(_buildMobileCategoryRoute(category));
   }
 
   void _openMobileFiles(BuildContext context) {
@@ -846,6 +856,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
     required this.isMobilePlatform,
     required this.isCompactWidth,
     required this.vaultPathController,
+    this.onOpenFilesAndFoldersSettings,
   });
 
   final BlinkWorkspaceController workspace;
@@ -853,6 +864,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
   final bool isMobilePlatform;
   final bool isCompactWidth;
   final TextEditingController vaultPathController;
+  final VoidCallback? onOpenFilesAndFoldersSettings;
 
   @override
   Widget build(BuildContext context) {
@@ -887,8 +899,11 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                   isMobilePlatform: isMobilePlatform,
                   compactPadding: isCompactWidth,
                   labelWidth: labelWidth,
-                  onOpenFilesAndFoldersSettings: () => workspace
-                      .selectSettingsCategory(SettingsCategory.filesAndFolders),
+                  onOpenFilesAndFoldersSettings:
+                      onOpenFilesAndFoldersSettings ??
+                      () => workspace.selectSettingsCategory(
+                        SettingsCategory.filesAndFolders,
+                      ),
                   onOpenConflicts: () {
                     showDialog<void>(
                       context: context,

@@ -684,6 +684,7 @@ class MobileFilesController extends ChangeNotifier {
             ? name
             : '$folderOsRelPath/$name';
         if (FileVaultLayout.isReservedRootEntry(childRel) ||
+            FileVaultLayout.isRulesFilePath(childRel) ||
             FileVaultLayout.isBlinkTempName(name) ||
             name == FileVaultLayout.privateFolderMarker) {
           continue;

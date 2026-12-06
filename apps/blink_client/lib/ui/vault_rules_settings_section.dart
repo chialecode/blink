@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/workspace_controller.dart';
+import 'package:blink_client/ui/mobile_fullscreen_opener_page.dart';
 
 /// Grouped configuration panel inside `设置 → 文件与文件夹` managing the
 /// declarative in-vault rules file `<BLINK_VAULT_DIR>/.blink-rules.json`:
@@ -61,9 +62,57 @@ class _BlinkVaultRulesSettingsSectionState
     }
   }
 
+  Future<bool> _confirmOverwriteCorruptRulesFile(String loadError) async {
+    final tokens = BlinkColorTokens.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('vault_rules_overwrite_confirm_dialog'),
+        backgroundColor: tokens.canvas,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: tokens.borderHairline, width: 1),
+        ),
+        title: Text(
+          '确认覆盖异常的规则文件？',
+          style: BlinkTypography.sectionHeading(tokens),
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Text(
+            '当前磁盘上的 ${FileVaultLayout.rulesFileName} 读取异常（$loadError），系统已暂时保留原文件并回退默认规则。\n\n'
+            '继续保存将用当前设置页中的规则覆盖磁盘原文件，原损坏内容或高版本规则无法自动保留；如暂不想覆盖，请点击“取消”。',
+            style: BlinkTypography.body(tokens, color: tokens.textSecondary),
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            key: const Key('vault_rules_overwrite_cancel_button'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('vault_rules_overwrite_confirm_button'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('确认覆盖保存'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
   Future<void> _saveRules(VaultRulesConfig next) async {
     if (_saving) {
       return;
+    }
+    final loadError = widget.workspace.fileWorkspace.vaultRulesLoadError;
+    if (loadError != null) {
+      final confirmed = await _confirmOverwriteCorruptRulesFile(loadError);
+      if (!confirmed || !mounted) {
+        return;
+      }
     }
     setState(() => _saving = true);
     try {
@@ -670,14 +719,26 @@ class _BlinkVaultRulesSettingsSectionState
                   backgroundColor: tokens.canvas,
                   side: BorderSide(color: tokens.borderHairline, width: 1),
                   onPressed: () {
-                    widget.workspace.fileWorkspace.openFile(
-                      doc.fileId,
-                      activate: true,
-                      revealInTree: true,
-                    );
-                    widget.workspace.setDestination(
-                      BlinkNavDestination.explorer,
-                    );
+                    final isCompact = MediaQuery.sizeOf(context).width < 600;
+                    if (isCompact) {
+                      Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => BlinkMobileFullscreenOpenerPage(
+                            workspace: widget.workspace,
+                            initialFileId: doc.fileId,
+                          ),
+                        ),
+                      );
+                    } else {
+                      widget.workspace.fileWorkspace.openFile(
+                        doc.fileId,
+                        activate: true,
+                        revealInTree: true,
+                      );
+                      widget.workspace.setDestination(
+                        BlinkNavDestination.explorer,
+                      );
+                    }
                   },
                 ),
             ],
@@ -948,32 +1009,35 @@ class _IgnoreRuleEditorDialogState extends State<_IgnoreRuleEditorDialog> {
                 ),
               ),
               const SizedBox(height: 12),
-              SegmentedButton<VaultIgnoreRuleKind>(
-                key: const Key('ignore_rule_kind_selector'),
-                showSelectedIcon: false,
-                segments: const <ButtonSegment<VaultIgnoreRuleKind>>[
-                  ButtonSegment<VaultIgnoreRuleKind>(
-                    value: VaultIgnoreRuleKind.pathPrefix,
-                    label: Text('路径前缀'),
-                  ),
-                  ButtonSegment<VaultIgnoreRuleKind>(
-                    value: VaultIgnoreRuleKind.glob,
-                    label: Text('通配符'),
-                  ),
-                  ButtonSegment<VaultIgnoreRuleKind>(
-                    value: VaultIgnoreRuleKind.extension,
-                    label: Text('扩展名'),
-                  ),
-                ],
-                selected: <VaultIgnoreRuleKind>{_kind},
-                onSelectionChanged: (sel) {
-                  if (sel.isNotEmpty) {
-                    setState(() {
-                      _kind = sel.first;
-                      _errorText = null;
-                    });
-                  }
-                },
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SegmentedButton<VaultIgnoreRuleKind>(
+                  key: const Key('ignore_rule_kind_selector'),
+                  showSelectedIcon: false,
+                  segments: const <ButtonSegment<VaultIgnoreRuleKind>>[
+                    ButtonSegment<VaultIgnoreRuleKind>(
+                      value: VaultIgnoreRuleKind.pathPrefix,
+                      label: Text('路径前缀'),
+                    ),
+                    ButtonSegment<VaultIgnoreRuleKind>(
+                      value: VaultIgnoreRuleKind.glob,
+                      label: Text('通配符'),
+                    ),
+                    ButtonSegment<VaultIgnoreRuleKind>(
+                      value: VaultIgnoreRuleKind.extension,
+                      label: Text('扩展名'),
+                    ),
+                  ],
+                  selected: <VaultIgnoreRuleKind>{_kind},
+                  onSelectionChanged: (sel) {
+                    if (sel.isNotEmpty) {
+                      setState(() {
+                        _kind = sel.first;
+                        _errorText = null;
+                      });
+                    }
+                  },
+                ),
               ),
               const SizedBox(height: 12),
               TextField(
@@ -1104,32 +1168,35 @@ class _MetaDocRuleEditorDialogState extends State<_MetaDocRuleEditorDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              SegmentedButton<WorkspaceMetaDocRuleKind>(
-                key: const Key('meta_doc_rule_kind_selector'),
-                showSelectedIcon: false,
-                segments: const <ButtonSegment<WorkspaceMetaDocRuleKind>>[
-                  ButtonSegment<WorkspaceMetaDocRuleKind>(
-                    value: WorkspaceMetaDocRuleKind.fileName,
-                    label: Text('文件名'),
-                  ),
-                  ButtonSegment<WorkspaceMetaDocRuleKind>(
-                    value: WorkspaceMetaDocRuleKind.exactPath,
-                    label: Text('精确路径'),
-                  ),
-                  ButtonSegment<WorkspaceMetaDocRuleKind>(
-                    value: WorkspaceMetaDocRuleKind.folderPrefix,
-                    label: Text('规则目录'),
-                  ),
-                ],
-                selected: <WorkspaceMetaDocRuleKind>{_kind},
-                onSelectionChanged: (sel) {
-                  if (sel.isNotEmpty) {
-                    setState(() {
-                      _kind = sel.first;
-                      _errorText = null;
-                    });
-                  }
-                },
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SegmentedButton<WorkspaceMetaDocRuleKind>(
+                  key: const Key('meta_doc_rule_kind_selector'),
+                  showSelectedIcon: false,
+                  segments: const <ButtonSegment<WorkspaceMetaDocRuleKind>>[
+                    ButtonSegment<WorkspaceMetaDocRuleKind>(
+                      value: WorkspaceMetaDocRuleKind.fileName,
+                      label: Text('文件名'),
+                    ),
+                    ButtonSegment<WorkspaceMetaDocRuleKind>(
+                      value: WorkspaceMetaDocRuleKind.exactPath,
+                      label: Text('精确路径'),
+                    ),
+                    ButtonSegment<WorkspaceMetaDocRuleKind>(
+                      value: WorkspaceMetaDocRuleKind.folderPrefix,
+                      label: Text('规则目录'),
+                    ),
+                  ],
+                  selected: <WorkspaceMetaDocRuleKind>{_kind},
+                  onSelectionChanged: (sel) {
+                    if (sel.isNotEmpty) {
+                      setState(() {
+                        _kind = sel.first;
+                        _errorText = null;
+                      });
+                    }
+                  },
+                ),
               ),
               const SizedBox(height: 12),
               TextField(
