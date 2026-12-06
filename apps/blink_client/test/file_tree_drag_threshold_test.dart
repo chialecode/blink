@@ -358,7 +358,18 @@ void main() {
           tester,
           () =>
               File(fixture.fileVault.layout.absolutePathOf('目标文件夹/待移动.md'))
-                  .existsSync(),
+                  .existsSync() &&
+              !File(fixture.fileVault.layout.absolutePathOf('父文件夹/待移动.md'))
+                  .existsSync() &&
+              find
+                  .byKey(const Key('file_tree_row_目标文件夹/待移动.md'))
+                  .evaluate()
+                  .isNotEmpty &&
+              find
+                  .byKey(const Key('file_tree_row_父文件夹/待移动.md'))
+                  .evaluate()
+                  .isEmpty,
+          timeout: const Duration(seconds: 10),
         );
         expect(
           File(fixture.fileVault.layout.absolutePathOf('目标文件夹/待移动.md'))
@@ -397,7 +408,18 @@ void main() {
           tester,
           () =>
               File(fixture.fileVault.layout.absolutePathOf('目标文件夹/子文件夹/笔记.md'))
-                  .existsSync(),
+                  .existsSync() &&
+              !Directory(fixture.fileVault.layout.absolutePathOf('父文件夹/子文件夹'))
+                  .existsSync() &&
+              find
+                  .byKey(const Key('file_tree_row_目标文件夹/子文件夹'))
+                  .evaluate()
+                  .isNotEmpty &&
+              find
+                  .byKey(const Key('file_tree_row_父文件夹/子文件夹'))
+                  .evaluate()
+                  .isEmpty,
+          timeout: const Duration(seconds: 10),
         );
         expect(
           Directory(fixture.fileVault.layout.absolutePathOf('父文件夹/子文件夹'))
@@ -410,6 +432,7 @@ void main() {
         final movedSubfolderFinder = find.byKey(
           const Key('file_tree_row_目标文件夹/子文件夹'),
         );
+        expect(movedSubfolderFinder, findsOneWidget);
         final rootDropArea = find.byKey(const Key('explorer_root_drop_target'));
         final rootDropPoint =
             tester.getRect(rootDropArea).bottomCenter - const Offset(0, 24);
@@ -429,7 +452,16 @@ void main() {
           tester,
           () =>
               File(fixture.fileVault.layout.absolutePathOf('子文件夹/笔记.md'))
-                  .existsSync(),
+                  .existsSync() &&
+              !Directory(fixture.fileVault.layout.absolutePathOf('目标文件夹/子文件夹'))
+                  .existsSync() &&
+              find.byKey(const Key('file_tree_row_子文件夹')).evaluate().isNotEmpty,
+          timeout: const Duration(seconds: 10),
+        );
+        expect(
+          File(fixture.fileVault.layout.absolutePathOf('子文件夹/笔记.md'))
+              .existsSync(),
+          isTrue,
         );
         expect(
           Directory(fixture.fileVault.layout.absolutePathOf('目标文件夹/子文件夹'))
