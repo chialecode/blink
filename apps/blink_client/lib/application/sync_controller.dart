@@ -2046,15 +2046,6 @@ class BlinkSyncController extends ChangeNotifier {
     _safeNotify();
   }
 
-  // Temporary Wave-1 shim removed in Wave 2 when workspace_controller drops Format 1.
-  Future<void> attachVault(
-    VaultManager? vault, {
-    bool startServices = true,
-    String? vaultDisplayName,
-  }) async {
-    await detachVault();
-  }
-
   /// Triggered on `AppLifecycleState.resumed` (mobile & desktop foregrounding).
   void onAppResumed() {
     if (_isDisposed ||

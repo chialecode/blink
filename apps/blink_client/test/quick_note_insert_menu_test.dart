@@ -91,21 +91,12 @@ class _QuickNoteTestFixture {
 
   static Future<_QuickNoteTestFixture> create({
     BlinkNavDestination? initialDestination = BlinkNavDestination.memos,
-    bool createLegacyFormat1 = false,
   }) async {
     final tempRoot = Directory.systemTemp.createTempSync('blink_qn_plus_');
     final dataRoot = Directory('${tempRoot.path}${Platform.pathSeparator}data')
       ..createSync(recursive: true);
     final paths = BlinkPaths(dataRoot: dataRoot);
-    final vaultDir = paths.defaultVaultDir..createSync(recursive: true);
-
-    if (createLegacyFormat1) {
-      final legacyVault = await VaultManager.open(
-        VaultConfig(vaultDir: vaultDir, expectedChannel: BlinkChannel.blinkDev),
-      );
-      await legacyVault.raw.createEntry(bodyMd: '已有旧版小记');
-      await legacyVault.close();
-    }
+    paths.defaultVaultDir.createSync(recursive: true);
 
     final lifecycle = DesktopLifecycleController(
       buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
@@ -122,7 +113,6 @@ class _QuickNoteTestFixture {
       filePicker: _FakeFilePicker(),
       shellLauncher: RecordingOsShellLauncher(),
       initialDestination: initialDestination,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();
@@ -947,7 +937,7 @@ void main() {
     );
   });
 
-  group('Quick Notes integrated composer coverage (format 2, format 1, quick capture)', () {
+  group('Quick Notes integrated composer coverage (BlinkFileMemosPage & Quick Capture)', () {
     testWidgets(
       'Format 2 BlinkFileMemosPage desktop (1280x800 & narrow 760x560): + inserts todo/list/#private and saves blink',
       (tester) async {
@@ -1071,77 +1061,6 @@ void main() {
         );
         expect(field.controller?.text, '1. ');
         expect(field.focusNode?.hasFocus, isTrue);
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'Format 1 BlinkMemosPage desktop & mobile: + menu inserts lists/quotes while preserving existing toolbar and mobile actions',
-      (tester) async {
-        tester.view.devicePixelRatio = 1.0;
-        tester.view.physicalSize = const Size(1280, 800);
-        addTearDown(tester.view.reset);
-
-        final fixture = await tester.runAsync(
-          () => _QuickNoteTestFixture.create(
-            initialDestination: BlinkNavDestination.memos,
-            createLegacyFormat1: true,
-          ),
-        );
-        addTearDown(() async {
-          await tester.runAsync(fixture!.dispose);
-        });
-
-        await tester.pumpWidget(
-          BlinkApp(
-            controller: fixture!.lifecycle,
-            workspaceController: fixture.workspace,
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(find.byKey(const Key('desktop_memo_composer')), findsOneWidget);
-        expect(find.byKey(const Key('composer_tag_button')), findsOneWidget);
-        expect(find.byKey(const Key('composer_task_button')), findsOneWidget);
-        expect(
-          find.byKey(const Key('composer_private_toggle')),
-          findsOneWidget,
-        );
-
-        // Desktop `+` inserts quote and restores focus.
-        await tester.tap(find.byKey(const Key('quick_note_insert_button')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('quick_note_insert_quote')));
-        await tester.pumpAndSettle();
-        final desktopField = tester.widget<TextField>(
-          find.byKey(const Key('editor_text_field')),
-        );
-        expect(desktopField.controller?.text, '> ');
-        expect(desktopField.focusNode?.hasFocus, isTrue);
-
-        // Switch viewport to mobile (390x844): `mobile_composer_more` opens sheet with
-        // quick-input grid plus legacy attach/private actions.
-        tester.view.physicalSize = const Size(390, 844);
-        await tester.pumpAndSettle();
-        expect(find.byKey(const Key('mobile_composer_more')), findsOneWidget);
-
-        await tester.tap(find.byKey(const Key('mobile_composer_more')));
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const Key('quick_note_insert_sheet')),
-          findsOneWidget,
-        );
-        expect(find.byKey(const Key('mobile_more_attach')), findsOneWidget);
-        expect(find.byKey(const Key('mobile_more_private')), findsOneWidget);
-
-        await tester.tap(
-          find.byKey(const Key('quick_note_insert_bullet_list')),
-        );
-        await tester.pumpAndSettle();
-        final mobileField = tester.widget<TextField>(
-          find.byKey(const Key('editor_text_field')),
-        );
-        expect(mobileField.controller?.text, '> \n- ');
-        expect(mobileField.focusNode?.hasFocus, isTrue);
         expect(tester.takeException(), isNull);
       },
     );

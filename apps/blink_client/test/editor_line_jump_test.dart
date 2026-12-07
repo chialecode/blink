@@ -115,7 +115,6 @@ class _LineJumpFixture {
       lifecycle: lifecycle,
       filePicker: _FakeFilePicker(),
       shellLauncher: RecordingOsShellLauncher(),
-      enableMirrorExporter: false,
       isMobilePlatformOverride: isMobile,
     );
     await workspace.initialize();

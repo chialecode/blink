@@ -637,13 +637,13 @@ class _BlinkFileHistoryPanelState extends State<BlinkFileHistoryPanel> {
     return BlinkLineDiffView(diff: diff, emptyMessage: '所选历史版本与当前磁盘内容一致。');
   }
 
-  /// Plain-Chinese label for [RevisionOrigin] (`应用`/`外部`/`同步`/`迁移`).
+  /// Plain-Chinese label for [RevisionOrigin] (`应用`/`外部`/`同步`).
   static String originLabel(RevisionOrigin origin) {
     return switch (origin) {
       RevisionOrigin.app => '应用',
       RevisionOrigin.external => '外部',
       RevisionOrigin.sync => '同步',
-      RevisionOrigin.migration => '迁移',
+      _ => '系统',
     };
   }
 
@@ -667,11 +667,7 @@ class _BlinkFileHistoryPanelState extends State<BlinkFileHistoryPanel> {
         fg: tokens.statusOk,
         bg: tokens.statusOkSubtle,
       ),
-      RevisionOrigin.migration => (
-        label: '迁移',
-        fg: tokens.textSecondary,
-        bg: tokens.sidebar,
-      ),
+      _ => (label: '系统', fg: tokens.textSecondary, bg: tokens.sidebar),
     };
   }
 

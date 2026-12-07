@@ -19,11 +19,11 @@ String describeVaultUnavailableReason(VaultTaskReport? report) {
     VaultTaskLoadState.ok => '',
     VaultTaskLoadState.unavailable => '路径不存在或磁盘未挂载',
     VaultTaskLoadState.channelMismatch => '通道不匹配，已按通道隔离规则跳过',
-    VaultTaskLoadState.formatUnsupported => '版本过新，请升级应用后查看',
-    VaultTaskLoadState.migrationInProgress => '正在迁移或存在未完成的升级恢复',
+    VaultTaskLoadState.formatUnsupported => '格式或版本不受当前应用支持',
     VaultTaskLoadState.indexNotBuilt => '索引尚未建立，切换到该数据文件夹即可自动建立',
     VaultTaskLoadState.dbIdentityMismatch => '目录标识与已登记信息不一致，请检查目录',
     VaultTaskLoadState.ioError => '读取异常，请检查目录访问权限后重试',
+    _ => '格式或版本不受当前应用支持',
   };
 }
 

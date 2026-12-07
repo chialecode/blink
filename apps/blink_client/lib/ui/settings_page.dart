@@ -7,99 +7,17 @@ import 'package:material_ui/material_ui.dart';
 import 'package:blink_client/app/blink_brand_mark.dart';
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/external_changes_controller.dart';
-import 'package:blink_client/application/migration_controller.dart';
 import 'package:blink_client/application/vault_agents_doc_generator.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/build_info.dart';
 import 'package:blink_client/platform/desktop_settings.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
-import 'package:blink_client/ui/files_page.dart';
-import 'package:blink_client/ui/migration_page.dart';
 import 'package:blink_client/ui/sync_conflict_dialog.dart';
 import 'package:blink_client/ui/sync_settings_section.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
 import 'package:blink_client/ui/vault_rules_settings_section.dart';
 import 'package:blink_client/ui/vault_switcher_dialog.dart';
-
-/// Opens `#71` [BlinkMigrationPage] inside a responsive modal dialog wired to
-/// [BlinkWorkspaceController]'s pause/close and format-reload lifecycle hooks
-/// (`docs/design/file-vault.md` §10).
-Future<void> showBlinkMigrationDialog({
-  required BuildContext context,
-  required BlinkWorkspaceController workspace,
-  VoidCallback? onCompleted,
-}) async {
-  final vaultDir = workspace.effectiveVaultDir;
-  final deviceId =
-      workspace.fileVault?.deviceId ??
-      workspace.vault?.localDeviceId ??
-      generateUuidV7();
-  final deviceName =
-      workspace.fileVault?.deviceName ?? workspace.vault?.localDeviceName;
-  var formatFlipped = false;
-
-  final controller = BlinkMigrationController(
-    vaultDir: vaultDir,
-    expectedChannel: workspace.expectedChannel,
-    localDeviceId: deviceId,
-    localDeviceName: deviceName,
-    folders: workspace.lifecycle.settings.fileVaultFolders,
-    onPauseVaultWork: () async {
-      await workspace.flushAndCloseForShutdown();
-    },
-    onVaultFormatChanged: (_) async {
-      formatFlipped = true;
-    },
-    onResumeVaultWork: () async {
-      final reopened = await workspace.reopenEffectiveVault();
-      if (reopened && formatFlipped) {
-        workspace.showBanner(
-          workspace.isFileNativeMode
-              ? '已完成格式升级并重新加载为文件即正本数据文件夹。'
-              : '已完成格式回滚并重新加载原数据文件夹。',
-        );
-      }
-    },
-  );
-
-  try {
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) {
-        final tokens = BlinkColorTokens.of(dialogContext);
-        final viewport = MediaQuery.sizeOf(dialogContext);
-        final maxWidth = viewport.width >= 900 ? 840.0 : viewport.width - 24;
-        final maxHeight = viewport.height * 0.88;
-        return Dialog(
-          key: const Key('migration_page_dialog'),
-          backgroundColor: tokens.canvas,
-          surfaceTintColor: Colors.transparent,
-          insetPadding: const EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: 20,
-          ),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: tokens.borderHairline, width: 1),
-          ),
-          child: SizedBox(
-            width: maxWidth,
-            height: maxHeight,
-            child: BlinkMigrationPage(
-              controller: controller,
-              onClose: () => Navigator.of(dialogContext).pop(),
-            ),
-          ),
-        );
-      },
-    );
-  } finally {
-    controller.dispose();
-    onCompleted?.call();
-  }
-}
 
 /// Feishu-style Pane 2 category sidebar for Settings (`设置`).
 class BlinkSettingsSidebar extends StatelessWidget {
@@ -431,26 +349,6 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
     Navigator.of(context).push<void>(_buildMobileCategoryRoute(category));
   }
 
-  void _openMobileFiles(BuildContext context) {
-    Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (pageContext) {
-          final tokens = BlinkColorTokens.of(pageContext);
-          return Scaffold(
-            backgroundColor: tokens.canvas,
-            body: SafeArea(
-              child: BlinkFilesPage(
-                workspace: widget.workspace,
-                isMobile: true,
-                onBack: () => Navigator.of(pageContext).pop(),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final tokens = BlinkColorTokens.of(context);
@@ -707,7 +605,7 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
                       title: '存储与备份',
                       subtitle: widget.workspace.registeredVaults.length > 1
                           ? '${widget.workspace.activeVaultDisplayName} · 共 ${widget.workspace.registeredVaults.length} 个数据文件夹'
-                          : '${widget.workspace.totalMemoCount} 条小记 · ${widget.workspace.totalNoteCount} 篇笔记',
+                          : '${widget.workspace.fileWorkspace.allBlinks.length} 条小记 · ${widget.workspace.fileWorkspace.allNotes.length} 篇笔记',
                       onTap: () => _openMobileCategory(
                         context,
                         SettingsCategory.storage,
@@ -724,14 +622,6 @@ class _BlinkSettingsPageState extends State<BlinkSettingsPage> {
                           : null,
                       onTap: () =>
                           _openMobileCategory(context, SettingsCategory.sync),
-                    ),
-                    Divider(height: 1, color: tokens.borderHairline),
-                    _MobileSettingsRow(
-                      itemKey: const Key('mobile_settings_files'),
-                      icon: Icons.perm_media_outlined,
-                      title: '附件管理',
-                      subtitle: '共 ${widget.workspace.blobs.length} 个附件',
-                      onTap: () => _openMobileFiles(context),
                     ),
                     Divider(height: 1, color: tokens.borderHairline),
                     _MobileSettingsRow(
@@ -1121,16 +1011,12 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
     double labelWidth,
   ) {
     final settings = workspace.lifecycle.settings;
-    final stats = workspace.stats;
-    final mirrorStatus = workspace.mirrorStatus;
     final isLocked = workspace.isVaultSwitchingLocked;
     final vaults = workspace.registeredVaults;
     final activeId = workspace.activeRegisteredVault?.id;
     final defaultId = workspace.defaultRegisteredVault?.id;
     final vaultChannel =
-        workspace.fileVault?.meta.channel ??
-        workspace.vault?.metadata.channel ??
-        workspace.expectedChannel;
+        workspace.fileVault?.meta.channel ?? workspace.expectedChannel;
     final channelLabel = vaultChannel == BlinkChannel.blink
         ? '数据通道：正式版'
         : '数据通道：开发版';
@@ -1241,7 +1127,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
             valueStyle: BlinkTypography.monoValue(tokens),
             labelWidth: labelWidth,
           ),
-          if (workspace.isFileNativeMode)
+          if (workspace.hasOpenVault)
             _InfoRow(
               label: '数据概况',
               value:
@@ -1250,18 +1136,6 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                   '${workspace.fileWorkspace.allTasks.length} 项待办 · '
                   '${workspace.fileWorkspace.allMedia.length} 个媒体'
                   '（${formatByteSize(workspace.fileWorkspace.totalMediaBytes)}）',
-              valueKey: const Key('vault_stats_summary'),
-              valueStyle: BlinkTypography.metaValue(tokens, tabular: true),
-              labelWidth: labelWidth,
-            )
-          else if (stats != null)
-            _InfoRow(
-              label: '数据概况',
-              value:
-                  '${workspace.totalMemoCount} 条小记 · '
-                  '${workspace.totalNoteCount} 篇笔记 · '
-                  '${stats.openTasks} 项待办 · '
-                  '${stats.totalBlobs} 个附件（${formatByteSize(stats.totalBlobBytes)}）',
               valueKey: const Key('vault_stats_summary'),
               valueStyle: BlinkTypography.metaValue(tokens, tabular: true),
               labelWidth: labelWidth,
@@ -1278,19 +1152,6 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                 label: const Text('在资源管理器中打开数据文件夹'),
               ),
             ),
-            const SizedBox(height: 10),
-            if (!workspace.isFileNativeMode)
-              _InfoRow(
-                label: 'Markdown 自动导出',
-                value: mirrorStatus == null
-                    ? '尚未导出'
-                    : mirrorStatus.lastExportedAtUtc == null
-                    ? '已开启，等待导出'
-                    : '上次导出：${_formatLocalDateTime(mirrorStatus.lastExportedAtUtc!)}',
-                valueKey: const Key('vault_mirror_status'),
-                valueStyle: BlinkTypography.metaValue(tokens, tabular: true),
-                labelWidth: labelWidth,
-              ),
             const SizedBox(height: 16),
             Divider(height: 1, color: tokens.borderHairline),
             const SizedBox(height: 14),
@@ -1537,15 +1398,6 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                 icon: const Icon(Icons.refresh_rounded, size: 16),
                 label: const Text('重建搜索索引'),
               ),
-              if (!isMobilePlatform && !workspace.isFileNativeMode)
-                OutlinedButton.icon(
-                  key: const Key('vault_mirror_button'),
-                  onPressed: workspace.hasOpenVault
-                      ? () => unawaited(workspace.flushMirrorNow())
-                      : null,
-                  icon: const Icon(Icons.drive_file_move_outlined, size: 16),
-                  label: const Text('立即导出 Markdown'),
-                ),
               if (!isMobilePlatform && settings.customVaultPath != null)
                 TextButton(
                   key: const Key('vault_reset_button'),
@@ -1562,10 +1414,6 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
                 ),
             ],
           ),
-          if (!isMobilePlatform) ...<Widget>[
-            const SizedBox(height: 14),
-            _VaultMigrationEntryCard(workspace: workspace),
-          ],
           const SizedBox(height: 12),
           if (isMobilePlatform)
             Text(
@@ -1575,7 +1423,7 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
             )
           else ...<Widget>[
             Text(
-              '提示：请勿将正在使用的数据文件夹直接放入第三方网盘同步；如需网盘存档，请使用上方的“立即备份数据”或“立即导出 Markdown”。',
+              '提示：请勿将正在使用的数据文件夹直接放入第三方网盘同步；如需网盘存档，请使用上方的“立即备份数据”。',
               style: BlinkTypography.metaLabel(tokens, color: tokens.textMuted),
             ),
             const SizedBox(height: 10),
@@ -1650,16 +1498,6 @@ class _SettingsCategoryDetailBody extends StatelessWidget {
         ],
       ),
     );
-  }
-
-  static String _formatLocalDateTime(DateTime utc) {
-    final local = utc.toLocal();
-    final y = local.year.toString().padLeft(4, '0');
-    final m = local.month.toString().padLeft(2, '0');
-    final d = local.day.toString().padLeft(2, '0');
-    final hh = local.hour.toString().padLeft(2, '0');
-    final mm = local.minute.toString().padLeft(2, '0');
-    return '$y-$m-$d $hh:$mm';
   }
 }
 
@@ -2134,7 +1972,7 @@ class _FilesAndFoldersSettingsSectionState
         folders: widget.workspace.lifecycle.settings.fileVaultFolders,
         fileVault: widget.workspace.fileVault,
       );
-      if (widget.workspace.isFileNativeMode) {
+      if (widget.workspace.hasOpenVault) {
         await widget.workspace.fileWorkspace.refreshAll();
       }
       widget.workspace.showBanner('已在数据文件夹根目录生成 AGENTS.md。');
@@ -2170,7 +2008,7 @@ class _FilesAndFoldersSettingsSectionState
     final tokens = BlinkColorTokens.of(context);
     final lifecycle = widget.workspace.lifecycle;
     final settings = lifecycle.settings;
-    final isFileNative = widget.workspace.isFileNativeMode;
+    final hasOpenVault = widget.workspace.hasOpenVault;
 
     return _FlatSettingsPanel(
       key: const Key('files_and_folders_settings_section'),
@@ -2316,16 +2154,16 @@ class _FilesAndFoldersSettingsSectionState
               Text('历史版本占用与清理', style: BlinkTypography.controlLabel(tokens)),
               const SizedBox(height: 4),
               Text(
-                isFileNative
+                hasOpenVault
                     ? '当前 .blink/history/ 占用 ${formatByteSize(_historyStats.totalBytes)}（共 ${_historyStats.revisionCount} 条历史记录，${_historyStats.blobCount} 个去重快照）。默认永久保留，可按需手动清理旧历史，清理时始终保留每个文件的最新历史版本。'
-                    : '升级为文件即正本数据文件夹后，此处将显示文本文件版本历史占用并提供手动清理。',
+                    : '打开数据文件夹后，此处将显示文本文件版本历史占用并提供手动清理。',
                 key: const Key('settings_history_usage_text'),
                 style: BlinkTypography.metaLabel(
                   tokens,
                   color: tokens.textSecondary,
                 ).copyWith(fontFeatures: BlinkTypography.tabularFigures),
               ),
-              if (isFileNative) ...<Widget>[
+              if (hasOpenVault) ...<Widget>[
                 const SizedBox(height: 10),
                 Wrap(
                   spacing: 6,
@@ -2419,187 +2257,6 @@ class _FilesAndFoldersSettingsSectionState
           Divider(height: 1, color: tokens.borderHairline),
           const SizedBox(height: 16),
           BlinkVaultRulesSettingsSection(workspace: widget.workspace),
-        ],
-      ),
-    );
-  }
-}
-
-/// Inspects current vault migration / 30-day rollback status and exposes a clean
-/// entry to `#71` [BlinkMigrationPage] inside Settings → 存储与备份.
-class _VaultMigrationEntryCard extends StatefulWidget {
-  const _VaultMigrationEntryCard({required this.workspace});
-
-  final BlinkWorkspaceController workspace;
-
-  @override
-  State<_VaultMigrationEntryCard> createState() =>
-      _VaultMigrationEntryCardState();
-}
-
-class _VaultMigrationEntryCardState extends State<_VaultMigrationEntryCard> {
-  VaultMigrationStatusSnapshot? _snapshot;
-  String? _inspectedPath;
-  VaultStorageFormat? _inspectedFormat;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_refreshStatus());
-  }
-
-  @override
-  void didUpdateWidget(covariant _VaultMigrationEntryCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    final currentPath = widget.workspace.effectiveVaultDir.path;
-    final currentFormat = widget.workspace.storageFormat;
-    if (currentPath != _inspectedPath || currentFormat != _inspectedFormat) {
-      unawaited(_refreshStatus());
-    }
-  }
-
-  Future<void> _refreshStatus() async {
-    final vaultDir = widget.workspace.effectiveVaultDir;
-    final format = widget.workspace.storageFormat;
-    _inspectedPath = vaultDir.path;
-    _inspectedFormat = format;
-
-    final phase = MigrationLogStore.probePhaseSync(vaultDir);
-    final hasLegacyDir = FileVaultLayout(vaultDir).legacyDir.existsSync();
-    if (phase == null && !hasLegacyDir) {
-      if (mounted && _snapshot != null) {
-        setState(() => _snapshot = null);
-      }
-      return;
-    }
-
-    final deviceId =
-        widget.workspace.fileVault?.deviceId ??
-        widget.workspace.vault?.localDeviceId ??
-        'unknown-device';
-    try {
-      final snap = await const VaultMigrationService().inspectStatus(
-        vaultDir: vaultDir,
-        expectedChannel: widget.workspace.expectedChannel,
-        localDeviceId: deviceId,
-      );
-      if (!mounted) {
-        return;
-      }
-      setState(() => _snapshot = snap);
-    } catch (_) {
-      if (mounted) {
-        setState(() => _snapshot = null);
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = BlinkColorTokens.of(context);
-    final snap = _snapshot;
-    final requiresMigration = widget.workspace.requiresMigration;
-    final needsRecovery = snap?.needsRecovery == true;
-    final rollbackEligible = snap?.rollbackEligibility?.eligible == true;
-    final hasLegacyArchive = snap?.hasLegacyArchive == true;
-
-    if (!requiresMigration &&
-        !needsRecovery &&
-        !rollbackEligible &&
-        !hasLegacyArchive) {
-      return const SizedBox.shrink();
-    }
-
-    final String title;
-    final String description;
-    final String buttonLabel;
-    final Color accentColor;
-    final Color bgColor;
-
-    if (needsRecovery) {
-      title = '检测到未完成的格式迁移';
-      description = '上次数据文件夹格式迁移或回滚尚未完成，可立即按迁移日志安全恢复到一致状态。';
-      buttonLabel = '立即恢复迁移';
-      accentColor = tokens.statusWarn;
-      bgColor = tokens.statusWarnSubtle;
-    } else if (requiresMigration) {
-      title = '数据文件夹格式升级（format 1 → format 2）';
-      description =
-          '将旧版数据库目录一次性升级为可见的 Markdown 与文件夹目录。默认先只读演练并完整备份，30 天内支持恢复到迁移前。';
-      buttonLabel = '打开格式迁移';
-      accentColor = tokens.accentPrimary;
-      bgColor = tokens.accentSubtle;
-    } else if (rollbackEligible) {
-      final remainingDays =
-          snap?.rollbackEligibility?.remainingWindow?.inDays ?? 0;
-      title = '迁移 30 天回滚窗口与旧档管理';
-      description =
-          '当前仍处于迁移后 30 天回滚窗口内（约剩余 $remainingDays 天），可无损恢复到迁移前或手动清理迁移旧档。';
-      buttonLabel = '回滚与旧档管理';
-      accentColor = tokens.accentPrimary;
-      bgColor = tokens.sidebar;
-    } else {
-      final archiveBytes = snap?.legacyArchiveBytes ?? 0;
-      title = '迁移旧档清理（.blink/legacy/）';
-      description =
-          '检测到迁移旧档占用约 ${formatByteSize(archiveBytes)}，确认不再需要后可在迁移页手动清理。';
-      buttonLabel = '管理迁移旧档';
-      accentColor = tokens.textSecondary;
-      bgColor = tokens.sidebar;
-    }
-
-    return Container(
-      key: const Key('settings_migration_entry_card'),
-      width: double.infinity,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: (requiresMigration || needsRecovery)
-              ? accentColor.withValues(alpha: 0.45)
-              : tokens.borderHairline,
-        ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: <Widget>[
-          Icon(
-            needsRecovery
-                ? Icons.restore_rounded
-                : Icons.drive_file_move_outlined,
-            size: 18,
-            color: accentColor,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(title, style: BlinkTypography.controlLabel(tokens)),
-                const SizedBox(height: 2),
-                Text(
-                  description,
-                  style: BlinkTypography.metaLabel(
-                    tokens,
-                    color: tokens.textSecondary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 10),
-          FilledButton(
-            key: const Key('settings_open_migration_button'),
-            onPressed: () => unawaited(
-              showBlinkMigrationDialog(
-                context: context,
-                workspace: widget.workspace,
-                onCompleted: () => unawaited(_refreshStatus()),
-              ),
-            ),
-            child: Text(buttonLabel),
-          ),
         ],
       ),
     );

@@ -144,7 +144,6 @@ void main() {
         filePicker: const NoopBlinkFilePicker(),
         initialFileVault: vault,
         syncController: sync,
-        enableMirrorExporter: false,
         isMobilePlatformOverride: isMobile,
       );
       await tester.runAsync(() => workspace.initialize());

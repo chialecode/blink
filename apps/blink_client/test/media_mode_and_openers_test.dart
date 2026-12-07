@@ -208,7 +208,6 @@ class _MediaFixture {
       filePicker: filePicker,
       shellLauncher: shellLauncher,
       openerRegistry: registry,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();

@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:blink_core/blink_core.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,17 +13,15 @@ class BlinkSearchModal extends StatefulWidget {
     required this.controller,
     required this.onClose,
     this.workspace,
-    this.onSelectHit,
     this.onSelectFileHit,
     super.key,
   }) : assert(
-         workspace != null || onSelectHit != null || onSelectFileHit != null,
-         'Either workspace or onSelectHit/onSelectFileHit must be provided.',
+         workspace != null || onSelectFileHit != null,
+         'Either workspace or onSelectFileHit must be provided.',
        );
 
   final BlinkSearchController controller;
   final BlinkWorkspaceController? workspace;
-  final ValueChanged<FtsSearchHit>? onSelectHit;
   final ValueChanged<FileSearchHit>? onSelectFileHit;
   final VoidCallback onClose;
 
@@ -38,14 +34,10 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
     text: widget.controller.query,
   );
   final FocusNode _focusNode = FocusNode();
-  final Map<String, EntryKind> _entryKindCache = <String, EntryKind>{};
-  final Set<String> _resolvingIds = <String>{};
 
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_resolveHitKinds);
-    _resolveHitKinds();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _focusNode.requestFocus();
@@ -54,88 +46,10 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
   }
 
   @override
-  void didUpdateWidget(covariant BlinkSearchModal oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.controller, widget.controller)) {
-      oldWidget.controller.removeListener(_resolveHitKinds);
-      widget.controller.addListener(_resolveHitKinds);
-      _resolveHitKinds();
-    }
-  }
-
-  @override
   void dispose() {
-    widget.controller.removeListener(_resolveHitKinds);
     _inputController.dispose();
     _focusNode.dispose();
     super.dispose();
-  }
-
-  void _resolveHitKinds() {
-    final vault = widget.workspace?.vault ?? widget.controller.vaultProvider();
-    if (vault == null || !vault.isOpen) {
-      return;
-    }
-    final toResolve = <String>[];
-    for (final hit in widget.controller.hits) {
-      if (hit.docKind != 'entry') {
-        continue;
-      }
-      if (_entryKindCache.containsKey(hit.docId) ||
-          _resolvingIds.contains(hit.docId)) {
-        continue;
-      }
-      if (_lookupKnownEntryKind(hit.docId) != null) {
-        continue;
-      }
-      _resolvingIds.add(hit.docId);
-      toResolve.add(hit.docId);
-    }
-    if (toResolve.isEmpty) {
-      return;
-    }
-    unawaited(_fetchEntryKinds(vault, toResolve));
-  }
-
-  Future<void> _fetchEntryKinds(VaultManager vault, List<String> ids) async {
-    var updated = false;
-    for (final id in ids) {
-      try {
-        final entry = await vault.raw.getEntryById(id, includeDeleted: true);
-        if (entry != null) {
-          _entryKindCache[id] = entry.entryKind;
-          updated = true;
-        }
-      } catch (_) {
-      } finally {
-        _resolvingIds.remove(id);
-      }
-    }
-    if (updated && mounted) {
-      setState(() {});
-    }
-  }
-
-  EntryKind? _lookupKnownEntryKind(String entryId) {
-    final cached = _entryKindCache[entryId];
-    if (cached != null) {
-      return cached;
-    }
-    final ws = widget.workspace;
-    if (ws == null) {
-      return null;
-    }
-    for (final note in ws.noteEntries) {
-      if (note.id == entryId) {
-        return note.entryKind;
-      }
-    }
-    for (final memo in ws.memoEntries) {
-      if (memo.id == entryId) {
-        return memo.entryKind;
-      }
-    }
-    return null;
   }
 
   void _handleSelectFileHit(FileSearchHit hit) {
@@ -157,37 +71,6 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
     widget.workspace?.revealFileInExplorerTree(hit.osRelPath);
   }
 
-  void _handleSelectHit(FtsSearchHit hit) {
-    if (widget.onSelectHit != null) {
-      widget.onSelectHit!(hit);
-      return;
-    }
-    widget.onClose();
-    final ws = widget.workspace;
-    if (ws == null) {
-      return;
-    }
-    if (hit.docKind == 'entry') {
-      unawaited(ws.openEntryById(hit.docId));
-    } else if (hit.docKind == 'task') {
-      ws.setDestination(BlinkNavDestination.tasks);
-    }
-  }
-
-  ({String label, Color fg, Color bg}) _badgeForHit(
-    FtsSearchHit hit,
-    BlinkColorTokens tokens,
-  ) {
-    if (hit.docKind == 'task') {
-      return (label: '待办', fg: tokens.statusWarn, bg: tokens.statusWarnSubtle);
-    }
-    final kind = _lookupKnownEntryKind(hit.docId);
-    if (kind != null && BlinkWorkspaceController.isNoteKind(kind)) {
-      return (label: '笔记', fg: tokens.accentPrimary, bg: tokens.accentSubtle);
-    }
-    return (label: '小记', fg: tokens.accentPrimary, bg: tokens.accentSubtle);
-  }
-
   @override
   Widget build(BuildContext context) {
     final tokens = BlinkColorTokens.of(context);
@@ -206,10 +89,8 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
         child: ListenableBuilder(
           listenable: widget.controller,
           builder: (context, _) {
-            final isFileMode = widget.controller.isFileVaultActive;
-            final hits = widget.controller.hits;
             final fileHits = widget.controller.fileHits;
-            final isEmptyResults = isFileMode ? fileHits.isEmpty : hits.isEmpty;
+            final isEmptyResults = fileHits.isEmpty;
             final error = widget.controller.errorMessage;
             final includePrivate =
                 widget.controller.scope == PrivacyScope.localWithPrivate;
@@ -278,60 +159,57 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                   ),
                 ),
                 Divider(height: 1, color: tokens.borderHairline),
-                if (isFileMode) ...<Widget>[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: <Widget>[
-                        FilterChip(
-                          key: const Key('search_include_excluded_toggle'),
-                          selected: includeExcluded,
-                          showCheckmark: false,
-                          visualDensity: VisualDensity.compact,
-                          backgroundColor: tokens.canvas,
-                          selectedColor: tokens.accentSubtle,
-                          side: BorderSide(
-                            color: includeExcluded
-                                ? tokens.accentPrimary
-                                : tokens.borderHairline,
-                          ),
-                          avatar: Icon(
-                            includeExcluded
-                                ? Icons.rule_folder_rounded
-                                : Icons.rule_folder_outlined,
-                            size: 14,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      FilterChip(
+                        key: const Key('search_include_excluded_toggle'),
+                        selected: includeExcluded,
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        backgroundColor: tokens.canvas,
+                        selectedColor: tokens.accentSubtle,
+                        side: BorderSide(
+                          color: includeExcluded
+                              ? tokens.accentPrimary
+                              : tokens.borderHairline,
+                        ),
+                        avatar: Icon(
+                          includeExcluded
+                              ? Icons.rule_folder_rounded
+                              : Icons.rule_folder_outlined,
+                          size: 14,
+                          color: includeExcluded
+                              ? tokens.accentPrimary
+                              : tokens.textSecondary,
+                        ),
+                        label: Text(
+                          includeExcluded ? '已包含元文档与排除目录' : '包含元文档与排除目录',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
                             color: includeExcluded
                                 ? tokens.accentPrimary
                                 : tokens.textSecondary,
                           ),
-                          label: Text(
-                            includeExcluded ? '已包含元文档与排除目录' : '包含元文档与排除目录',
-                            style: BlinkTypography.metaLabel(
-                              tokens,
-                              color: includeExcluded
-                                  ? tokens.accentPrimary
-                                  : tokens.textSecondary,
-                            ),
-                          ),
-                          onSelected:
-                              widget.controller.setIncludeExcludedScopes,
                         ),
-                        if (!includeExcluded)
-                          Text(
-                            '默认排除工作区元文档及排除目录',
-                            style: BlinkTypography.metaLabel(
-                              tokens,
-                              color: tokens.textMuted,
-                            ),
+                        onSelected: widget.controller.setIncludeExcludedScopes,
+                      ),
+                      if (!includeExcluded)
+                        Text(
+                          '默认排除工作区元文档及排除目录',
+                          style: BlinkTypography.metaLabel(
+                            tokens,
+                            color: tokens.textMuted,
                           ),
-                      ],
-                    ),
+                        ),
+                    ],
                   ),
-                  Divider(height: 1, color: tokens.borderHairline),
-                ],
+                ),
+                Divider(height: 1, color: tokens.borderHairline),
                 if (error != null)
                   Padding(
                     padding: const EdgeInsets.all(14),
@@ -382,7 +260,7 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                               color: tokens.textMuted,
                             ),
                           ),
-                          if (isFileMode && !includeExcluded) ...<Widget>[
+                          if (!includeExcluded) ...<Widget>[
                             const SizedBox(height: 8),
                             TextButton(
                               key: const Key(
@@ -397,7 +275,7 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                       ),
                     ),
                   )
-                else if (isFileMode)
+                else
                   Expanded(
                     child: ListView.separated(
                       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -572,98 +450,6 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
                         );
                       },
                     ),
-                  )
-                else
-                  Expanded(
-                    child: ListView.separated(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      itemCount: hits.length,
-                      separatorBuilder: (_, _) =>
-                          Divider(height: 1, color: tokens.borderHairline),
-                      itemBuilder: (context, index) {
-                        final hit = hits[index];
-                        final isPrivate =
-                            hit.privacyLevel == PrivacyLevel.private;
-                        final badge = _badgeForHit(hit, tokens);
-                        return InkWell(
-                          key: Key('search_hit_${hit.docId}'),
-                          onTap: () => _handleSelectHit(hit),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 10,
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Row(
-                                  children: <Widget>[
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 7,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: badge.bg,
-                                        borderRadius: BorderRadius.circular(
-                                          999,
-                                        ),
-                                      ),
-                                      child: Text(
-                                        badge.label,
-                                        style: BlinkTypography.badge(
-                                          color: badge.fg,
-                                        ),
-                                      ),
-                                    ),
-                                    if (isPrivate) ...<Widget>[
-                                      const SizedBox(width: 6),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 2,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: tokens.privacySubtle,
-                                          borderRadius: BorderRadius.circular(
-                                            999,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          '🔒 私密',
-                                          style: BlinkTypography.badge(
-                                            color: tokens.privacyPrivate,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                    const Spacer(),
-                                    Text(
-                                      _formatShortTime(hit.updatedAtUtc),
-                                      style:
-                                          BlinkTypography.metaLabel(
-                                            tokens,
-                                            color: tokens.textMuted,
-                                          ).copyWith(
-                                            fontFeatures:
-                                                BlinkTypography.tabularFigures,
-                                          ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 5),
-                                Text(
-                                  hit.snippet,
-                                  maxLines: 3,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: BlinkTypography.body(tokens),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
                   ),
               ],
             );
@@ -671,14 +457,5 @@ class _BlinkSearchModalState extends State<BlinkSearchModal> {
         ),
       ),
     );
-  }
-
-  static String _formatShortTime(DateTime utc) {
-    final local = utc.toLocal();
-    final m = local.month.toString().padLeft(2, '0');
-    final d = local.day.toString().padLeft(2, '0');
-    final hh = local.hour.toString().padLeft(2, '0');
-    final mm = local.minute.toString().padLeft(2, '0');
-    return '$m-$d $hh:$mm';
   }
 }

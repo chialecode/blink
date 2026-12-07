@@ -6,12 +6,10 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_brand_mark.dart';
 import 'package:blink_client/app/blink_theme.dart';
-import 'package:blink_client/application/editor_controller.dart';
 import 'package:blink_client/application/external_changes_controller.dart';
 import 'package:blink_client/application/file_opener_registry.dart';
 import 'package:blink_client/application/file_workspace_controller.dart';
 import 'package:blink_client/application/search_controller.dart';
-import 'package:blink_client/application/tasks_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/ui/default_file_openers.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
@@ -19,16 +17,12 @@ import 'package:blink_client/ui/external_changes_panel.dart';
 import 'package:blink_client/ui/file_explorer_sidebar.dart';
 import 'package:blink_client/ui/file_history_panel.dart';
 import 'package:blink_client/ui/file_mode_views.dart';
-import 'package:blink_client/ui/files_page.dart';
-import 'package:blink_client/ui/memos_page.dart';
 import 'package:blink_client/ui/mobile_files_page.dart';
-import 'package:blink_client/ui/notes_page.dart';
 import 'package:blink_client/ui/quick_capture_overlay.dart';
 import 'package:blink_client/ui/search_modal.dart';
 import 'package:blink_client/ui/settings_page.dart';
 import 'package:blink_client/ui/sync_conflict_dialog.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
-import 'package:blink_client/ui/tasks_page.dart';
 import 'package:blink_client/ui/vault_switcher_dialog.dart';
 
 class _SwitchVaultIntent extends Intent {
@@ -39,8 +33,7 @@ class _SwitchVaultIntent extends Intent {
 /// - `>= 1280px`: `60px` icon rail + collapsible `260px` resource sidebar + main panel
 /// - `960..1279px`: `60px` icon rail + collapsible `232px` resource sidebar + main panel
 /// - `600..959px`: `52px` icon rail + contextual sidebar drawer + main panel
-/// - `< 600px`: minimal `52px` 4-tab bottom nav (`小记`/`文件`/`待办`/`设置`;
-///   legacy format 1 keeps `笔记`) + drawer
+/// - `< 600px`: minimal `52px` 4-tab bottom nav (`小记`/`文件`/`待办`/`设置`) + drawer
 class BlinkWorkspaceShell extends StatefulWidget {
   const BlinkWorkspaceShell({required this.workspace, super.key});
 
@@ -55,16 +48,9 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final FocusNode _memoComposerFocusNode = FocusNode();
 
-  late final BlinkEditorController _memoEditorController =
-      BlinkEditorController(vaultProvider: () => widget.workspace.vault);
   late final BlinkSearchController _searchController = BlinkSearchController(
-    vaultProvider: () => widget.workspace.vault,
     fileVaultProvider: () => widget.workspace.fileVault,
   );
-  late final BlinkTasksController _tasksController = BlinkTasksController(
-    vaultProvider: () => widget.workspace.vault,
-  );
-  late final BlinkFilesController _filesController = BlinkFilesController();
   late final BlinkExternalChangesController _externalChangesController =
       BlinkExternalChangesController(
         onUnreadCountChanged: (count) {
@@ -80,7 +66,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         },
       );
 
-  VaultManager? _lastBoundVault;
   FileVault? _lastBoundFileVault;
   int _lastVaultSwitchEpoch = 0;
   late BlinkNavDestination _lastObservedDestination;
@@ -88,9 +73,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   bool _suppressNextMobileSettingsAutoOpen = false;
   SettingsCategory? _pendingMobileSettingsCategory;
   int _mobileSettingsDeepLinkNonce = 0;
-  VaultMigrationStatusSnapshot? _migrationStatus;
-  String? _lastMigrationInspectedPath;
-  VaultStorageFormat? _lastMigrationInspectedFormat;
   bool _searchDialogVisible = false;
   bool _vaultSwitcherDialogVisible = false;
 
@@ -111,7 +93,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
     _lastObservedDestination = widget.workspace.destination;
     WidgetsBinding.instance.addObserver(this);
-    widget.workspace.addDraftFlushHook(_memoEditorController.flushDraftNow);
     widget.workspace.addListener(_onWorkspaceChanged);
     _syncVaultBinding();
   }
@@ -121,13 +102,9 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.workspace, widget.workspace)) {
       oldWidget.workspace.removeListener(_onWorkspaceChanged);
-      oldWidget.workspace.removeDraftFlushHook(
-        _memoEditorController.flushDraftNow,
-      );
       _ensureOpenersInstalled();
       _lastVaultSwitchEpoch = widget.workspace.vaultSwitchEpoch;
       _lastObservedDestination = widget.workspace.destination;
-      widget.workspace.addDraftFlushHook(_memoEditorController.flushDraftNow);
       widget.workspace.addListener(_onWorkspaceChanged);
       _syncVaultBinding();
     }
@@ -137,14 +114,16 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.workspace.removeListener(_onWorkspaceChanged);
-    widget.workspace.removeDraftFlushHook(_memoEditorController.flushDraftNow);
     _memoComposerFocusNode.dispose();
-    _memoEditorController.dispose();
     _searchController.dispose();
-    _tasksController.dispose();
-    _filesController.dispose();
     _externalChangesController.dispose();
     super.dispose();
+  }
+
+  Future<void> _flushPendingDraftsBestEffort() async {
+    try {
+      await widget.workspace.flushPendingDrafts();
+    } catch (_) {}
   }
 
   @override
@@ -152,10 +131,10 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      unawaited(_memoEditorController.flushDraftNow());
+      unawaited(_flushPendingDraftsBestEffort());
     } else if (state == AppLifecycleState.resumed) {
       widget.workspace.sync.onAppResumed();
-      if (widget.workspace.isFileNativeMode) {
+      if (widget.workspace.hasOpenVault) {
         unawaited(_externalChangesController.scanNow());
       }
       if (widget.workspace.destination == BlinkNavDestination.tasks) {
@@ -165,7 +144,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   }
 
   Future<void> _openExternalChangesPanel() async {
-    if (!mounted || !widget.workspace.isFileNativeMode) {
+    if (!mounted || !widget.workspace.hasOpenVault) {
       return;
     }
     await showBlinkExternalChangesDialog(
@@ -182,7 +161,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   }
 
   Future<void> _openFileHistoryPanel(VaultFileRecord file) async {
-    if (!mounted || !widget.workspace.isFileNativeMode) {
+    if (!mounted || !widget.workspace.hasOpenVault) {
       return;
     }
     await showBlinkFileHistoryDialog(
@@ -190,58 +169,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       workspace: widget.workspace,
       file: file,
     );
-  }
-
-  Future<void> _openMigrationDialog() async {
-    if (!mounted) {
-      return;
-    }
-    await showBlinkMigrationDialog(
-      context: context,
-      workspace: widget.workspace,
-      onCompleted: () => unawaited(_refreshMigrationStatus(force: true)),
-    );
-  }
-
-  Future<void> _refreshMigrationStatus({bool force = false}) async {
-    final vaultDir = widget.workspace.effectiveVaultDir;
-    final format = widget.workspace.storageFormat;
-    if (!force &&
-        _lastMigrationInspectedPath == vaultDir.path &&
-        _lastMigrationInspectedFormat == format) {
-      return;
-    }
-    _lastMigrationInspectedPath = vaultDir.path;
-    _lastMigrationInspectedFormat = format;
-
-    // Fast synchronous pre-check so normal vaults with no `.blink/migration.json`
-    // avoid spawning background async file handles on every mount/rebuild.
-    final phase = MigrationLogStore.probePhaseSync(vaultDir);
-    if (phase == null) {
-      if (mounted && _migrationStatus != null) {
-        setState(() => _migrationStatus = null);
-      }
-      return;
-    }
-
-    final deviceId =
-        widget.workspace.fileVault?.deviceId ??
-        widget.workspace.vault?.localDeviceId ??
-        'unknown-device';
-    try {
-      final snap = await const VaultMigrationService().inspectStatus(
-        vaultDir: vaultDir,
-        expectedChannel: widget.workspace.expectedChannel,
-        localDeviceId: deviceId,
-      );
-      if (mounted) {
-        setState(() => _migrationStatus = snap);
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _migrationStatus = null);
-      }
-    }
   }
 
   Future<void> _openSyncConflictDialog() async {
@@ -318,28 +245,10 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       _lastVaultSwitchEpoch = currentEpoch;
       _searchController.clear();
     }
-    final current = widget.workspace.vault;
-    if (!identical(current, _lastBoundVault)) {
-      _lastBoundVault = current;
-      _searchController.clear();
-      unawaited(_tasksController.bindVault(current));
-      unawaited(_memoEditorController.loadInboxDraft(resetIfMissing: true));
-      if (current != null &&
-          _lastLayoutIsMobile &&
-          widget.workspace.destination == BlinkNavDestination.explorer) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted &&
-              _lastLayoutIsMobile &&
-              widget.workspace.isLegacyFormat1 &&
-              widget.workspace.destination == BlinkNavDestination.explorer) {
-            widget.workspace.setDestination(BlinkNavDestination.notes);
-          }
-        });
-      }
-    }
     final currentFileVault = widget.workspace.fileVault;
     if (!identical(currentFileVault, _lastBoundFileVault)) {
       _lastBoundFileVault = currentFileVault;
+      _searchController.clear();
       unawaited(
         _externalChangesController.bindVault(
           currentFileVault,
@@ -347,7 +256,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         ),
       );
     }
-    unawaited(_refreshMigrationStatus());
   }
 
   Future<void> _openSearchModal() async {
@@ -365,10 +273,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             controller: _searchController,
             workspace: widget.workspace,
             onClose: () => Navigator.of(dialogContext).pop(),
-            onSelectHit: (hit) {
-              Navigator.of(dialogContext).pop();
-              unawaited(_jumpToSearchHit(hit));
-            },
           );
         },
       );
@@ -378,25 +282,10 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     }
   }
 
-  Future<void> _jumpToSearchHit(FtsSearchHit hit) async {
-    if (hit.docKind == 'entry') {
-      await _jumpToEntryId(hit.docId);
-    } else if (hit.docKind == 'task') {
-      widget.workspace.setDestination(BlinkNavDestination.tasks);
-    }
-  }
-
-  Future<void> _jumpToEntryId(String entryId) async {
-    await widget.workspace.openEntryById(entryId);
-  }
-
   void _handleNewShortcut() {
     if (widget.workspace.destination == BlinkNavDestination.memos) {
       if (widget.workspace.selectedMemoFilter == MemoFilterKind.trash) {
         widget.workspace.selectMemoFilter(MemoFilterKind.all);
-      }
-      if (!widget.workspace.isFileNativeMode) {
-        unawaited(_memoEditorController.startNewEntry());
       }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -413,7 +302,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   }
 
   void _handleRevealActiveTabShortcut() {
-    if (!widget.workspace.isFileNativeMode) {
+    if (!widget.workspace.hasOpenVault) {
       return;
     }
     final activeTab = widget.workspace.fileWorkspace.activeTab;
@@ -427,37 +316,19 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     try {
       await widget.workspace.flushPendingDrafts();
     } catch (_) {}
-    if (widget.workspace.isFileNativeMode) {
-      final inExplorer =
-          widget.workspace.destination == BlinkNavDestination.explorer;
-      final folder = inExplorer
-          ? widget.workspace.fileWorkspace.explorer.selectedFolderForNewItem
-          : null;
-      final created = await widget.workspace.fileWorkspace.createNewNote(
-        folderOsRelPath: folder,
-      );
-      if (created != null &&
-          widget.workspace.destination != BlinkNavDestination.explorer &&
-          widget.workspace.destination != BlinkNavDestination.notes) {
-        widget.workspace.setDestination(BlinkNavDestination.explorer);
-      }
-      return;
+    final inExplorer =
+        widget.workspace.destination == BlinkNavDestination.explorer;
+    final folder = inExplorer
+        ? widget.workspace.fileWorkspace.explorer.selectedFolderForNewItem
+        : null;
+    final created = await widget.workspace.fileWorkspace.createNewNote(
+      folderOsRelPath: folder,
+    );
+    if (created != null &&
+        widget.workspace.destination != BlinkNavDestination.explorer &&
+        widget.workspace.destination != BlinkNavDestination.notes) {
+      widget.workspace.setDestination(BlinkNavDestination.explorer);
     }
-    await widget.workspace.createNote();
-  }
-
-  Future<void> _flushAndCloseNoteTab(String noteId) async {
-    try {
-      await widget.workspace.flushPendingDrafts();
-    } catch (_) {}
-    widget.workspace.closeNoteTab(noteId);
-  }
-
-  Future<void> _flushAndCycleNoteTab({required bool reverse}) async {
-    try {
-      await widget.workspace.flushPendingDrafts();
-    } catch (_) {}
-    widget.workspace.cycleNoteTab(reverse: reverse);
   }
 
   Future<void> _flushAndCloseFileTab(String fileId) async {
@@ -482,75 +353,40 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       return KeyEventResult.ignored;
     }
 
-    if (widget.workspace.isFileNativeMode) {
-      final inWorkbench =
-          widget.workspace.destination == BlinkNavDestination.explorer ||
-          widget.workspace.destination == BlinkNavDestination.notes;
-      if (!inWorkbench) {
-        return KeyEventResult.ignored;
-      }
-      if (event is KeyDownEvent &&
-          event.logicalKey == LogicalKeyboardKey.keyW) {
-        final activeId = widget.workspace.fileWorkspace.activeTabFileId;
-        if (activeId != null) {
-          unawaited(_flushAndCloseFileTab(activeId));
-          return KeyEventResult.handled;
-        }
-      }
-      if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
-          event.logicalKey == LogicalKeyboardKey.tab) {
-        unawaited(
-          _flushAndCycleFileTab(
-            reverse: HardwareKeyboard.instance.isShiftPressed,
-          ),
-        );
-        return KeyEventResult.handled;
-      }
+    final inWorkbench =
+        widget.workspace.destination == BlinkNavDestination.explorer ||
+        widget.workspace.destination == BlinkNavDestination.notes;
+    if (!inWorkbench) {
       return KeyEventResult.ignored;
     }
-
-    if (widget.workspace.destination != BlinkNavDestination.notes) {
-      return KeyEventResult.ignored;
-    }
-
     if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.keyW) {
-      final activeId = widget.workspace.selectedNoteId;
-      if (activeId != null &&
-          widget.workspace.openNoteTabIds.contains(activeId)) {
-        unawaited(_flushAndCloseNoteTab(activeId));
+      final activeId = widget.workspace.fileWorkspace.activeTabFileId;
+      if (activeId != null) {
+        unawaited(_flushAndCloseFileTab(activeId));
         return KeyEventResult.handled;
       }
     }
-
     if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
         event.logicalKey == LogicalKeyboardKey.tab) {
       unawaited(
-        _flushAndCycleNoteTab(
+        _flushAndCycleFileTab(
           reverse: HardwareKeyboard.instance.isShiftPressed,
         ),
       );
       return KeyEventResult.handled;
     }
-
     return KeyEventResult.ignored;
   }
 
   void _handleToggleNoteEditorModeShortcut() {
-    if (widget.workspace.isFileNativeMode) {
-      final inWorkbench =
-          widget.workspace.destination == BlinkNavDestination.explorer ||
-          widget.workspace.destination == BlinkNavDestination.notes;
-      final activeTab = widget.workspace.fileWorkspace.activeTab;
-      if (!inWorkbench ||
-          activeTab == null ||
-          activeTab.openerId != FileOpenerIds.markdownEditor ||
-          activeTab.kind != VaultFileKind.markdown) {
-        return;
-      }
-      widget.workspace.toggleNoteEditorMode();
-      return;
-    }
-    if (widget.workspace.destination != BlinkNavDestination.notes) {
+    final inWorkbench =
+        widget.workspace.destination == BlinkNavDestination.explorer ||
+        widget.workspace.destination == BlinkNavDestination.notes;
+    final activeTab = widget.workspace.fileWorkspace.activeTab;
+    if (!inWorkbench ||
+        activeTab == null ||
+        activeTab.openerId != FileOpenerIds.markdownEditor ||
+        activeTab.kind != VaultFileKind.markdown) {
       return;
     }
     widget.workspace.toggleNoteEditorMode();
@@ -559,10 +395,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
   void _dismissOverlaysShortcut() {
     if (widget.workspace.fileWorkspace.quickCaptureOpen) {
       widget.workspace.fileWorkspace.closeQuickCapture();
-      return;
-    }
-    if (_memoEditorController.showAutocomplete) {
-      _memoEditorController.dismissAutocomplete();
       return;
     }
     if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
@@ -574,15 +406,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
       return;
     }
     widget.workspace.clearBanner();
-  }
-
-  Future<void> _attachBlobToNewNote(MediaBlob blob) async {
-    final created = await widget.workspace.createNote(
-      imageBlobSha256s: <String>[blob.sha256],
-    );
-    if (created != null) {
-      widget.workspace.setDestination(BlinkNavDestination.notes);
-    }
   }
 
   @override
@@ -944,8 +767,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         ? null
         : () => widget.workspace.setSidebarCollapsed(true);
 
-    final isFileNative = widget.workspace.isFileNativeMode;
-
     switch (widget.workspace.destination) {
       case BlinkNavDestination.explorer:
         return BlinkFileExplorerSidebar(
@@ -962,72 +783,35 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             closeDrawerIfNeeded();
             unawaited(_openFileHistoryPanel(file));
           },
-          onOpenMigration: () {
-            closeDrawerIfNeeded();
-            unawaited(_openMigrationDialog());
-          },
           onManageVaults: () {
             closeDrawerIfNeeded();
             _openSettingsCategory(SettingsCategory.storage);
           },
         );
       case BlinkNavDestination.memos:
-        if (isFileNative) {
-          return BlinkFileMemosSidebar(
-            workspace: widget.workspace,
-            isDrawer: isDrawer,
-            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
-            onCollapse: onCollapse,
-          );
-        }
-        return BlinkMemosSidebar(
+        return BlinkFileMemosSidebar(
           workspace: widget.workspace,
           isDrawer: isDrawer,
           onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
           onCollapse: onCollapse,
         );
       case BlinkNavDestination.notes:
-        if (isFileNative) {
-          return BlinkFileNotesSidebar(
-            workspace: widget.workspace,
-            isDrawer: isDrawer,
-            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
-            onCollapse: onCollapse,
-          );
-        }
-        return BlinkNotesSidebar(
+        return BlinkFileNotesSidebar(
           workspace: widget.workspace,
           isDrawer: isDrawer,
           onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
           onCollapse: onCollapse,
         );
       case BlinkNavDestination.tasks:
-        if (isFileNative || widget.workspace.registeredVaults.length > 1) {
-          return BlinkFileTasksSidebar(
-            workspace: widget.workspace,
-            isDrawer: isDrawer,
-            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
-            onCollapse: onCollapse,
-          );
-        }
-        return BlinkTasksSidebar(
-          controller: _tasksController,
+        return BlinkFileTasksSidebar(
+          workspace: widget.workspace,
           isDrawer: isDrawer,
           onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
           onCollapse: onCollapse,
         );
       case BlinkNavDestination.files:
-        if (isFileNative) {
-          return BlinkFileMediaSidebar(
-            workspace: widget.workspace,
-            isDrawer: isDrawer,
-            onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
-            onCollapse: onCollapse,
-          );
-        }
-        return BlinkFilesSidebar(
+        return BlinkFileMediaSidebar(
           workspace: widget.workspace,
-          controller: _filesController,
           isDrawer: isDrawer,
           onItemSelected: isDrawer ? closeDrawerIfNeeded : null,
           onCollapse: onCollapse,
@@ -1205,13 +989,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
             label: '媒体',
           ),
           const Spacer(),
-          if (widget.workspace.requiresMigration ||
-              _migrationStatus?.needsRecovery == true ||
-              _migrationStatus?.rollbackEligibility?.eligible == true)
-            _buildDesktopRailMigrationAction(
-              tokens: tokens,
-              itemWidth: itemWidth,
-            ),
           railIconAction(
             itemKey: const Key('open_search_button'),
             icon: Icons.search_rounded,
@@ -1239,64 +1016,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     );
   }
 
-  Widget _buildDesktopRailMigrationAction({
-    required BlinkColorTokens tokens,
-    required double itemWidth,
-  }) {
-    final needsRecovery = _migrationStatus?.needsRecovery == true;
-    final isRollbackWindow =
-        !widget.workspace.requiresMigration &&
-        !needsRecovery &&
-        _migrationStatus?.rollbackEligibility?.eligible == true;
-    final tooltip = needsRecovery
-        ? '恢复未完成的格式迁移'
-        : isRollbackWindow
-        ? '迁移 30 天回滚与旧档管理'
-        : '升级为文件目录（format 2）';
-    final dotColor = needsRecovery ? tokens.statusWarn : tokens.accentPrimary;
-
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        key: const Key('desktop_rail_migration_entry'),
-        borderRadius: BorderRadius.circular(8),
-        onTap: () => unawaited(_openMigrationDialog()),
-        child: Container(
-          width: itemWidth,
-          height: 36,
-          margin: const EdgeInsets.symmetric(vertical: 2),
-          child: Stack(
-            alignment: Alignment.center,
-            children: <Widget>[
-              Icon(
-                needsRecovery
-                    ? Icons.restore_rounded
-                    : Icons.drive_file_move_outlined,
-                size: 19,
-                color: dotColor,
-              ),
-              Positioned(
-                top: 6,
-                right: 10,
-                child: Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    color: dotColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildMobileBottomBar(BlinkColorTokens tokens) {
     final active = widget.workspace.destination;
-    final useFileExplorerTab = !widget.workspace.isLegacyFormat1;
 
     Widget tab({
       required Key itemKey,
@@ -1311,9 +1032,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
         child: InkWell(
           key: itemKey,
           onTap: () {
-            if (destination == BlinkNavDestination.notes) {
-              widget.workspace.clearPendingMobileNoteOpen();
-            }
             if (destination == BlinkNavDestination.settings) {
               _suppressNextMobileSettingsAutoOpen = true;
             }
@@ -1357,26 +1075,15 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
               icon: Icons.bolt_rounded,
               label: '小记',
             ),
-            if (useFileExplorerTab)
-              tab(
-                itemKey: const Key('nav_explorer'),
-                destination: BlinkNavDestination.explorer,
-                icon: Icons.folder_outlined,
-                label: '文件',
-                selectedOverride:
-                    active == BlinkNavDestination.explorer ||
-                    active == BlinkNavDestination.notes,
-              )
-            else
-              tab(
-                itemKey: const Key('nav_notes'),
-                destination: BlinkNavDestination.notes,
-                icon: Icons.description_outlined,
-                label: '笔记',
-                selectedOverride:
-                    active == BlinkNavDestination.notes ||
-                    active == BlinkNavDestination.explorer,
-              ),
+            tab(
+              itemKey: const Key('nav_explorer'),
+              destination: BlinkNavDestination.explorer,
+              icon: Icons.folder_outlined,
+              label: '文件',
+              selectedOverride:
+                  active == BlinkNavDestination.explorer ||
+                  active == BlinkNavDestination.notes,
+            ),
             tab(
               itemKey: const Key('nav_tasks'),
               destination: BlinkNavDestination.tasks,
@@ -1407,32 +1114,8 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
     void expandSidebar() => widget.workspace.setSidebarCollapsed(false);
     void openSearch() => unawaited(_openSearchModal());
 
-    final isFileNative = widget.workspace.isFileNativeMode;
-
     switch (widget.workspace.destination) {
       case BlinkNavDestination.explorer:
-        if (!isFileNative) {
-          final legacyPage = BlinkLegacyExplorerPage(
-            workspace: widget.workspace,
-            onExpandSidebar: expandSidebar,
-            showExpandSidebarButton: showExpandSidebarButton,
-          );
-          if (isMobile ||
-              (!widget.workspace.requiresMigration &&
-                  _migrationStatus?.needsRecovery != true)) {
-            return legacyPage;
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Expanded(child: legacyPage),
-              _DesktopLegacyMigrationBar(
-                needsRecovery: _migrationStatus?.needsRecovery == true,
-                onOpenMigration: () => unawaited(_openMigrationDialog()),
-              ),
-            ],
-          );
-        }
         if (isMobile) {
           return BlinkMobileFilesPage(
             workspace: widget.workspace,
@@ -1449,18 +1132,7 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           onOpenHistory: (file) => unawaited(_openFileHistoryPanel(file)),
         );
       case BlinkNavDestination.memos:
-        if (isFileNative) {
-          return BlinkFileMemosPage(
-            workspace: widget.workspace,
-            isMobile: isMobile,
-            onOpenDrawer: openDrawer,
-            onExpandSidebar: expandSidebar,
-            showExpandSidebarButton: showExpandSidebarButton,
-            onOpenSearch: openSearch,
-            composerFocusNode: _memoComposerFocusNode,
-          );
-        }
-        return BlinkMemosPage(
+        return BlinkFileMemosPage(
           workspace: widget.workspace,
           isMobile: isMobile,
           onOpenDrawer: openDrawer,
@@ -1468,70 +1140,34 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           showExpandSidebarButton: showExpandSidebarButton,
           onOpenSearch: openSearch,
           composerFocusNode: _memoComposerFocusNode,
-          editor: _memoEditorController,
         );
       case BlinkNavDestination.notes:
-        if (isFileNative) {
-          if (isMobile) {
-            return BlinkMobileFilesPage(
-              workspace: widget.workspace,
-              onOpenSearch: openSearch,
-              onManageVaults: () =>
-                  _openSettingsCategory(SettingsCategory.storage),
-            );
-          }
-          return BlinkFileTabWorkbench(
+        if (isMobile) {
+          return BlinkMobileFilesPage(
             workspace: widget.workspace,
-            onExpandSidebar: expandSidebar,
-            showExpandSidebarButton: showExpandSidebarButton,
-            onNewNote: _flushAndCreateNote,
-            onOpenHistory: (file) => unawaited(_openFileHistoryPanel(file)),
+            onOpenSearch: openSearch,
+            onManageVaults: () =>
+                _openSettingsCategory(SettingsCategory.storage),
           );
         }
-        return BlinkNotesPage(
+        return BlinkFileTabWorkbench(
           workspace: widget.workspace,
-          isMobile: isMobile,
-          onOpenDrawer: openDrawer,
           onExpandSidebar: expandSidebar,
           showExpandSidebarButton: showExpandSidebarButton,
-          onOpenSearch: openSearch,
+          onNewNote: _flushAndCreateNote,
+          onOpenHistory: (file) => unawaited(_openFileHistoryPanel(file)),
         );
       case BlinkNavDestination.tasks:
-        if (isFileNative || widget.workspace.registeredVaults.length > 1) {
-          return BlinkFileTasksPage(
-            workspace: widget.workspace,
-            isMobile: isMobile,
-            onOpenDrawer: openDrawer,
-            onExpandSidebar: expandSidebar,
-            showExpandSidebarButton: showExpandSidebarButton,
-          );
-        }
-        return BlinkTasksPage(
-          controller: _tasksController,
+        return BlinkFileTasksPage(
           workspace: widget.workspace,
-          onJumpToEntry: (entryId) => unawaited(_jumpToEntryId(entryId)),
-          showInlineFilters: !showPersistentSidebar,
           isMobile: isMobile,
           onOpenDrawer: openDrawer,
-          onOpenSearch: openSearch,
           onExpandSidebar: expandSidebar,
           showExpandSidebarButton: showExpandSidebarButton,
         );
       case BlinkNavDestination.files:
-        if (isFileNative) {
-          return BlinkFileMediaPage(
-            workspace: widget.workspace,
-            isMobile: isMobile,
-            onOpenDrawer: openDrawer,
-            onExpandSidebar: expandSidebar,
-            showExpandSidebarButton: showExpandSidebarButton,
-          );
-        }
-        return BlinkFilesPage(
+        return BlinkFileMediaPage(
           workspace: widget.workspace,
-          controller: _filesController,
-          onAttachToNewEntry: (blob) => unawaited(_attachBlobToNewNote(blob)),
-          showInlineFilters: !showPersistentSidebar,
           isMobile: isMobile,
           onOpenDrawer: openDrawer,
           onExpandSidebar: expandSidebar,
@@ -1554,58 +1190,6 @@ class _BlinkWorkspaceShellState extends State<BlinkWorkspaceShell>
           },
         );
     }
-  }
-}
-
-class _DesktopLegacyMigrationBar extends StatelessWidget {
-  const _DesktopLegacyMigrationBar({
-    required this.needsRecovery,
-    required this.onOpenMigration,
-  });
-
-  final bool needsRecovery;
-  final VoidCallback onOpenMigration;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = BlinkColorTokens.of(context);
-    final accent = needsRecovery ? tokens.statusWarn : tokens.accentPrimary;
-    final bg = needsRecovery ? tokens.statusWarnSubtle : tokens.accentSubtle;
-
-    return Container(
-      key: const Key('desktop_legacy_explorer_migration_bar'),
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-      decoration: BoxDecoration(
-        color: bg,
-        border: Border(top: BorderSide(color: tokens.borderHairline, width: 1)),
-      ),
-      child: Row(
-        children: <Widget>[
-          Icon(
-            needsRecovery
-                ? Icons.restore_rounded
-                : Icons.drive_file_move_outlined,
-            size: 18,
-            color: accent,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              needsRecovery
-                  ? '检测到未完成的数据文件夹格式迁移任务，点击立即恢复到一致状态。'
-                  : '可一键演练并升级为文件即正本目录（format 2），默认先完整备份且 30 天内支持无损恢复。',
-              style: BlinkTypography.metaLabel(tokens, color: accent),
-            ),
-          ),
-          const SizedBox(width: 12),
-          FilledButton(
-            key: const Key('desktop_legacy_explorer_open_migration_button'),
-            onPressed: onOpenMigration,
-            child: Text(needsRecovery ? '立即恢复迁移' : '升级为文件目录'),
-          ),
-        ],
-      ),
-    );
   }
 }
 

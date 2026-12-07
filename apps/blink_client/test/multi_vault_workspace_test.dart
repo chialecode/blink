@@ -119,7 +119,6 @@ class _Harness {
       filePicker: const NoopBlinkFilePicker(),
       shellLauncher: RecordingOsShellLauncher(),
       syncController: sync,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: isMobilePlatform,
     );
     if (autoInitialize) {
@@ -158,7 +157,6 @@ void main() {
         addTearDown(h.dispose);
 
         expect(h.workspace.hasOpenVault, isTrue);
-        expect(h.workspace.isFileNativeMode, isTrue);
         expect(h.workspace.registeredVaults, hasLength(1));
 
         final entry = h.workspace.registeredVaults.single;
@@ -308,45 +306,50 @@ void main() {
         expect(await h2.workspace.resetToDefaultVault(), isFalse);
       });
 
-      test('never writes desktop.json during initialize when deferAppLocalWritesUntilMigrationRecovery is true', () async {
-        final tempRoot = Directory.systemTemp.createTempSync('blink_mv_defer_');
+      test('refuses raw format_version 1 vault.json on initialize with zero disk writes (DEC-040)', () async {
+        final tempRoot = Directory.systemTemp.createTempSync('blink_mv_f1ref_');
         addTearDown(() {
           try {
             tempRoot.deleteSync(recursive: true);
           } catch (_) {}
         });
-        final androidFiles = Directory(pathJoin(tempRoot.path, 'files'))
+        final dataRoot = Directory(pathJoin(tempRoot.path, 'data'))
           ..createSync(recursive: true);
-        final channelRoot = Directory(pathJoin(androidFiles.path, 'blink-dev'))
-          ..createSync(recursive: true);
-        final blinkDir = Directory(pathJoin(channelRoot.path, '.blink'))
-          ..createSync(recursive: true);
-        File(pathJoin(blinkDir.path, 'migration.json'))
-            .writeAsStringSync('{"phase":"committing","version":1}\n');
+        final paths = BlinkPaths(dataRoot: dataRoot);
+        paths.defaultVaultDir.createSync(recursive: true);
+        const rawLegacyJson =
+            '{"format_version":1,"schema_version":2,'
+            '"vault_id":"01950000-0000-7000-8000-000000000041",'
+            '"channel":"blink-dev","created_at_utc":"2026-11-22T00:00:00Z"}\n';
+        final vaultJsonFile = File(
+          pathJoin(
+            paths.defaultVaultDir.path,
+            FileVaultLayout.vaultJsonFileName,
+          ),
+        )..writeAsStringSync(rawLegacyJson);
 
-        final paths = BlinkPaths.resolve(
-          BlinkBuildInfo.normalized(channel: 'blink-dev'),
-          isAndroid: true,
-          androidFilesDir: androidFiles.path,
-          environment: const <String, String>{},
-        );
-        expect(paths.deferAppLocalWritesUntilMigrationRecovery, isTrue);
-        expect(paths.desktopSettingsFile.existsSync(), isFalse);
-
-        final h = await _Harness.create(
-          pathsOverride: paths,
-          isMobilePlatform: true,
-        );
+        final h = await _Harness.create(pathsOverride: paths);
         addTearDown(h.dispose);
 
-        expect(paths.desktopSettingsFile.existsSync(), isFalse);
-        expect(h.workspace.registeredVaults, isEmpty);
+        expect(h.workspace.hasOpenVault, isFalse);
+        expect(h.workspace.vaultErrorCode, BlinkErrorCode.protocolMismatch);
+        expect(
+          h.workspace.vaultErrorMessage,
+          contains('当前数据文件夹为不再支持的旧版格式，未做任何改动'),
+        );
+        // Strictly zero writes or modifications inside the legacy directory.
+        final entries = paths.defaultVaultDir
+            .listSync(recursive: true, followLinks: false)
+            .map((e) => e.path)
+            .toList();
+        expect(entries, <String>[vaultJsonFile.path]);
+        expect(vaultJsonFile.readAsStringSync(), rawLegacyJson);
       });
     },
   );
 
   group('Registry CRUD, Android co-rooted managed vaults & guardrails', () {
-    test('registerExistingVault indexes unbuilt F2 vault on background add, supports F1 & plain folder', () async {
+    test('registerExistingVault indexes unbuilt F2 vault, refuses legacy format 1 with zero writes, and initializes plain folder', () async {
       final h = await _Harness.create();
       addTearDown(h.dispose);
 
@@ -392,27 +395,46 @@ void main() {
         isTrue,
       );
 
-      // 2. Existing format 1 vault.
+      // 2. Raw format_version 1 vault.json is refused on both registration and direct switch with ZERO writes.
       final f1Dir = Directory(pathJoin(h.tempRoot.path, 'legacy_f1'))
         ..createSync(recursive: true);
-      final f1Vault = await VaultManager.open(
-        VaultConfig(
-          vaultDir: f1Dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      await f1Vault.raw.createEntry(bodyMd: '- [ ] 旧版格式待办');
-      final f1Id = f1Vault.metadata.vaultId;
-      await f1Vault.checkpointAndClose();
+      const rawF1Json =
+          '{"format_version":1,"schema_version":2,'
+          '"vault_id":"01950000-0000-7000-8000-000000000042",'
+          '"channel":"blink-dev","created_at_utc":"2026-11-22T00:00:00Z"}\n';
+      final f1VaultJson = File(
+        pathJoin(f1Dir.path, FileVaultLayout.vaultJsonFileName),
+      )..writeAsStringSync(rawF1Json);
+      final activeBeforeRefusal = h.workspace.activeRegisteredVault?.id;
 
       final addedF1 = await h.workspace.registerExistingVault(
         path: f1Dir.path,
         displayName: '旧格式归档库',
         switchImmediately: false,
       );
-      expect(addedF1, isNotNull);
-      expect(addedF1!.vaultId, f1Id);
+      expect(addedF1, isNull);
+      expect(h.workspace.vaultErrorCode, BlinkErrorCode.protocolMismatch);
+      expect(
+        h.workspace.vaultErrorMessage,
+        contains('当前数据文件夹为不再支持的旧版格式，未做任何改动'),
+      );
+
+      final switchedF1 = await h.workspace.switchVaultDirectory(f1Dir.path);
+      expect(switchedF1, isFalse);
+      expect(h.workspace.vaultErrorCode, BlinkErrorCode.protocolMismatch);
+      expect(
+        h.workspace.vaultErrorMessage,
+        contains('当前数据文件夹为不再支持的旧版格式，未做任何改动'),
+      );
+      expect(h.workspace.activeRegisteredVault?.id, activeBeforeRefusal);
+      expect(h.workspace.hasOpenVault, isTrue);
+      // Zero disk mutation on the refused legacy directory.
+      final f1Entries = f1Dir
+          .listSync(recursive: true, followLinks: false)
+          .map((e) => e.path)
+          .toList();
+      expect(f1Entries, <String>[f1VaultJson.path]);
+      expect(f1VaultJson.readAsStringSync(), rawF1Json);
 
       // 3. Plain folder initialized automatically (`allowInitializePlainFolder`).
       final plainDir = Directory(pathJoin(h.tempRoot.path, 'plain_notes'))

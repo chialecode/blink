@@ -672,23 +672,18 @@ class _BlinkGlobalTasksPageState extends State<BlinkGlobalTasksPage> {
         );
         return;
       }
-      if (widget.isMobile) {
-        if (result.file != null) {
-          await Navigator.of(context).push<void>(
-            MaterialPageRoute<void>(
-              builder: (_) => BlinkMobileFullscreenOpenerPage(
-                workspace: widget.workspace,
-                initialFileId: result.file!.fileId,
-                initialLineIndex: result.lineIndex,
-              ),
+      if (widget.isMobile && result.file != null) {
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => BlinkMobileFullscreenOpenerPage(
+              workspace: widget.workspace,
+              initialFileId: result.file!.fileId,
+              initialLineIndex: result.lineIndex,
             ),
-          );
-          if (mounted) {
-            widget.workspace.globalTasks.scheduleRefresh();
-          }
-        } else if (result.legacyEntryId != null &&
-            result.legacyEntryId!.isNotEmpty) {
-          await widget.workspace.openEntryById(result.legacyEntryId!);
+          ),
+        );
+        if (mounted) {
+          widget.workspace.globalTasks.scheduleRefresh();
         }
       }
     } finally {
@@ -698,7 +693,7 @@ class _BlinkGlobalTasksPageState extends State<BlinkGlobalTasksPage> {
 
   Future<void> _handleRevealInTree(GlobalVaultTask task) async {
     final relPath = task.osRelPath ?? task.relPath;
-    if (relPath == null || relPath.isEmpty || !task.isFormat2) {
+    if (relPath == null || relPath.isEmpty) {
       return;
     }
     if (_jumpInFlight) {
@@ -1666,9 +1661,7 @@ class _GlobalTaskRow extends StatelessWidget {
     final checkboxHitSize = isMobile ? 44.0 : 36.0;
     final moreHitSize = isMobile ? 44.0 : 32.0;
     final canRevealInTree =
-        !isMobile &&
-        task.isFormat2 &&
-        ((task.osRelPath ?? task.relPath)?.isNotEmpty ?? false);
+        !isMobile && ((task.osRelPath ?? task.relPath)?.isNotEmpty ?? false);
 
     return Container(
       key: Key('global_task_row_${task.globalKey}'),

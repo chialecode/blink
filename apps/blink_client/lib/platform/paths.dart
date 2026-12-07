@@ -1,39 +1,22 @@
 import 'dart:io';
 
-import 'package:blink_core/blink_core.dart';
-
 import 'package:blink_client/platform/build_info.dart';
 import 'package:blink_client/platform/windows/win32_bindings.dart';
 
-/// Read-only probe result for Android co-rooted app-local storage layout
-/// (`SPK-FV-05` R2 / `docs/design/file-vault.md` §2 & §10).
-enum VaultStorageRootLayout {
-  /// Format 1 (or desktop separate roots): `settings/` and `run/` sit under `dataRoot`.
-  format1Root,
-
-  /// Android co-rooted format 2 vault: `settings/`, `run/`, and `share_inbox/`
-  /// sit under `<channelRoot>/.blink/` so they are hidden, unindexed, and unsynced.
-  format2Internal,
-
-  /// Android co-rooted vault with `.blink/migration.json` in `committing`:
-  /// routes to `.blink/` and signals startup to finish commit roll-forward before writing settings.
-  migrationPendingCommitting,
-
-  /// Android co-rooted vault with `.blink/migration.json` in `rolling_back`:
-  /// signals startup to finish rollback roll-forward before writing settings.
-  migrationPendingRollback,
-}
-
-/// Resolves BLINK's 3-root directory architecture (`DEC-031`, `INV-06`):
+/// Resolves BLINK's 3-root directory architecture (`DEC-031`, `DEC-037`,
+/// `DEC-040`, `INV-06`):
 ///
 /// 1. **App local state (`dataRoot`)**: `settings/`, `run/`, `webview2/`,
 ///    `credentials/`, `logs/`, `cache/` — stored in OS app-local storage
 ///    (`%LOCALAPPDATA%\<identity>` on Windows, never `%APPDATA%` or `~/.blink`).
-/// 2. **Default portable vault (`defaultVaultDir`)**: `vault.json`, `db/`,
-///    `index/`, `blobs/`, `mirror/` — stored under the user's Documents folder
-///    (`<Documents>\<identity>` via `SHGetKnownFolderPath(FOLDERID_Documents)`
-///    on Windows) for installed builds, or inside `<dataRoot>/vault` when
-///    `BLINK_DATA_DIR` isolates the run.
+///    On Android co-rooted storage (`<AppFilesDir>/<channel>`), `settings/`,
+///    `run/`, `logs/`, and `share_inbox/` always live under `<dataRoot>/.blink/`.
+/// 2. **Default portable vault (`defaultVaultDir`)**: Format 2 file-native data
+///    folder (`vault.json`, `.blink/`, and real user files) stored under the
+///    user's Documents folder (`<Documents>\<identity>` via
+///    `SHGetKnownFolderPath(FOLDERID_Documents)` on Windows) for installed
+///    builds, or inside `<dataRoot>/vault` when `BLINK_DATA_DIR` isolates the
+///    run.
 /// 3. **Source-build sandbox (empty `BLINK_IDENTITY`)**: isolated under the
 ///    Git-ignored repository `<repoRoot>/.local/blink-dev/{app,vault}` (or
 ///    `<systemTemp>/blink-source-dev/{app,vault}` if outside a repository),
@@ -47,8 +30,6 @@ class BlinkPaths {
     Directory? cacheDir,
     Directory? noBackupDir,
     bool isAndroidCoRooted = false,
-    VaultStorageRootLayout storageRootLayout =
-        VaultStorageRootLayout.format1Root,
   }) : this._(
          dataRoot,
          defaultVaultDir,
@@ -60,7 +41,6 @@ class BlinkPaths {
          null,
          null,
          isAndroidCoRooted,
-         storageRootLayout,
        );
 
   const BlinkPaths._(
@@ -74,7 +54,6 @@ class BlinkPaths {
     this._isWindowsContext,
     this._canonicalBaseDir,
     this.isAndroidCoRooted,
-    this.storageRootLayout,
   );
 
   /// Resolves application local state and default portable vault paths from
@@ -258,7 +237,6 @@ class BlinkPaths {
       win,
       canonicalBase,
       false,
-      VaultStorageRootLayout.format1Root,
     );
 
     // Enforce channel isolation guard on all resolved roots.
@@ -278,43 +256,15 @@ class BlinkPaths {
     return result;
   }
 
-  /// Read-only startup probe for an Android co-rooted channel directory
-  /// (`SPK-FV-05` R2). Inspects `.blink/migration.json` and root `vault.json`
-  /// without creating any directory or writing any file so startup never
-  /// dirties the root directory before migration recovery / vault open.
-  static VaultStorageRootLayout probeVaultStorageRootLayout(
-    Directory channelRoot,
-  ) {
-    final phase = MigrationLogStore.probePhaseSync(channelRoot);
-    if (phase != null) {
-      switch (phase) {
-        case MigrationPhase.committing:
-          return VaultStorageRootLayout.migrationPendingCommitting;
-        case MigrationPhase.rollingBack:
-          return VaultStorageRootLayout.migrationPendingRollback;
-        case MigrationPhase.done:
-          return VaultStorageRootLayout.format2Internal;
-        case MigrationPhase.building:
-          return VaultStorageRootLayout.format1Root;
-      }
-    }
-
-    final vaultJsonFile = File(_joinPath(channelRoot.path, 'vault.json', '/'));
-    final probe = FileVaultMetaStore.probeSync(vaultJsonFile);
-    if (probe.kind == VaultJsonKind.format2 ||
-        probe.kind == VaultJsonKind.newer) {
-      return VaultStorageRootLayout.format2Internal;
-    }
-    return VaultStorageRootLayout.format1Root;
-  }
-
-  /// Resolves Android private sandbox roots (`docs/design/architecture.md` §4.1):
+  /// Resolves Android private sandbox roots (`docs/design/architecture.md` §4.1,
+  /// `DEC-040`):
   /// - `blink` channel -> `<AppFilesDir>/blink`
   /// - `blink-dev` channel -> `<AppFilesDir>/blink-dev`
   /// - LRU media cache -> `<AppCacheDir>/media`
   ///
-  /// For co-rooted format 2 vaults (`SPK-FV-05` R2), routes `settings/` and
-  /// `run/` into `<channelRoot>/.blink/`. Never falls back to ephemeral
+  /// For co-rooted Android vaults, always routes `settings/`, `run/`, `logs/`,
+  /// and `share_inbox/` into `<channelRoot>/.blink/` (including fresh installs
+  /// before `vault.json` exists). Never falls back to ephemeral
   /// `Directory.systemTemp`.
   static BlinkPaths _resolveAndroidPaths({
     required BlinkBuildInfo buildInfo,
@@ -368,7 +318,6 @@ class BlinkPaths {
     final Directory resolvedDefaultVaultDir;
     final Directory resolvedManagedVaultsRoot;
     final bool isCoRooted;
-    final VaultStorageRootLayout storageLayout;
     if (hasExplicitDataDir) {
       resolvedDataRoot = Directory(rawDataOverride);
       resolvedDefaultVaultDir = Directory(
@@ -378,7 +327,6 @@ class BlinkPaths {
         _joinPath(resolvedDataRoot.path, 'vaults', '/'),
       );
       isCoRooted = false;
-      storageLayout = VaultStorageRootLayout.format1Root;
     } else {
       final channelRoot = Directory(
         _joinPath(trimmedFilesDir, channelSegment, '/'),
@@ -391,7 +339,6 @@ class BlinkPaths {
         _joinPath(trimmedFilesDir, '$channelSegment-vaults', '/'),
       );
       isCoRooted = true;
-      storageLayout = probeVaultStorageRootLayout(channelRoot);
     }
 
     final trimmedCacheDir = androidCacheDir?.trim() ?? '';
@@ -415,7 +362,6 @@ class BlinkPaths {
       false,
       canonicalBase,
       isCoRooted,
-      storageLayout,
     );
 
     result.assertAllowedPath(resolvedDataRoot.path, label: 'dataRoot');
@@ -457,49 +403,9 @@ class BlinkPaths {
   /// channel root (`<AppFilesDir>/blink[-dev]`).
   final bool isAndroidCoRooted;
 
-  /// Active app-local storage routing detected for [dataRoot] (`SPK-FV-05` R2).
-  final VaultStorageRootLayout storageRootLayout;
-
-  /// `true` when Android co-rooted `settings/` and `run/` must live under
-  /// `<dataRoot>/.blink/` instead of `<dataRoot>/`.
-  bool get routesAppLocalIntoBlinkInternal =>
-      isAndroidCoRooted &&
-      (storageRootLayout == VaultStorageRootLayout.format2Internal ||
-          storageRootLayout ==
-              VaultStorageRootLayout.migrationPendingCommitting);
-
-  /// `true` when startup must finish an interrupted `committing` or
-  /// `rolling_back` migration before writing `settings/` or `run/` files
-  /// (`SPK-FV-05` C-05 / R2).
-  bool get deferAppLocalWritesUntilMigrationRecovery =>
-      isAndroidCoRooted &&
-      (storageRootLayout == VaultStorageRootLayout.migrationPendingCommitting ||
-          storageRootLayout == VaultStorageRootLayout.migrationPendingRollback);
-
-  /// Re-probes the disk layout after a migration commit or rollback on Android
-  /// so config/lifecycle handles hot-refresh without a restart (`SPK-FV-05` R2).
-  BlinkPaths refreshStorageLayout() {
-    if (!isAndroidCoRooted) {
-      return this;
-    }
-    final nextLayout = probeVaultStorageRootLayout(dataRoot);
-    if (nextLayout == storageRootLayout) {
-      return this;
-    }
-    return BlinkPaths._(
-      dataRoot,
-      _defaultVaultDir,
-      _managedVaultsRootDir,
-      vaultDirOverride,
-      _cacheDir,
-      noBackupDir,
-      _forbiddenRoots,
-      _isWindowsContext,
-      _canonicalBaseDir,
-      isAndroidCoRooted,
-      nextLayout,
-    );
-  }
+  /// `true` when Android co-rooted `settings/`, `run/`, `logs/`, and
+  /// `share_inbox/` live under `<dataRoot>/.blink/` (`DEC-040`).
+  bool get routesAppLocalIntoBlinkInternal => isAndroidCoRooted;
 
   String get _effectiveSep =>
       (_isWindowsContext ?? Platform.isWindows) ? r'\' : '/';

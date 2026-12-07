@@ -1644,7 +1644,6 @@ void main() {
         lifecycle: lifecycle,
         filePicker: const NoopBlinkFilePicker(),
         syncController: syncCtrl,
-        enableMirrorExporter: false,
       );
       await workspace.initialize();
       final mobileFiles = MobileFilesController(

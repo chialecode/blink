@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_theme.dart';
 import 'package:blink_client/application/editor_controller.dart';
+import 'package:blink_client/application/file_opener_registry.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/application/wysiwyg_document.dart';
 import 'package:blink_client/platform/build_info.dart';
@@ -16,11 +17,12 @@ import 'package:blink_client/platform/file_picker.dart';
 import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/paths.dart';
 import 'package:blink_client/ui/bfm_preview_view.dart';
+import 'package:blink_client/ui/default_file_openers.dart';
+import 'package:blink_client/ui/file_mode_views.dart';
 import 'package:blink_client/ui/markdown_editor.dart';
+import 'package:blink_client/ui/mobile_files_page.dart';
 
 import 'test_helpers.dart';
-
-import 'package:blink_client/ui/notes_page.dart';
 
 class _NoopWindowAdapter implements DesktopWindowAdapter {
   @override
@@ -446,7 +448,7 @@ void main() {
     Future<
       ({
         DesktopLifecycleController lifecycle,
-        VaultManager vault,
+        FileVault fileVault,
         BlinkWorkspaceController workspace,
       })
     >
@@ -469,35 +471,66 @@ void main() {
         trayAdapter: _NoopTrayAdapter(),
       );
       await lifecycle.initializeStartup(
-        const LaunchOptions(mode: LaunchMode.normal, quiet: false),
+        const LaunchOptions(mode: LaunchMode.normal, quiet: true),
       );
-      final vault = (await tester.runAsync(
-        () => VaultManager.open(
-          VaultConfig(
+      final fileVault = (await tester.runAsync(
+        () => FileVault.create(
+          FileVaultConfig(
             vaultDir: paths.vaultDir,
             expectedChannel: BlinkChannel.blinkDev,
-            enableMirrorExporter: false,
           ),
         ),
       ))!;
       final workspace = BlinkWorkspaceController(
         lifecycle: lifecycle,
         filePicker: _FakeFilePicker(),
-        initialVault: vault,
+        initialFileVault: fileVault,
         initialDestination: BlinkNavDestination.notes,
         initialNoteEditorMode: initialMode,
-        enableMirrorExporter: false,
+      );
+      ensureBuiltInFileOpenersRegistered(
+        registry: workspace.openerRegistry,
+        workspaceProvider: () => workspace,
       );
       await tester.runAsync(() => workspace.initialize());
       addTearDown(() async {
-        workspace.dispose();
         await tester.runAsync(() async {
-          if (vault.isOpen) {
-            await vault.checkpointAndClose();
+          await workspace.flushAndCloseForShutdown();
+          if (fileVault.isOpen) {
+            await fileVault.close();
           }
         });
+        workspace.dispose();
       });
-      return (lifecycle: lifecycle, vault: vault, workspace: workspace);
+      return (lifecycle: lifecycle, fileVault: fileVault, workspace: workspace);
+    }
+
+    FileOpenerContext buildOpenerContext(
+      BlinkWorkspaceController workspace,
+      FileVault fileVault,
+      VaultFileRecord file,
+    ) {
+      final latest = fileVault.repository.getFile(file.fileId) ?? file;
+      final isPrivate = fileVault.privacy.getPrivacy(latest.fileId).isPrivate;
+      return FileOpenerContext(
+        file: latest,
+        diskFile: fileVault.layout.fileOf(latest.osRelPath),
+        vault: fileVault,
+        isPrivate: isPrivate,
+        availableOpeners: workspace.openerRegistry.openersFor(latest),
+        activeOpenerId: FileOpenerIds.markdownEditor,
+        shellLauncher: workspace.shellLauncher,
+        siblingFiles: const <VaultFileRecord>[],
+        onSwitchOpener: (_) {},
+        onOpenFile: (_) {},
+        onRevealInTree: (_) {},
+        onRevealInSystemExplorer: (_) async {},
+        onOpenWithDefaultApp: (_) async {},
+        onCopyPath: (_) async {},
+        onMoveToTrash: (_) async {},
+        onNotifyBanner: (msg, {bool isError = false}) =>
+            workspace.showBanner(msg, isError: isError),
+      );
     }
 
     testWidgets(
@@ -505,7 +538,7 @@ void main() {
       (tester) async {
         final fixture = await createWorkspaceFixture(tester);
         final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(
+          () => fixture.workspace.fileWorkspace.createNewNote(
             bodyMd: '# 我的长笔记\n\n包含 **加粗** 和 ==高亮==\n\n- 要点一\n\n> 灵感引用',
           ),
         ))!;
@@ -516,7 +549,11 @@ void main() {
             home: Scaffold(
               body: BlinkMarkdownEditor(
                 workspace: fixture.workspace,
-                entry: note,
+                fileOpenerContext: buildOpenerContext(
+                  fixture.workspace,
+                  fixture.fileVault,
+                  note,
+                ),
               ),
             ),
           ),
@@ -560,7 +597,7 @@ void main() {
       (tester) async {
         final fixture = await createWorkspaceFixture(tester);
         final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: ''),
+          () => fixture.workspace.fileWorkspace.createNewNote(bodyMd: ''),
         ))!;
 
         await tester.pumpWidget(
@@ -569,7 +606,11 @@ void main() {
             home: Scaffold(
               body: BlinkMarkdownEditor(
                 workspace: fixture.workspace,
-                entry: note,
+                fileOpenerContext: buildOpenerContext(
+                  fixture.workspace,
+                  fixture.fileVault,
+                  note,
+                ),
               ),
             ),
           ),
@@ -662,7 +703,8 @@ void main() {
         final fixture = await createWorkspaceFixture(tester);
         const initialMd = '# 双模式测试\n\n第一段包含 **加粗**。\n\n- [ ] 待办项';
         final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: initialMd),
+          () =>
+              fixture.workspace.fileWorkspace.createNewNote(bodyMd: initialMd),
         ))!;
 
         await tester.pumpWidget(
@@ -671,7 +713,11 @@ void main() {
             home: Scaffold(
               body: BlinkMarkdownEditor(
                 workspace: fixture.workspace,
-                entry: note,
+                fileOpenerContext: buildOpenerContext(
+                  fixture.workspace,
+                  fixture.fileVault,
+                  note,
+                ),
               ),
             ),
           ),
@@ -725,7 +771,7 @@ void main() {
       (tester) async {
         final fixture = await createWorkspaceFixture(tester);
         final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: ''),
+          () => fixture.workspace.fileWorkspace.createNewNote(bodyMd: ''),
         ))!;
 
         await tester.pumpWidget(
@@ -734,7 +780,11 @@ void main() {
             home: Scaffold(
               body: BlinkMarkdownEditor(
                 workspace: fixture.workspace,
-                entry: note,
+                fileOpenerContext: buildOpenerContext(
+                  fixture.workspace,
+                  fixture.fileVault,
+                  note,
+                ),
               ),
             ),
           ),
@@ -875,19 +925,20 @@ void main() {
     );
 
     testWidgets(
-      'trashed note shows read-only restore/purge banner and BlinkNotesSidebar/Page work end-to-end',
+      'trashed note restores cleanly and BlinkFileNotesSidebar shows permanent local trash with zero 30-day copy',
       (tester) async {
         final fixture = await createWorkspaceFixture(tester);
         final created = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: '# 待删除笔记\n\n正文内容'),
+          () => fixture.workspace.fileWorkspace.createNewNote(
+            title: '待删除笔记',
+            bodyMd: '# 待删除笔记\n\n正文内容',
+          ),
         ))!;
         await tester.runAsync(
-          () => fixture.workspace.softDeleteEntry(created.id),
+          () => fixture.workspace.fileWorkspace.moveToTrash(created.osRelPath),
         );
-        final trashed = (await tester.runAsync(
-          () =>
-              fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
-        ))!;
+        expect(fixture.workspace.fileWorkspace.trashItems, hasLength(1));
+        final trashItem = fixture.workspace.fileWorkspace.trashItems.first;
 
         await tester.pumpWidget(
           MaterialApp(
@@ -897,13 +948,10 @@ void main() {
                 children: <Widget>[
                   SizedBox(
                     width: 260,
-                    child: BlinkNotesSidebar(workspace: fixture.workspace),
+                    child: BlinkFileNotesSidebar(workspace: fixture.workspace),
                   ),
                   Expanded(
-                    child: BlinkMarkdownEditor(
-                      workspace: fixture.workspace,
-                      entry: trashed,
-                    ),
+                    child: BlinkFileTabWorkbench(workspace: fixture.workspace),
                   ),
                 ],
               ),
@@ -912,49 +960,45 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const Key('note_trash_banner')), findsOneWidget);
-        expect(find.text('此笔记在回收站中，不清理将一直保留'), findsOneWidget);
-        expect(find.textContaining('30 天'), findsNothing);
-        expect(
-          find.byKey(const Key('note_trash_restore_button')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const Key('note_trash_purge_button')),
-          findsOneWidget,
-        );
-        expect(find.byType(TextField), findsNothing);
-
-        // Permanent delete always asks first; cancelling keeps the note in trash.
-        await tester.tap(find.byKey(const Key('note_trash_purge_button')));
-        await tester.pumpAndSettle();
-        expect(find.text('彻底删除这篇笔记？'), findsOneWidget);
-        await tester.tap(find.byKey(const Key('trash_purge_cancel')));
-        await tester.pumpAndSettle();
-        final stillTrashed = await tester.runAsync(
-          () =>
-              fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
-        );
-        expect(stillTrashed, isNotNull);
-        expect(stillTrashed!.isDeleted, isTrue);
-
         // Sidebar filter pills and new note button exist with expected keys.
         expect(find.byKey(const Key('new_note_button')), findsOneWidget);
         expect(find.byKey(const Key('notes_filter_all')), findsOneWidget);
         expect(find.byKey(const Key('notes_filter_private')), findsOneWidget);
         expect(find.byKey(const Key('notes_filter_trash')), findsOneWidget);
 
-        // Tapping restore restores the entry in the vault.
-        await tester.tap(find.byKey(const Key('note_trash_restore_button')));
-        await pumpUntilAsync(tester, () async {
-          final entry = await fixture.vault.raw.getEntryById(created.id);
-          return entry != null && !entry.isDeleted;
-        });
-        final restored = await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(created.id),
+        await tester.tap(find.byKey(const Key('notes_filter_trash')));
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('30 天'), findsNothing);
+        expect(
+          find.byKey(const Key('file_trash_empty_button')),
+          findsOneWidget,
         );
-        expect(restored, isNotNull);
-        expect(restored!.isDeleted, isFalse);
+        expect(
+          find.byKey(Key('file_trash_restore_${trashItem.trashId}')),
+          findsOneWidget,
+        );
+
+        // Empty trash always asks first; cancelling keeps the note in trash.
+        await tester.tap(find.byKey(const Key('file_trash_empty_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('清空回收站？'), findsOneWidget);
+        await tester.tap(find.byKey(const Key('file_trash_empty_cancel')));
+        await tester.pumpAndSettle();
+        expect(fixture.workspace.fileWorkspace.trashItems, hasLength(1));
+
+        // Tapping restore restores the file back onto disk cleanly.
+        await tester.tap(
+          find.byKey(Key('file_trash_restore_${trashItem.trashId}')),
+        );
+        await pumpUntil(
+          tester,
+          () => fixture.workspace.fileWorkspace.trashItems.isEmpty,
+        );
+        expect(
+          fixture.fileVault.layout.fileOf(created.osRelPath).existsSync(),
+          isTrue,
+        );
       },
     );
 
@@ -963,56 +1007,55 @@ void main() {
     ) async {
       final fixture = await createWorkspaceFixture(tester);
       final created = (await tester.runAsync(
-        () => fixture.workspace.createNote(bodyMd: '# 彻底删除确认\n\n正文'),
+        () => fixture.workspace.fileWorkspace.createNewNote(
+          title: '彻底删除确认',
+          bodyMd: '# 彻底删除确认\n\n正文',
+        ),
       ))!;
       await tester.runAsync(
-        () => fixture.workspace.softDeleteEntry(created.id),
+        () => fixture.workspace.fileWorkspace.moveToTrash(created.osRelPath),
       );
-      final trashed = (await tester.runAsync(
-        () => fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
-      ))!;
+      final trashItem = fixture.workspace.fileWorkspace.trashItems.first;
+      fixture.workspace.selectMemoFilter(MemoFilterKind.trash);
 
       await tester.pumpWidget(
         MaterialApp(
           theme: BlinkTheme.day(),
           home: Scaffold(
-            body: BlinkMarkdownEditor(
-              workspace: fixture.workspace,
-              entry: trashed,
-            ),
+            body: BlinkFileMemosPage(workspace: fixture.workspace),
           ),
         ),
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('note_trash_purge_button')));
+      await tester.tap(
+        find.byKey(Key('file_trash_purge_${trashItem.trashId}')),
+      );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('trash_purge_confirm')));
-      await pumpUntilAsync(
+      await tester.tap(find.byKey(const Key('file_trash_purge_confirm')));
+      await pumpUntil(
         tester,
-        () async =>
-            (await fixture.vault.raw.getEntryById(
-              created.id,
-              includeDeleted: true,
-            )) ==
-            null,
+        () => fixture.workspace.fileWorkspace.trashItems.isEmpty,
       );
 
-      final purged = await tester.runAsync(
-        () => fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
+      expect(
+        fixture.fileVault.layout.fileOf(created.osRelPath).existsSync(),
+        isFalse,
       );
-      expect(purged, isNull);
+      expect(fixture.fileVault.trash.listItems(), isEmpty);
     });
 
     testWidgets(
-      'P0 #1: disposed BlinkMarkdownEditor unregisters shutdown hook and never overwrites newer raw edits (INV-01)',
+      'P0 #1: disposed BlinkMarkdownEditor unregisters shutdown hook and never overwrites newer edits (INV-01)',
       (tester) async {
         final fixture = await createWorkspaceFixture(
           tester,
           initialMode: NoteEditorMode.source,
         );
         final created = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: '# 初始标题\n\n- [ ] 待办'),
+          () => fixture.workspace.fileWorkspace.createNewNote(
+            bodyMd: '# 初始标题\n\n- [ ] 待办',
+          ),
         ))!;
 
         await tester.pumpWidget(
@@ -1021,7 +1064,11 @@ void main() {
             home: Scaffold(
               body: BlinkMarkdownEditor(
                 workspace: fixture.workspace,
-                entry: created,
+                fileOpenerContext: buildOpenerContext(
+                  fixture.workspace,
+                  fixture.fileVault,
+                  created,
+                ),
               ),
             ),
           ),
@@ -1039,22 +1086,31 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(theme: BlinkTheme.day(), home: const SizedBox.shrink()),
         );
-        await _drainIo(tester);
+        await _drainIo(
+          tester,
+          until: () => fixture.workspace.fileWorkspace.allNotes.any(
+            (n) =>
+                n.record.fileId == created.fileId &&
+                n.displayTitle == 'Dirty in Source Mode',
+          ),
+        );
 
         // Simulate newer update made elsewhere (e.g. Tasks toggle or sync).
         const newerBody = '# NEWER EDIT FROM TASKS\n\n- [x] Done';
         await tester.runAsync(
-          () => fixture.workspace.updateNote(created.id, bodyMd: newerBody),
+          () => fixture.workspace.fileWorkspace.updateMarkdownFile(
+            fileId: created.fileId,
+            bodyMd: newerBody,
+          ),
         );
 
         // Trigger shutdown draft flush hooks — disposed editor MUST NOT overwrite!
         await tester.runAsync(() => fixture.workspace.flushPendingDrafts());
 
-        final persisted = await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(created.id),
-        );
-        expect(persisted, isNotNull);
-        expect(persisted!.bodyMd, newerBody);
+        final diskContent = fixture.fileVault.layout
+            .fileOf(created.osRelPath)
+            .readAsStringSync();
+        expect(diskContent, newerBody);
       },
     );
 
@@ -1063,7 +1119,7 @@ void main() {
       (tester) async {
         final fixture = await createWorkspaceFixture(tester);
         final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: ''),
+          () => fixture.workspace.fileWorkspace.createNewNote(bodyMd: ''),
         ))!;
 
         await tester.pumpWidget(
@@ -1072,7 +1128,11 @@ void main() {
             home: Scaffold(
               body: BlinkMarkdownEditor(
                 workspace: fixture.workspace,
-                entry: note,
+                fileOpenerContext: buildOpenerContext(
+                  fixture.workspace,
+                  fixture.fileVault,
+                  note,
+                ),
               ),
             ),
           ),
@@ -1145,60 +1205,57 @@ void main() {
     );
 
     testWidgets(
-      'P2 #7: mobile external jump auto-opens BlinkMobileNoteEditorScreen once and returning keeps note highlighted without loop',
+      'P2 #7: mobile files list opens BlinkMobileFullscreenOpenerPage cleanly and back returns without re-push loop',
       (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
         final fixture = await createWorkspaceFixture(tester);
-        final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: '# 外部跳转笔记\n\n正文内容'),
-        ))!;
-        // Clear pending open to simulate browsing the list first.
-        fixture.workspace.clearPendingMobileNoteOpen();
+        await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.createNewNote(
+            folderOsRelPath: '',
+            title: '外部跳转笔记',
+            bodyMd: '# 外部跳转笔记\n\n正文内容',
+          ),
+        );
 
         await tester.pumpWidget(
           MaterialApp(
             theme: BlinkTheme.day(),
             home: Scaffold(
-              body: BlinkNotesPage(
-                workspace: fixture.workspace,
-                isMobile: true,
-              ),
+              body: BlinkMobileFilesPage(workspace: fixture.workspace),
             ),
           ),
         );
         await tester.pumpAndSettle();
 
-        // Initially shows mobile list with the selected note highlighted.
-        expect(find.byKey(const Key('mobile_notes_header')), findsOneWidget);
+        expect(find.byKey(const Key('mobile_files_page')), findsOneWidget);
         expect(
-          find.byKey(const Key('mobile_note_editor_screen')),
+          find.byKey(const Key('mobile_fullscreen_opener_page')),
           findsNothing,
         );
-        final listTileMaterial = tester.widget<Material>(
-          find
-              .ancestor(
-                of: find.byKey(Key('note_list_item_${note.id}')),
-                matching: find.byType(Material),
-              )
-              .first,
-        );
-        expect(listTileMaterial.color, BlinkColorTokens.day.accentSubtle);
+        expect(find.text('外部跳转笔记'), findsWidgets);
 
-        // External jump (`openEntryById`) auto-pushes BlinkMobileNoteEditorScreen.
-        await tester.runAsync(() => fixture.workspace.openEntryById(note.id));
-        await tester.pumpAndSettle();
+        await tester.tap(find.text('外部跳转笔记').first);
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('blink_markdown_editor')),
+        );
         expect(
-          find.byKey(const Key('mobile_note_editor_screen')),
+          find.byKey(const Key('mobile_fullscreen_opener_page')),
           findsOneWidget,
         );
+        expect(find.byKey(const Key('blink_markdown_editor')), findsOneWidget);
 
-        // Tapping `< 返回` returns cleanly to mobile notes list with ZERO re-push loop!
-        await tester.tap(find.byKey(const Key('mobile_note_back_button')));
+        // Tapping back returns cleanly to mobile files list with ZERO re-push loop!
+        await tester.tap(find.byKey(const Key('mobile_opener_back_button')));
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const Key('mobile_note_editor_screen')),
+          find.byKey(const Key('mobile_fullscreen_opener_page')),
           findsNothing,
         );
-        expect(find.byKey(const Key('mobile_notes_header')), findsOneWidget);
+        expect(find.byKey(const Key('mobile_files_page')), findsOneWidget);
       },
     );
 
@@ -1207,30 +1264,48 @@ void main() {
       (tester) async {
         final fixture = await createWorkspaceFixture(tester);
         final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(
+          () => fixture.workspace.fileWorkspace.createNewNote(
+            title: '私密设计稿',
             bodyMd: '# 私密设计稿 #private\n\n- [ ] 核对核心隐私链路',
             isPrivate: true,
           ),
         ))!;
-        expect(note.isPrivate, isTrue);
-        expect(fixture.workspace.privateNoteCount, 1);
+        expect(
+          fixture.fileVault.privacy.getPrivacy(note.fileId).isPrivate,
+          isTrue,
+        );
+        expect(
+          fixture.workspace.fileWorkspace.allNotes
+              .where((n) => n.isPrivate)
+              .length,
+          1,
+        );
 
         await tester.pumpWidget(
           MaterialApp(
             theme: BlinkTheme.day(),
             home: Scaffold(
               body: ListenableBuilder(
-                listenable: fixture.workspace,
+                listenable: Listenable.merge(<Listenable>[
+                  fixture.workspace,
+                  fixture.workspace.fileWorkspace,
+                ]),
                 builder: (context, _) => Row(
                   children: <Widget>[
                     SizedBox(
                       width: 260,
-                      child: BlinkNotesSidebar(workspace: fixture.workspace),
+                      child: BlinkFileNotesSidebar(
+                        workspace: fixture.workspace,
+                      ),
                     ),
                     Expanded(
                       child: BlinkMarkdownEditor(
                         workspace: fixture.workspace,
-                        entry: fixture.workspace.selectedNote,
+                        fileOpenerContext: buildOpenerContext(
+                          fixture.workspace,
+                          fixture.fileVault,
+                          note,
+                        ),
                       ),
                     ),
                   ],
@@ -1244,7 +1319,7 @@ void main() {
         // Initially hidden from normalOnly search.
         expect(
           await tester.runAsync(
-            () => fixture.vault.search.search(
+            () => fixture.fileVault.search.search(
               '私密设计稿',
               scope: PrivacyScope.normalOnly,
             ),
@@ -1252,68 +1327,69 @@ void main() {
           isEmpty,
         );
 
-        // Toggle 私密 OFF -> strips `#private`, persists `isPrivate: false`, migrates FTS & tasks!
+        // Toggle 私密 OFF -> strips `#private`, persists non-private, migrates FTS & tasks!
         await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
-        await pumpUntilAsync(tester, () async {
-          final e = await fixture.vault.raw.getEntryById(note.id);
-          return e != null &&
-              !e.isPrivate &&
-              fixture.workspace.privateNoteCount == 0;
-        });
+        await pumpUntil(
+          tester,
+          () =>
+              !fixture.fileVault.privacy.getPrivacy(note.fileId).isPrivate &&
+              fixture.workspace.fileWorkspace.allNotes
+                  .where((n) => n.isPrivate)
+                  .isEmpty,
+        );
 
-        final afterCancel = (await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(note.id),
-        ))!;
-        expect(afterCancel.isPrivate, isFalse);
-        expect(afterCancel.bodyMd, isNot(contains('#private')));
-        expect(afterCancel.bodyMd, contains('私密设计稿'));
-        expect(afterCancel.bodyMd, contains('核对核心隐私链路'));
-        expect(fixture.workspace.privateNoteCount, 0);
+        final afterBody = fixture.fileVault.layout
+            .fileOf(note.osRelPath)
+            .readAsStringSync();
+        expect(
+          fixture.fileVault.privacy.getPrivacy(note.fileId).isPrivate,
+          isFalse,
+        );
+        expect(afterBody, isNot(contains('#private')));
+        expect(afterBody, contains('私密设计稿'));
+        expect(afterBody, contains('核对核心隐私链路'));
 
         final normalHits = (await tester.runAsync(
-          () => fixture.vault.search.search(
+          () => fixture.fileVault.search.search(
             '私密设计稿',
             scope: PrivacyScope.normalOnly,
           ),
         ))!;
-        expect(normalHits.map((h) => h.docId), contains(note.id));
+        expect(normalHits.map((h) => h.fileId), contains(note.fileId));
 
-        final tasks = (await tester.runAsync(
-          () => fixture.vault.raw.listTasks(),
-        ))!;
+        final tasks = fixture.fileVault.repository.listTasks();
         expect(tasks, hasLength(1));
         expect(tasks.first.isPrivate, isFalse);
 
         // Toggle 私密 back ON (lock only, no `#private` token), then back OFF cleanly!
         await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
-        await pumpUntilAsync(tester, () async {
-          final e = await fixture.vault.raw.getEntryById(note.id);
-          return e != null &&
-              e.isPrivate &&
-              fixture.workspace.privateNoteCount == 1;
-        });
+        await pumpUntil(
+          tester,
+          () =>
+              fixture.fileVault.privacy.getPrivacy(note.fileId).isPrivate &&
+              fixture.workspace.fileWorkspace.allNotes
+                      .where((n) => n.isPrivate)
+                      .length ==
+                  1,
+        );
         expect(
-          (await tester.runAsync(
-            () => fixture.vault.raw.getEntryById(note.id),
-          ))!.isPrivate,
+          fixture.fileVault.privacy.getPrivacy(note.fileId).isPrivate,
           isTrue,
         );
-        expect(fixture.workspace.privateNoteCount, 1);
 
         await tester.tap(find.byKey(const Key('note_editor_private_toggle')));
-        await pumpUntilAsync(tester, () async {
-          final e = await fixture.vault.raw.getEntryById(note.id);
-          return e != null &&
-              !e.isPrivate &&
-              fixture.workspace.privateNoteCount == 0;
-        });
+        await pumpUntil(
+          tester,
+          () =>
+              !fixture.fileVault.privacy.getPrivacy(note.fileId).isPrivate &&
+              fixture.workspace.fileWorkspace.allNotes
+                  .where((n) => n.isPrivate)
+                  .isEmpty,
+        );
         expect(
-          (await tester.runAsync(
-            () => fixture.vault.raw.getEntryById(note.id),
-          ))!.isPrivate,
+          fixture.fileVault.privacy.getPrivacy(note.fileId).isPrivate,
           isFalse,
         );
-        expect(fixture.workspace.privateNoteCount, 0);
       },
     );
 
@@ -1322,7 +1398,9 @@ void main() {
       (tester) async {
         final fixture = await createWorkspaceFixture(tester);
         final note = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: '# 窄栏底部工具栏测试\n\n正文'),
+          () => fixture.workspace.fileWorkspace.createNewNote(
+            bodyMd: '# 窄栏底部工具栏测试\n\n正文',
+          ),
         ))!;
 
         await tester.pumpWidget(
@@ -1334,7 +1412,11 @@ void main() {
                 height: 500,
                 child: BlinkMarkdownEditor(
                   workspace: fixture.workspace,
-                  entry: note,
+                  fileOpenerContext: buildOpenerContext(
+                    fixture.workspace,
+                    fixture.fileVault,
+                    note,
+                  ),
                 ),
               ),
             ),

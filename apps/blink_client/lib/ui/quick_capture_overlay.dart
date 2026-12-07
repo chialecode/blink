@@ -103,39 +103,20 @@ class _BlinkQuickCaptureOverlayState extends State<BlinkQuickCaptureOverlay> {
     setState(() => _submitting = true);
     try {
       final isPrivate = widget.workspace.fileWorkspace.quickCapturePrivate;
-      if (widget.workspace.isFileNativeMode) {
-        final created = await widget.workspace.fileWorkspace.createBlink(
-          bodyMd: text,
-          isPrivate: isPrivate,
+      final created = await widget.workspace.fileWorkspace.createBlink(
+        bodyMd: text,
+        isPrivate: isPrivate,
+      );
+      if (created != null && mounted) {
+        widget.workspace.fileWorkspace.clearQuickCaptureDraft();
+        widget.onClose();
+        widget.workspace.fileWorkspace.showToast(
+          '已存入小记',
+          actionLabel: '查看',
+          onAction: () async {
+            widget.workspace.setDestination(BlinkNavDestination.memos);
+          },
         );
-        if (created != null && mounted) {
-          widget.workspace.fileWorkspace.clearQuickCaptureDraft();
-          widget.onClose();
-          widget.workspace.fileWorkspace.showToast(
-            '已存入小记',
-            actionLabel: '查看',
-            onAction: () async {
-              widget.workspace.setDestination(BlinkNavDestination.memos);
-            },
-          );
-        }
-      } else {
-        final created = await widget.workspace.createEntry(
-          bodyMd: text,
-          entryKind: EntryKind.blink,
-          privacyLocked: isPrivate,
-        );
-        if (created != null && mounted) {
-          widget.workspace.fileWorkspace.clearQuickCaptureDraft();
-          widget.onClose();
-          widget.workspace.fileWorkspace.showToast(
-            '已存入小记',
-            actionLabel: '查看',
-            onAction: () async {
-              widget.workspace.setDestination(BlinkNavDestination.memos);
-            },
-          );
-        }
       }
     } finally {
       if (mounted) {

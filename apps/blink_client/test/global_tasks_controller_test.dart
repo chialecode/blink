@@ -103,7 +103,6 @@ class _TasksHarness {
       filePicker: const NoopBlinkFilePicker(),
       shellLauncher: RecordingOsShellLauncher(),
       syncController: sync,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();
@@ -141,7 +140,7 @@ Future<VaultFileRecord> _writeAndDerive(
 
 void main() {
   group('BlinkGlobalTasksController cross-vault aggregation & filtering', () {
-    test('aggregates across multiple F2 vaults + mixed F1 vault, computes filter counts, and respects .blink-rules.json exclude-from-tasks', () async {
+    test('aggregates across multiple F2 vaults, computes filter counts, and respects .blink-rules.json exclude-from-tasks', () async {
       final h = await _TasksHarness.create();
       addTearDown(h.dispose);
 
@@ -218,25 +217,25 @@ void main() {
       );
       expect(vault2Entry, isNotNull);
 
-      // Vault 3 (inactive legacy F1): cancelled + open tasks.
-      final vault3Dir = Directory(pathJoin(h.tempRoot.path, 'archive_f1'))
-        ..createSync(recursive: true);
-      final f1 = await VaultManager.open(
-        VaultConfig(
+      // Vault 3 (inactive F2): cancelled + open tasks.
+      final vault3Dir = Directory(pathJoin(h.tempRoot.path, 'archive_f2'));
+      final fv3 = await FileVault.create(
+        FileVaultConfig(
           vaultDir: vault3Dir,
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
         ),
       );
-      await f1.raw.createEntry(
-        bodyMd: '# 历史笔记\n- [ ] 核对旧格式待办\n- [-] 取消的旧事项',
-        entryKind: EntryKind.diary,
+      await _writeAndDerive(
+        fv3,
+        '历史笔记.md',
+        '# 历史笔记\n- [ ] 核对归档待办\n- [-] 取消的旧事项\n',
       );
-      await f1.checkpointAndClose();
+      await fv3.scanAndDerive();
+      await fv3.close();
 
       final vault3Entry = await h.workspace.registerExistingVault(
         path: vault3Dir.path,
-        displayName: '历史格式库',
+        displayName: '历史归档库',
         switchImmediately: false,
       );
       expect(vault3Entry, isNotNull);
@@ -510,53 +509,38 @@ void main() {
       expect(h.workspace.destination, BlinkNavDestination.tasks);
     });
 
-    test('jumpToTaskSource supports legacy format 1 vault and aborts cleanly on missing vault', () async {
+    test('jumpToTaskSource aborts cleanly on missing vault while keeping active vault open', () async {
       final h = await _TasksHarness.create();
       addTearDown(h.dispose);
 
       final primaryEntry = h.workspace.activeRegisteredVault!;
 
-      // Create legacy format 1 vault with an entry containing a task.
-      final f1Dir = Directory(pathJoin(h.tempRoot.path, 'jump_f1'))
-        ..createSync(recursive: true);
-      final f1 = await VaultManager.open(
-        VaultConfig(
-          vaultDir: f1Dir,
+      final secondaryDir = Directory(pathJoin(h.tempRoot.path, 'jump_missing'));
+      final fv2 = await FileVault.create(
+        FileVaultConfig(
+          vaultDir: secondaryDir,
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
         ),
       );
-      final entry = await f1.raw.createEntry(
-        bodyMd: '# 旧笔记\n- [ ] 旧库回跳任务',
-        entryKind: EntryKind.diary,
-      );
-      await f1.checkpointAndClose();
+      await _writeAndDerive(fv2, '笔记/待办源.md', '# 待办源\n- [ ] 跨库回跳任务\n');
+      await fv2.scanAndDerive();
+      await fv2.close();
 
-      final f1Entry = await h.workspace.registerExistingVault(
-        path: f1Dir.path,
-        displayName: '旧版库',
+      final secondaryEntry = await h.workspace.registerExistingVault(
+        path: secondaryDir.path,
+        displayName: '外部库',
         switchImmediately: false,
       );
-      expect(f1Entry, isNotNull);
+      expect(secondaryEntry, isNotNull);
 
       await h.workspace.globalTasks.refresh(force: true);
-      final f1Task = h.workspace.globalTasks.allTasks.firstWhere(
-        (t) => t.title == '旧库回跳任务',
+      final task = h.workspace.globalTasks.allTasks.firstWhere(
+        (t) => t.title == '跨库回跳任务',
       );
 
-      final jumpResult = await h.workspace.jumpToTaskSource(f1Task);
-      expect(jumpResult.success, isTrue);
-      expect(jumpResult.legacyEntryId, entry.id);
-      expect(h.workspace.isLegacyFormat1, isTrue);
-      expect(h.workspace.selectedNoteId, entry.id);
-
-      // Switch back to primary, remove f1 directory on disk -> jump fails honestly keeping primary open.
-      expect(
-        await h.workspace.switchToRegisteredVault(primaryEntry.id),
-        isTrue,
-      );
-      f1Dir.deleteSync(recursive: true);
-      final failedJump = await h.workspace.jumpToTaskSource(f1Task);
+      // Remove directory on disk -> jump fails honestly keeping primary open.
+      secondaryDir.deleteSync(recursive: true);
+      final failedJump = await h.workspace.jumpToTaskSource(task);
       expect(failedJump.success, isFalse);
       expect(failedJump.errorMessage, isNotNull);
       expect(h.workspace.activeRegisteredVault?.id, primaryEntry.id);

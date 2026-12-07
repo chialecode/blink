@@ -279,7 +279,7 @@ void main() {
     Future<
       ({
         DesktopLifecycleController lifecycle,
-        VaultManager vault,
+        FileVault fileVault,
         BlinkWorkspaceController workspace,
         _FakeFilePicker picker,
       })
@@ -287,7 +287,6 @@ void main() {
     createFixture(
       WidgetTester tester, {
       String channel = 'blink-dev',
-      bool enableMirror = false,
       BlinkNavDestination initialDestination = BlinkNavDestination.memos,
       SettingsCategory initialSettingsCategory = SettingsCategory.general,
     }) async {
@@ -306,16 +305,15 @@ void main() {
         trayAdapter: _NoopTrayAdapter(),
       );
       await lifecycle.initializeStartup(
-        const LaunchOptions(mode: LaunchMode.normal, quiet: false),
+        const LaunchOptions(mode: LaunchMode.normal, quiet: true),
       );
-      final vault = (await tester.runAsync(
-        () => VaultManager.open(
-          VaultConfig(
+      final fileVault = (await tester.runAsync(
+        () => FileVault.create(
+          FileVaultConfig(
             vaultDir: paths.vaultDir,
             expectedChannel: channel == 'blink'
                 ? BlinkChannel.blink
                 : BlinkChannel.blinkDev,
-            enableMirrorExporter: enableMirror,
           ),
         ),
       ))!;
@@ -323,23 +321,23 @@ void main() {
       final workspace = BlinkWorkspaceController(
         lifecycle: lifecycle,
         filePicker: picker,
-        initialVault: vault,
+        initialFileVault: fileVault,
         initialDestination: initialDestination,
         initialSettingsCategory: initialSettingsCategory,
-        enableMirrorExporter: enableMirror,
       );
       await tester.runAsync(() => workspace.initialize());
       addTearDown(() async {
-        workspace.dispose();
         await tester.runAsync(() async {
-          if (vault.isOpen) {
-            await vault.checkpointAndClose();
+          await workspace.flushAndCloseForShutdown();
+          if (fileVault.isOpen) {
+            await fileVault.close();
           }
         });
+        workspace.dispose();
       });
       return (
         lifecycle: lifecycle,
-        vault: vault,
+        fileVault: fileVault,
         workspace: workspace,
         picker: picker,
       );
@@ -370,26 +368,21 @@ void main() {
           expect(tester.takeException(), isNull);
           expect(find.byType(AppBar), findsNothing);
           expect(find.text('DEV 开发通道'), findsNothing);
+          expect(find.byKey(const Key('nav_explorer')), findsOneWidget);
           expect(find.byKey(const Key('nav_memos')), findsOneWidget);
-          expect(find.byKey(const Key('nav_notes')), findsOneWidget);
           expect(find.byKey(const Key('nav_tasks')), findsOneWidget);
           expect(find.byKey(const Key('nav_settings')), findsOneWidget);
 
           if (size.width < 600) {
             expect(find.byKey(const Key('mobile_bottom_nav')), findsOneWidget);
+            expect(find.byKey(const Key('nav_notes')), findsNothing);
             expect(find.byKey(const Key('nav_files')), findsNothing);
             expect(find.byKey(const Key('desktop_nav_rail')), findsNothing);
             expect(find.byKey(const Key('pane_divider_rail')), findsNothing);
-            expect(
-              find.byKey(const Key('open_sidebar_drawer_button')),
-              findsOneWidget,
-            );
-            expect(
-              find.byKey(const Key('mobile_search_button')),
-              findsOneWidget,
-            );
+            expect(find.byTooltip('菜单'), findsOneWidget);
           } else {
             expect(find.byKey(const Key('desktop_nav_rail')), findsOneWidget);
+            expect(find.byKey(const Key('nav_notes')), findsOneWidget);
             expect(find.byKey(const Key('nav_files')), findsOneWidget);
             expect(find.byKey(const Key('open_search_button')), findsOneWidget);
             expect(find.byKey(const Key('mobile_bottom_nav')), findsNothing);
@@ -438,7 +431,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('open_sidebar_drawer_button')));
         await tester.pumpAndSettle();
-        expect(find.byKey(const Key('filter_all')), findsOneWidget);
+        expect(find.byKey(const Key('memos_filter_all')), findsOneWidget);
 
         // Close drawer, switch to Settings -> About, and verify brand mark + DEV badge live in About.
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -466,7 +459,7 @@ void main() {
     );
 
     testWidgets(
-      'creates memo with #private, CJK FTS5 search, task sync, jump back, and permanent local trash restore/purge',
+      'creates blink with #private, CJK FTS5 search, task writeback, jump back, and permanent local trash restore/purge',
       (tester) async {
         tester.view.physicalSize = const Size(1360, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -484,27 +477,22 @@ void main() {
         const body =
             '# 量子计算笔记\n==核心洞察== #研究 #private\n- [ ] 完成量子算法复盘\n> [!insight] 重点\n> 保持本地隔离\n:::fold 详细推导\n隐蔽细节\n:::';
         await tester.enterText(
-          find.byKey(const Key('editor_text_field')),
+          find.byKey(const Key('file_memo_composer_input')),
           body,
         );
-        await tester.pump(const Duration(milliseconds: 220));
-        await tester.pumpAndSettle();
+        await tester.pump();
 
-        // Submit memo.
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        // Submit blink.
+        await tester.tap(find.byKey(const Key('file_memo_submit_button')));
+        await _drainRealIo(
+          tester,
+          until: () => fixture.workspace.fileWorkspace.allBlinks.length == 1,
         );
-        await tester.pumpAndSettle();
 
-        final entries = await tester.runAsync(
-          () => fixture.vault.raw.listEntries(),
-        );
-        expect(entries, hasLength(1));
-        final created = entries!.first;
-        expect(created.isPrivate, isTrue);
+        final blink = fixture.workspace.fileWorkspace.allBlinks.first;
+        expect(blink.isPrivate, isTrue);
         expect(
-          find.byKey(Key('memo_private_badge_${created.id}')),
+          find.byKey(Key('file_blink_card_${blink.record.fileId}')),
           findsOneWidget,
         );
         expect(find.textContaining('量子计算笔记'), findsWidgets);
@@ -518,90 +506,124 @@ void main() {
           find.byKey(const Key('search_modal_input')),
           '量子算法',
         );
-        await tester.pump(const Duration(milliseconds: 200));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        await pumpUntilFound(
+          tester,
+          find.byKey(Key('search_file_hit_${blink.record.fileId}')),
         );
-        await tester.pumpAndSettle();
 
-        expect(find.byKey(Key('search_hit_${created.id}')), findsOneWidget);
-        await tester.tap(find.byKey(Key('search_hit_${created.id}')));
+        expect(
+          find.byKey(Key('search_file_hit_${blink.record.fileId}')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(Key('search_file_hit_${blink.record.fileId}')),
+        );
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('search_modal')), findsNothing);
+        expect(
+          fixture.workspace.fileWorkspace.activeTabFileId,
+          blink.record.fileId,
+        );
 
-        // Tasks view: toggle `- [ ]` -> `- [x]` syncs to raw_entries.body_md.
+        // Tasks view: toggle `- [ ]` -> `- [x]` writes back directly to disk Markdown file.
         await tester.tap(find.byKey(const Key('nav_tasks')));
         await tester.pumpAndSettle();
-
-        final tasks = await tester.runAsync(
-          () => fixture.vault.raw.listTasks(),
+        await _drainRealIo(
+          tester,
+          until: () => fixture.workspace.globalTasks.allTasks.length == 1,
         );
-        expect(tasks, hasLength(1));
-        final task = tasks!.first;
+
+        final task = fixture.workspace.globalTasks.allTasks.first;
         expect(task.status, TaskStatus.open);
 
-        await tester.tap(find.byKey(Key('task_toggle_${task.id}')));
+        await tester.tap(
+          find.byKey(Key('global_task_toggle_${task.globalKey}')),
+        );
+        await _drainRealIo(
+          tester,
+          until: () =>
+              fixture.workspace.globalTasks.allTasks.any(
+                (t) => t.status == TaskStatus.done,
+              ) &&
+              fixture.fileVault.layout
+                  .fileOf(blink.record.osRelPath)
+                  .readAsStringSync()
+                  .contains('- [x] 完成量子算法复盘'),
+        );
+
+        expect(
+          fixture.fileVault.layout
+              .fileOf(blink.record.osRelPath)
+              .readAsStringSync(),
+          contains('- [x] 完成量子算法复盘'),
+        );
+
+        // Jump back to source file from Tasks view.
+        await tester.tap(find.byKey(Key('global_task_open_${task.globalKey}')));
+        await tester.pumpAndSettle();
+        expect(
+          fixture.workspace.fileWorkspace.activeTabFileId,
+          blink.record.fileId,
+        );
+
+        // Move to local Trash -> restore -> move to Trash -> purge permanently.
+        await tester.tap(find.byKey(const Key('nav_memos')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(Key('file_blink_more_${blink.record.fileId}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('移入回收站'));
+        await _drainRealIo(
+          tester,
+          until: () => fixture.workspace.fileWorkspace.trashItems.length == 1,
+        );
+
+        await tester.tap(find.byKey(const Key('memos_filter_trash')));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('30 天'), findsNothing);
+        expect(find.text('清理已过期'), findsNothing);
+
+        await tester.tap(find.text('还原').first);
+        await _drainRealIo(
+          tester,
+          until: () =>
+              fixture.workspace.fileWorkspace.trashItems.isEmpty &&
+              fixture.workspace.fileWorkspace.allBlinks.length == 1,
+        );
+        expect(
+          fixture.fileVault.layout.fileOf(blink.record.osRelPath).existsSync(),
+          isTrue,
+        );
+
+        // Trash again and permanently purge via confirmation dialog.
         await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          () => fixture.workspace.fileWorkspace.moveToTrash(
+            blink.record.osRelPath,
+          ),
         );
         await tester.pumpAndSettle();
-
-        final updatedEntry = await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(created.id),
-        );
-        expect(updatedEntry!.bodyMd, contains('- [x] 完成量子算法复盘'));
-
-        // Jump back to source memo from Tasks view.
-        await tester.tap(find.byKey(Key('task_source_${task.id}')));
-        await tester.pumpAndSettle();
-        expect(fixture.workspace.destination, BlinkNavDestination.memos);
-
-        // Soft-delete to 30-day Trash -> restore -> soft-delete -> purge permanently.
-        await tester.tap(find.byKey(Key('memo_delete_${created.id}')));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        final trashItem = fixture.workspace.fileWorkspace.trashItems.first;
+        await tester.tap(
+          find.byKey(Key('file_trash_purge_${trashItem.trashId}')),
         );
         await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const Key('filter_trash')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(Key('trash_restore_${created.id}')), findsOneWidget);
-
-        await tester.tap(find.byKey(Key('trash_restore_${created.id}')));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        await tester.tap(find.byKey(const Key('file_trash_purge_confirm')));
+        await _drainRealIo(
+          tester,
+          until: () => fixture.workspace.fileWorkspace.trashItems.isEmpty,
         );
-        await tester.pumpAndSettle();
 
-        final restored = await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(created.id),
+        expect(
+          fixture.fileVault.layout.fileOf(blink.record.osRelPath).existsSync(),
+          isFalse,
         );
-        expect(restored, isNotNull);
-        expect(restored!.isDeleted, isFalse);
-
-        // Delete again and permanently purge via confirmation dialog.
-        await tester.runAsync(
-          () => fixture.workspace.softDeleteEntry(created.id),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('trash_purge_${created.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('trash_purge_confirm')));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
-        );
-        await tester.pumpAndSettle();
-
-        final afterPurge = await tester.runAsync(
-          () =>
-              fixture.vault.raw.getEntryById(created.id, includeDeleted: true),
-        );
-        expect(afterPurge, isNull);
+        expect(fixture.fileVault.trash.listItems(), isEmpty);
       },
     );
 
     testWidgets(
-      'imports, exports, and GCs content-addressed blobs via fake BlinkFilePicker',
+      'imports external media file into vault via fake BlinkFilePicker without modifying source file',
       (tester) async {
         tester.view.physicalSize = const Size(1280, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -612,14 +634,79 @@ void main() {
           initialDestination: BlinkNavDestination.files,
         );
 
+        final pngBytes = Uint8List.fromList(<int>[
+          0x89,
+          0x50,
+          0x4E,
+          0x47,
+          0x0D,
+          0x0A,
+          0x1A,
+          0x0A,
+          0x00,
+          0x00,
+          0x00,
+          0x0D,
+          0x49,
+          0x48,
+          0x44,
+          0x52,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x00,
+          0x01,
+          0x08,
+          0x06,
+          0x00,
+          0x00,
+          0x00,
+          0x1F,
+          0x15,
+          0xC4,
+          0x89,
+          0x00,
+          0x00,
+          0x00,
+          0x0D,
+          0x49,
+          0x44,
+          0x41,
+          0x54,
+          0x78,
+          0x9C,
+          0x63,
+          0x00,
+          0x01,
+          0x00,
+          0x00,
+          0x05,
+          0x00,
+          0x01,
+          0x0D,
+          0x0A,
+          0x2D,
+          0xB4,
+          0x00,
+          0x00,
+          0x00,
+          0x00,
+          0x49,
+          0x45,
+          0x4E,
+          0x44,
+          0xAE,
+          0x42,
+          0x60,
+          0x82,
+        ]);
         final sampleSource = File(
-          '${tempDir.path}${Platform.pathSeparator}sample_note.txt',
-        )..writeAsStringSync('BLINK content-addressed attachment test');
-        final exportTarget = File(
-          '${tempDir.path}${Platform.pathSeparator}exported_copy.txt',
-        );
+          '${tempDir.path}${Platform.pathSeparator}sample_photo.png',
+        )..writeAsBytesSync(pngBytes);
         fixture.picker.openFileResult = sampleSource.path;
-        fixture.picker.saveFileResult = exportTarget.path;
 
         await tester.pumpWidget(
           BlinkApp(
@@ -632,46 +719,33 @@ void main() {
         await tester.tap(find.byKey(const Key('files_import_button')));
         await _drainRealIo(
           tester,
-          until: () => fixture.workspace.blobs.isNotEmpty,
+          until: () => fixture.workspace.fileWorkspace.allMedia.length == 1,
         );
 
-        final blobs = await tester.runAsync(
-          () => fixture.vault.blobs.listBlobs(),
-        );
-        expect(blobs, hasLength(1));
-        final blob = blobs!.first;
-        expect(blob.mimeType, 'text/plain');
-        expect(find.byKey(Key('blob_card_${blob.sha256}')), findsOneWidget);
-
-        // Export copy and verify byte-for-byte fidelity.
-        await tester.ensureVisible(
-          find.byKey(Key('blob_export_${blob.sha256}')),
-        );
-        await tester.tap(find.byKey(Key('blob_export_${blob.sha256}')));
-        await _drainRealIo(tester, until: () => exportTarget.existsSync());
-
-        expect(exportTarget.existsSync(), isTrue);
+        final media = fixture.workspace.fileWorkspace.allMedia.first;
+        expect(media.kind, VaultFileKind.image);
         expect(
-          exportTarget.readAsStringSync(),
-          'BLINK content-addressed attachment test',
+          fixture.fileVault.layout.fileOf(media.osRelPath).readAsBytesSync(),
+          pngBytes,
+        );
+        // Source file outside vault remains untouched (`INV-01`).
+        expect(sampleSource.existsSync(), isTrue);
+        expect(sampleSource.readAsBytesSync(), pngBytes);
+
+        // Unreferenced filter highlights it without auto-deleting.
+        expect(
+          fixture.workspace.fileWorkspace.unreferencedMediaIds,
+          contains(media.fileId),
         );
 
-        // Unreferenced blob is safely collected by GC (`INV-12`).
-        await tester.tap(find.byKey(const Key('files_gc_button')));
-        await _drainRealIo(
-          tester,
-          until: () => fixture.workspace.blobs.isEmpty,
-        );
-
-        final afterGc = await tester.runAsync(
-          () => fixture.vault.blobs.listBlobs(),
-        );
-        expect(afterGc, isEmpty);
+        // Unmount media page so thumbnail cache settles before tempDir teardown on Windows.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await _drainRealIo(tester);
       },
     );
 
     testWidgets(
-      'switches Day/Sepia/Dark theme, surfaces honest channel_mismatch on wrong-channel vault, and runs hot backup/mirror',
+      'switches Day/Sepia/Dark theme, surfaces honest channel_mismatch on wrong-channel vault, and runs hot backup/index rebuild',
       (tester) async {
         tester.view.physicalSize = const Size(1280, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -680,23 +754,21 @@ void main() {
         final fixture = await createFixture(
           tester,
           channel: 'blink-dev',
-          enableMirror: true,
           initialDestination: BlinkNavDestination.settings,
         );
 
-        // Create a production (`blink`) vault in a sibling temp folder.
+        // Create a production (`blink`) Format 2 vault in a sibling temp folder.
         final prodVaultDir = Directory(
           '${tempDir.path}${Platform.pathSeparator}prod_vault',
         );
         await tester.runAsync(() async {
-          final prodVault = await VaultManager.open(
-            VaultConfig(
+          final prodVault = await FileVault.create(
+            FileVaultConfig(
               vaultDir: prodVaultDir,
               expectedChannel: BlinkChannel.blink,
-              enableMirrorExporter: false,
             ),
           );
-          await prodVault.checkpointAndClose();
+          await prodVault.close();
         });
 
         await tester.pumpWidget(
@@ -747,19 +819,19 @@ void main() {
         expect(find.byKey(const Key('vault_error_banner')), findsOneWidget);
         expect(find.textContaining('channel_mismatch'), findsWidgets);
         // Original blink-dev vault stays open & unharmed.
-        expect(fixture.workspace.vault?.isOpen, isTrue);
+        expect(fixture.workspace.fileVault?.isOpen, isTrue);
 
-        // Hot backup (`VACUUM INTO`) & immediate `.md` mirror export succeed.
+        // Hot backup & derived-index rebuild succeed cleanly.
         final backup = await tester.runAsync(
           () => fixture.workspace.createHotBackup(),
         );
         expect(backup, isNotNull);
         expect(backup!.backupFile.existsSync(), isTrue);
 
-        final mirrorOk = await tester.runAsync(
-          () => fixture.workspace.flushMirrorNow(),
+        final rebuildOk = await tester.runAsync(
+          () => fixture.workspace.rebuildDerivedStores(),
         );
-        expect(mirrorOk, isTrue);
+        expect(rebuildOk, isTrue);
       },
     );
 
@@ -794,33 +866,32 @@ void main() {
           trayAdapter: _NoopTrayAdapter(),
         );
         await lifecycle.initializeStartup(
-          const LaunchOptions(mode: LaunchMode.normal, quiet: false),
+          const LaunchOptions(mode: LaunchMode.normal, quiet: true),
         );
-        final vault = (await tester.runAsync(
-          () => VaultManager.open(
-            VaultConfig(
+        final fileVault = (await tester.runAsync(
+          () => FileVault.create(
+            FileVaultConfig(
               vaultDir: oneDriveVaultDir,
               expectedChannel: BlinkChannel.blinkDev,
-              enableMirrorExporter: false,
             ),
           ),
         ))!;
         final workspace = BlinkWorkspaceController(
           lifecycle: lifecycle,
           filePicker: _FakeFilePicker(),
-          initialVault: vault,
+          initialFileVault: fileVault,
           initialDestination: BlinkNavDestination.settings,
           initialSettingsCategory: SettingsCategory.storage,
-          enableMirrorExporter: false,
         );
         await tester.runAsync(() => workspace.initialize());
         addTearDown(() async {
-          workspace.dispose();
           await tester.runAsync(() async {
-            if (vault.isOpen) {
-              await vault.checkpointAndClose();
+            await workspace.flushAndCloseForShutdown();
+            if (fileVault.isOpen) {
+              await fileVault.close();
             }
           });
+          workspace.dispose();
         });
 
         await tester.pumpWidget(
@@ -837,7 +908,7 @@ void main() {
       },
     );
 
-    test('shutdown flush hook saves pending draft, flushes mirror, and closes WAL before lifecycle.json', () async {
+    test('shutdown flush hook saves pending FileDraft and closes FileVault WAL before lifecycle.json', () async {
       final paths = BlinkPaths(dataRoot: tempDir);
       final buildInfo = BlinkBuildInfo.normalized(
         channel: 'blink-dev',
@@ -853,24 +924,32 @@ void main() {
         exitProcess: exitCodes.add,
       );
       await lifecycle.initializeStartup(
-        const LaunchOptions(mode: LaunchMode.normal, quiet: false),
+        const LaunchOptions(mode: LaunchMode.normal, quiet: true),
       );
 
       final workspace = BlinkWorkspaceController(
         lifecycle: lifecycle,
         filePicker: const NoopBlinkFilePicker(),
-        enableMirrorExporter: true,
-        preferLegacyFormat1ForNewVault: true,
       );
       await workspace.initialize();
 
-      final editor = BlinkEditorController(
-        vaultProvider: () => workspace.vault,
-      );
-      workspace.registerDraftFlushHook(editor.flushDraftNow);
-      editor.textController.text = '关机前尚未提交的草稿内容 #shutdown';
-
-      await workspace.createEntry(bodyMd: '已提交的记录，等待退出刷镜像');
+      final note = (await workspace.fileWorkspace.createNewNote(
+        title: '关机草稿测试',
+        bodyMd: '# 关机草稿测试\n初始内容',
+      ))!;
+      final draftKey = 'file:${note.fileId}';
+      workspace.addDraftFlushHook(() async {
+        workspace.fileVault!.writer.saveDraft(
+          FileDraft(
+            draftKey: draftKey,
+            fileId: note.fileId,
+            osRelPath: note.osRelPath,
+            body: '关机前尚未落盘的草稿内容 #shutdown',
+            baseSha256: note.contentSha256,
+            updatedAtUtc: DateTime.now().toUtc(),
+          ),
+        );
+      });
 
       final accepted = await lifecycle.performShutdown(
         ExitReason.quitForUpdate,
@@ -879,23 +958,21 @@ void main() {
       expect(exitCodes, const <int>[0]);
       expect(lifecycle.lastShutdownPersistenceError, isNull);
       expect(paths.lifecycleFile.existsSync(), isTrue);
-      expect(workspace.vault!.isOpen, isFalse);
+      expect(workspace.fileVault!.isOpen, isFalse);
 
       // Re-open vault to verify draft survived shutdown & WAL checkpointed cleanly.
-      final reopened = await VaultManager.open(
-        VaultConfig(
+      final reopened = await FileVault.open(
+        FileVaultConfig(
           vaultDir: paths.vaultDir,
           expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
         ),
       );
       try {
-        final recoveredDraft = await reopened.raw.loadDraft('inbox');
+        final recoveredDraft = reopened.writer.readDraft(draftKey);
         expect(recoveredDraft, isNotNull);
-        expect(recoveredDraft!.bodyMd, '关机前尚未提交的草稿内容 #shutdown');
+        expect(recoveredDraft!.body, '关机前尚未落盘的草稿内容 #shutdown');
       } finally {
-        await reopened.checkpointAndClose();
-        editor.dispose();
+        await reopened.close();
         workspace.dispose();
       }
     });
@@ -910,10 +987,15 @@ void main() {
         final fixture = await createFixture(
           tester,
           channel: 'blink-dev',
-          enableMirror: false,
-          initialDestination: BlinkNavDestination.memos,
+          initialDestination: BlinkNavDestination.notes,
         );
-        final vaultADir = fixture.vault.config.vaultDir;
+        final noteA = (await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.createNewNote(
+            title: '绝密草稿',
+            bodyMd: '# 绝密草稿\n初始内容',
+          ),
+        ))!;
+        final vaultADir = fixture.fileVault.config.vaultDir;
         final vaultBDir = Directory(
           '${tempDir.path}${Platform.pathSeparator}clean_vault_b',
         );
@@ -926,16 +1008,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        const secretDraft = '绝密草稿 #private 不能泄漏到新库';
-        await tester.tap(find.byKey(const Key('composer_private_toggle')));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byKey(const Key('editor_text_field')),
-          secretDraft,
-        );
-        await tester.pumpAndSettle();
-
-        // Open search modal and set a query before switching vaults.
+        // Open search modal and set a query before editing & switching vaults.
         await tester.tap(find.byKey(const Key('open_search_button')));
         await tester.pumpAndSettle();
         await tester.enterText(
@@ -947,46 +1020,42 @@ void main() {
             .pop();
         await tester.pumpAndSettle();
 
+        // Switch to Source mode and enter an unsaved dirty edit (<600ms debounce).
+        await tester.tap(find.byKey(const Key('editor_mode_toggle')));
+        await tester.pumpAndSettle();
+        const secretDraft = '# 绝密草稿 #private 不能泄漏到新库';
+        await tester.enterText(
+          find.byKey(const Key('note_source_input')),
+          secretDraft,
+        );
+        await tester.pump();
+
         // Same-path re-open must be a safe no-op keeping Vault A open.
         final samePathOk = await tester.runAsync(
           () => fixture.workspace.switchVaultDirectory(vaultADir.path),
         );
         expect(samePathOk, isTrue);
-        expect(fixture.vault.isOpen, isTrue);
+        expect(fixture.fileVault.isOpen, isTrue);
 
         // Switch from Vault A -> clean Vault B.
         final switched = await tester.runAsync(
           () => fixture.workspace.switchVaultDirectory(vaultBDir.path),
         );
         expect(switched, isTrue);
-        await pumpUntil(
-          tester,
-          () => tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text
-              .isEmpty,
-        );
+        await tester.pumpAndSettle();
 
-        // Editor must be completely cleared on Vault B (zero Vault A leak).
-        final editorField = tester.widget<TextField>(
-          find.byKey(const Key('editor_text_field')),
-        );
-        expect(editorField.controller!.text, isEmpty);
+        // Vault B opens isolated with zero Vault A tabs or notes leaked.
+        expect(fixture.workspace.fileWorkspace.openTabs, isEmpty);
+        expect(fixture.workspace.fileWorkspace.allNotes, isEmpty);
+        expect(find.byKey(const Key('file_empty_tab_canvas')), findsOneWidget);
 
-        // Vault B's `editor_drafts` must contain zero leaked draft from Vault A.
-        final vaultBDraft = await tester.runAsync(
-          () => fixture.workspace.vault!.raw.loadDraft('inbox'),
+        // Vault A's pending edit was flushed cleanly to disk before closing Vault A!
+        expect(
+          File(
+            '${vaultADir.path}${Platform.pathSeparator}${noteA.osRelPath.replaceAll('/', Platform.pathSeparator)}',
+          ).readAsStringSync(),
+          secretDraft,
         );
-        expect(vaultBDraft, isNull);
-
-        // Vault A's pending draft was flushed into Vault A before switching.
-        final vaultADraft = await tester.runAsync(
-          () => fixture.vault.raw.loadDraft('inbox'),
-        );
-        expect(vaultADraft, isNotNull);
-        expect(vaultADraft!.bodyMd, secretDraft);
-        expect(vaultADraft.privacyLocked, isTrue);
 
         // Search modal opens cleared after vault switch.
         await tester.tap(find.byKey(const Key('open_search_button')));
@@ -999,147 +1068,7 @@ void main() {
     );
 
     testWidgets(
-      'deleting actively edited entry resets editor and submitting purged entry surfaces honest error banner (P2)',
-      (tester) async {
-        tester.view.physicalSize = const Size(1280, 800);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final fixture = await createFixture(
-          tester,
-          initialDestination: BlinkNavDestination.memos,
-        );
-        final entry1 = (await tester.runAsync(
-          () => fixture.workspace.createMemo(bodyMd: '第一条待删小记\n* [ ] 星号待办'),
-        ))!;
-        final entry2 = (await tester.runAsync(
-          () => fixture.workspace.createMemo(bodyMd: '第二条将被后台清除的小记'),
-        ))!;
-
-        await tester.pumpWidget(
-          BlinkApp(
-            controller: fixture.lifecycle,
-            workspaceController: fixture.workspace,
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Start editing entry1 (select bubble to reveal desktop action strip), then soft-delete -> editor resets to empty inbox.
-        await tester.tap(find.byKey(Key('memo_bubble_${entry1.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${entry1.id}')));
-        await pumpUntil(
-          tester,
-          () => tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text
-              .contains('第一条待删小记'),
-        );
-        expect(
-          tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text,
-          contains('第一条待删小记'),
-        );
-
-        await tester.tap(find.byKey(Key('memo_delete_${entry1.id}')));
-        await pumpUntil(
-          tester,
-          () => tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text
-              .isEmpty,
-        );
-        expect(
-          tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text,
-          isEmpty,
-        );
-
-        // Start editing entry2, purge it underneath, then click submit -> honest error banner (zero unhandled exception).
-        await tester.tap(find.byKey(Key('memo_bubble_${entry2.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${entry2.id}')));
-        await pumpUntil(
-          tester,
-          () => tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text
-              .contains('第二条将被后台清除的小记'),
-        );
-        await tester.runAsync(() async {
-          await fixture.vault.raw.softDeleteEntry(entry2.id);
-          await fixture.vault.raw.purgeEntryPermanently(entry2.id);
-        });
-
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(
-          tester,
-          until: () => fixture.workspace.bannerIsError,
-        );
-        expect(tester.takeException(), isNull);
-        expect(fixture.workspace.bannerIsError, isTrue);
-        expect(fixture.workspace.bannerMessage, contains('not found'));
-      },
-    );
-
-    test('exportBlobToFile cleans up temporary file when destination rename fails (P2)', () async {
-      final paths = BlinkPaths(dataRoot: tempDir);
-      final lifecycle = DesktopLifecycleController(
-        buildInfo: BlinkBuildInfo.normalized(
-          channel: 'blink-dev',
-          identity: 'blink-dev',
-        ),
-        paths: paths,
-        settingsStore: DesktopSettingsStore(file: paths.desktopSettingsFile),
-        windowAdapter: _NoopWindowAdapter(),
-        trayAdapter: _NoopTrayAdapter(),
-      );
-      await lifecycle.initializeStartup(
-        const LaunchOptions(mode: LaunchMode.normal, quiet: false),
-      );
-      final workspace = BlinkWorkspaceController(
-        lifecycle: lifecycle,
-        filePicker: const NoopBlinkFilePicker(),
-        enableMirrorExporter: false,
-        preferLegacyFormat1ForNewVault: true,
-      );
-      await workspace.initialize();
-      try {
-        final blob = await workspace.vault!.blobs.putBytes(
-          Uint8List.fromList('atomic-export-check'.codeUnits),
-          mimeType: 'text/plain',
-        );
-        final blockingDir = Directory(
-          '${tempDir.path}${Platform.pathSeparator}cannot_overwrite_dir',
-        )..createSync(recursive: true);
-
-        final result = await workspace.exportBlobToFile(
-          blob,
-          File(blockingDir.path),
-        );
-        expect(result, isNull);
-        expect(workspace.bannerIsError, isTrue);
-
-        final leftoverTmp = tempDir
-            .listSync()
-            .where((e) => e.path.contains('.blink-tmp-'))
-            .toList();
-        expect(leftoverTmp, isEmpty);
-      } finally {
-        await workspace.flushAndCloseForShutdown();
-        workspace.dispose();
-      }
-    });
-
-    testWidgets(
-      'memo composer & edit cancel private cleanly (with and without #private) and permanent local trash supports confirmed emptyTrash',
+      'blink composer & edit cancel private cleanly (with and without #private), sticky INV-03 holds, and permanent trash supports confirmed emptyTrash',
       (tester) async {
         tester.view.physicalSize = const Size(1280, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -1157,157 +1086,108 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. New memo composer: typing `#private` activates lock; tapping toggle OFF strips `#private` & unlocks.
+        // 1. New blink composer: typing `#private` activates lock; tapping toggle OFF strips `#private` & unlocks.
         await tester.enterText(
-          find.byKey(const Key('editor_text_field')),
+          find.byKey(const Key('file_memo_composer_input')),
           '临时草稿 #private 准备取消',
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('composer_private_toggle')));
+        await tester.tap(find.byKey(const Key('file_memo_private_toggle')));
         await tester.pumpAndSettle();
 
         final composerField = tester.widget<TextField>(
-          find.byKey(const Key('editor_text_field')),
+          find.byKey(const Key('file_memo_composer_input')),
         );
         expect(composerField.controller!.text, '临时草稿 准备取消');
 
-        // Submit -> must save as normal (non-private) memo!
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
+        // Submit -> must save as normal (non-private) blink!
+        await tester.tap(find.byKey(const Key('file_memo_submit_button')));
         await _drainRealIo(
           tester,
-          until: () => fixture.workspace.memoEntries.length == 1,
+          until: () => fixture.workspace.fileWorkspace.allBlinks.length == 1,
         );
-        expect(fixture.workspace.memoEntries.first.isPrivate, isFalse);
-        expect(fixture.workspace.privateMemoCount, 0);
+        expect(
+          fixture.workspace.fileWorkspace.allBlinks.first.isPrivate,
+          isFalse,
+        );
 
-        // 2. Create a private memo with `#private` + task, then edit it -> toggle 私密 OFF -> save!
-        final privMemo = (await tester.runAsync(
-          () => fixture.workspace.createMemo(
+        // 2. Create a private blink with `#private` + task, then verify INV-03 sticky privacy
+        //    (updating without `allowPrivacyDowngrade: true` keeps it private).
+        final privRecord = (await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.createBlink(
             bodyMd: '待解密小记 #private\n- [ ] 待解密待办',
             isPrivate: true,
           ),
         ))!;
         await tester.pumpAndSettle();
-        expect(fixture.workspace.privateMemoCount, 1);
         expect(
-          find.byKey(Key('memo_private_badge_${privMemo.id}')),
-          findsOneWidget,
-        );
-
-        await tester.tap(find.byKey(Key('memo_bubble_${privMemo.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${privMemo.id}')));
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('memo_edit_cancel_button')),
-        );
-
-        await tester.tap(find.byKey(const Key('composer_private_toggle')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await _drainRealIo(
-          tester,
-          until: () => fixture.workspace.privateMemoCount == 0,
-        );
-
-        final downgradedMemo = (await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(privMemo.id),
-        ))!;
-        expect(downgradedMemo.isPrivate, isFalse);
-        expect(downgradedMemo.bodyMd, isNot(contains('#private')));
-        expect(
-          find.byKey(Key('memo_private_badge_${privMemo.id}')),
-          findsNothing,
-        );
-        final normalHits = (await tester.runAsync(
-          () => fixture.vault.search.search(
-            '待解密小记',
-            scope: PrivacyScope.normalOnly,
-          ),
-        ))!;
-        expect(normalHits.map((h) => h.docId), contains(privMemo.id));
-
-        // 3. Direct bubble menu: re-enable private -> cancel private in one click!
-        await tester.tap(find.byKey(Key('memo_more_${privMemo.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(Key('memo_menu_toggle_private_${privMemo.id}')),
-        );
-        await _drainRealIo(
-          tester,
-          until: () => fixture.workspace.privateMemoCount == 1,
-        );
-        expect(
-          (await tester.runAsync(
-            () => fixture.vault.raw.getEntryById(privMemo.id),
-          ))!.isPrivate,
+          fixture.fileVault.privacy.getPrivacy(privRecord.fileId).isPrivate,
           isTrue,
         );
 
-        await tester.tap(find.byKey(Key('memo_more_${privMemo.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(Key('memo_menu_toggle_private_${privMemo.id}')),
-        );
-        await _drainRealIo(
-          tester,
-          until: () => fixture.workspace.privateMemoCount == 0,
-        );
-        expect(
-          (await tester.runAsync(
-            () => fixture.vault.raw.getEntryById(privMemo.id),
-          ))!.isPrivate,
-          isFalse,
-        );
-
-        // 4. Permanent local trash: soft-delete memos & a note -> verify zero "30 天"/"清理已过期",
-        // confirm `清空回收站` in Memos empties only trashed memos and leaves trashed note intact,
-        // then confirm `清空回收站` in Notes empties trashed notes!
-        final noteToTrash = (await tester.runAsync(
-          () => fixture.workspace.createNote(bodyMd: '# 回收站永久保留测试笔记'),
-        ))!;
-        await tester.runAsync(() async {
-          await fixture.workspace.softDeleteEntry(privMemo.id);
-          await fixture.workspace.softDeleteEntry(noteToTrash.id);
-        });
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const Key('filter_trash')));
-        await tester.pumpAndSettle();
-
-        expect(find.textContaining('30 天'), findsNothing);
-        expect(find.textContaining('30天'), findsNothing);
-        expect(find.text('清理已过期'), findsNothing);
-        expect(find.text('回收站中的内容会一直保留，直到你手动还原或彻底删除'), findsOneWidget);
-        expect(find.byKey(const Key('trash_empty_button')), findsOneWidget);
-
-        // Open confirmation dialog and cancel first -> item stays in trash.
-        await tester.tap(find.byKey(const Key('trash_empty_button')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('trash_empty_cancel')));
-        await tester.pumpAndSettle();
-        expect(fixture.workspace.trashMemoCount, 1);
-
-        // Open confirmation dialog and confirm -> trashed memo purged, trashed note untouched!
-        await tester.tap(find.byKey(const Key('trash_empty_button')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('trash_empty_confirm')));
-        await _drainRealIo(
-          tester,
-          until: () => fixture.workspace.trashMemoCount == 0,
-        );
-        expect(
-          await tester.runAsync(
-            () => fixture.vault.raw.getEntryById(
-              privMemo.id,
-              includeDeleted: true,
-            ),
+        await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.updateMarkdownFile(
+            fileId: privRecord.fileId,
+            bodyMd: '尝试无意降级但未显式授权\n- [ ] 待解密待办',
+            isPrivate: false,
+            allowPrivacyDowngrade: false,
           ),
-          isNull,
         );
-        expect(fixture.workspace.trashNoteCount, 1);
+        expect(
+          fixture.fileVault.privacy.getPrivacy(privRecord.fileId).isPrivate,
+          isTrue,
+          reason: 'INV-03: sticky privacy must hold without explicit downgrade intent',
+        );
 
-        // Switch to Notes -> Trash -> verify zero "30 天" and confirm `清空回收站` empties trashed notes!
+        // 3. Edit the private blink in UI -> toggle 私密 OFF -> save -> downgrades cleanly!
+        await tester.tap(
+          find.byKey(Key('file_blink_more_${privRecord.fileId}')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('编辑'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('file_memo_private_toggle')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('file_memo_submit_button')));
+        await _drainRealIo(
+          tester,
+          until: () =>
+              !fixture.fileVault.privacy
+                  .getPrivacy(privRecord.fileId)
+                  .isPrivate &&
+              fixture.workspace.fileWorkspace.allBlinks.every(
+                (b) => !b.isPrivate,
+              ),
+        );
+
+        final downgradedBody = fixture.fileVault.layout
+            .fileOf(privRecord.osRelPath)
+            .readAsStringSync();
+        expect(downgradedBody, isNot(contains('#private')));
+        final normalHits = (await tester.runAsync(
+          () => fixture.fileVault.search.search(
+            '尝试无意降级',
+            scope: PrivacyScope.normalOnly,
+          ),
+        ))!;
+        expect(normalHits.map((h) => h.fileId), contains(privRecord.fileId));
+
+        // 4. Permanent local trash: move a note to Trash -> verify zero "30 天"/"清理已过期",
+        //    cancel empty confirmation keeps it, confirm empties Trash cleanly!
+        final noteToTrash = (await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.createNewNote(
+            title: '回收站永久保留测试笔记',
+            bodyMd: '# 回收站永久保留测试笔记',
+          ),
+        ))!;
+        await tester.runAsync(
+          () => fixture.workspace.fileWorkspace.moveToTrash(
+            noteToTrash.osRelPath,
+          ),
+        );
+        await tester.pumpAndSettle();
+
         await tester.tap(find.byKey(const Key('nav_notes')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('notes_filter_trash')));
@@ -1316,333 +1196,27 @@ void main() {
         expect(find.textContaining('30 天'), findsNothing);
         expect(find.textContaining('30天'), findsNothing);
         expect(find.text('清理已过期'), findsNothing);
-        expect(find.byKey(const Key('trash_empty_button')), findsOneWidget);
+        expect(
+          find.byKey(const Key('file_trash_empty_button')),
+          findsOneWidget,
+        );
 
-        await tester.tap(find.byKey(const Key('trash_empty_button')));
+        // Cancel first -> item stays in trash.
+        await tester.tap(find.byKey(const Key('file_trash_empty_button')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('trash_empty_confirm')));
+        await tester.tap(find.byKey(const Key('file_trash_empty_cancel')));
+        await tester.pumpAndSettle();
+        expect(fixture.workspace.fileWorkspace.trashItems, hasLength(1));
+
+        // Confirm -> trash emptied permanently!
+        await tester.tap(find.byKey(const Key('file_trash_empty_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('file_trash_empty_confirm')));
         await _drainRealIo(
           tester,
-          until: () => fixture.workspace.trashNoteCount == 0,
+          until: () => fixture.workspace.fileWorkspace.trashItems.isEmpty,
         );
-        expect(
-          await tester.runAsync(
-            () => fixture.vault.raw.getEntryById(
-              noteToTrash.id,
-              includeDeleted: true,
-            ),
-          ),
-          isNull,
-        );
-      },
-    );
-
-    testWidgets(
-      'P1 #2 & P2 #3: bubble cancel during active edit, cancelled/restored downgrade drafts, and #private-only memo with/without attachment',
-      (tester) async {
-        tester.view.physicalSize = const Size(1280, 800);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final fixture = await createFixture(
-          tester,
-          initialDestination: BlinkNavDestination.memos,
-        );
-        final blob = (await tester.runAsync(
-          () => fixture.vault.blobs.putBytes(
-            Uint8List.fromList('private-attachment-only'.codeUnits),
-            mimeType: 'text/plain',
-          ),
-        ))!;
-        final m1 = (await tester.runAsync(
-          () => fixture.workspace.createMemo(
-            bodyMd: '编辑中点菜单取消私密 #private',
-            isPrivate: true,
-          ),
-        ))!;
-        final m2 = (await tester.runAsync(
-          () => fixture.workspace.createMemo(
-            bodyMd: '草稿取消私密测试 #private',
-            isPrivate: true,
-          ),
-        ))!;
-        final mAttachOnly = (await tester.runAsync(
-          () => fixture.workspace.createMemo(
-            bodyMd: '#private',
-            isPrivate: true,
-            imageBlobSha256s: <String>[blob.sha256],
-          ),
-        ))!;
-        final mTagOnly = (await tester.runAsync(
-          () =>
-              fixture.workspace.createMemo(bodyMd: '#private', isPrivate: true),
-        ))!;
-        final mTabSwitch = (await tester.runAsync(
-          () => fixture.workspace.createMemo(
-            bodyMd: '跨标签切换测试 #private',
-            isPrivate: true,
-          ),
-        ))!;
-
-        await tester.pumpWidget(
-          BlinkApp(
-            controller: fixture.lifecycle,
-            workspaceController: fixture.workspace,
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // P1 #2A: Open M1 in composer, then click bubble `⋯ → 取消私密` while editing.
-        // Composer must update immediately without stale draft re-locking on subsequent Save.
-        await tester.tap(find.byKey(Key('memo_bubble_${m1.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${m1.id}')));
-        await pumpUntil(
-          tester,
-          () => tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text
-              .contains('编辑中点菜单取消私密'),
-        );
-
-        await tester.tap(find.byKey(Key('memo_more_${m1.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_menu_toggle_private_${m1.id}')));
-        await pumpUntil(
-          tester,
-          () =>
-              tester
-                  .widget<TextField>(find.byKey(const Key('editor_text_field')))
-                  .controller!
-                  .text ==
-              '编辑中点菜单取消私密',
-        );
-
-        final composerAfterMenu = tester.widget<TextField>(
-          find.byKey(const Key('editor_text_field')),
-        );
-        expect(composerAfterMenu.controller!.text, '编辑中点菜单取消私密');
-
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await pumpUntilGone(
-          tester,
-          find.byKey(const Key('memo_edit_cancel_button')),
-        );
-        final m1AfterSave = (await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(m1.id),
-        ))!;
-        expect(m1AfterSave.isPrivate, isFalse);
-        expect(m1AfterSave.bodyMd, '编辑中点菜单取消私密');
-
-        // P1 #2B (part 1): Cancel edit discards stale edit draft cleanly.
-        await tester.tap(find.byKey(Key('memo_bubble_${m2.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${m2.id}')));
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('memo_edit_cancel_button')),
-        );
-        await tester.tap(find.byKey(const Key('composer_private_toggle')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('memo_edit_cancel_button')));
-        await pumpUntilAsync(
-          tester,
-          () async =>
-              (await fixture.vault.raw.loadDraft('entry:${m2.id}')) == null,
-        );
-        expect(
-          await tester.runAsync(
-            () => fixture.vault.raw.loadDraft('entry:${m2.id}'),
-          ),
-          isNull,
-        );
-
-        // Stale-draft guard (INV-03, DEC-034): an unlocked draft that did NOT
-        // record explicit downgrade intent (e.g. saved before the memo became
-        // private via sync) must never downgrade the memo on Save.
-        await tester.runAsync(
-          () => fixture.vault.raw.saveDraft(
-            EditorDraft(
-              draftKey: 'entry:${m2.id}',
-              bodyMd: '过期草稿不应取消私密',
-              entryKind: EntryKind.blink,
-              privacyLocked: false,
-              updatedAtUtc: DateTime.now().toUtc(),
-            ),
-          ),
-        );
-        await tester.tap(find.byKey(Key('memo_bubble_${m2.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${m2.id}')));
-        await pumpUntil(
-          tester,
-          () => tester
-              .widget<TextField>(find.byKey(const Key('editor_text_field')))
-              .controller!
-              .text
-              .contains('过期草稿不应取消私密'),
-        );
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await pumpUntilAsync(
-          tester,
-          () async =>
-              (await fixture.vault.raw.getEntryById(m2.id))?.bodyMd ==
-              '过期草稿不应取消私密',
-        );
-        final m2AfterStaleDraft = (await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(m2.id),
-        ))!;
-        expect(m2AfterStaleDraft.isPrivate, isTrue);
-        expect(m2AfterStaleDraft.bodyMd, '过期草稿不应取消私密');
-
-        // P1 #2B (part 2): Restoring a saved draft that recorded the user's explicit
-        // downgrade intent (`privacyLocked: false`, `#private` stripped) for an existing
-        // private memo preserves that intent on Save.
-        await tester.runAsync(
-          () => fixture.vault.raw.saveDraft(
-            EditorDraft(
-              draftKey: 'entry:${m2.id}',
-              bodyMd: '草稿取消私密测试',
-              entryKind: EntryKind.blink,
-              privacyLocked: false,
-              privacyDowngradeIntent: true,
-              updatedAtUtc: DateTime.now().toUtc(),
-            ),
-          ),
-        );
-        await tester.tap(find.byKey(Key('memo_bubble_${m2.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${m2.id}')));
-        await pumpUntil(
-          tester,
-          () =>
-              tester
-                  .widget<TextField>(find.byKey(const Key('editor_text_field')))
-                  .controller!
-                  .text ==
-              '草稿取消私密测试',
-        );
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await pumpUntilAsync(tester, () async {
-          final e = await fixture.vault.raw.getEntryById(m2.id);
-          return e != null && !e.isPrivate && e.bodyMd == '草稿取消私密测试';
-        });
-
-        final m2AfterRestoredSave = (await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(m2.id),
-        ))!;
-        expect(m2AfterRestoredSave.isPrivate, isFalse);
-        expect(m2AfterRestoredSave.bodyMd, '草稿取消私密测试');
-
-        // P2 #3a & #3b: `#private`-only memo WITH attachment saves cleanly as normal
-        // and never renders empty-editor `#私密` placeholder text in the bubble.
-        await tester.tap(find.byKey(Key('memo_bubble_${mAttachOnly.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${mAttachOnly.id}')));
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('memo_edit_cancel_button')),
-        );
-        await tester.tap(find.byKey(const Key('composer_private_toggle')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await pumpUntilAsync(
-          tester,
-          () async =>
-              (await fixture.vault.raw.getEntryById(mAttachOnly.id))
-                  ?.isPrivate ==
-              false,
-        );
-
-        final attachAfter = (await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(mAttachOnly.id),
-        ))!;
-        expect(attachAfter.isPrivate, isFalse);
-        expect(attachAfter.bodyMd, isEmpty);
-        expect(attachAfter.imageBlobSha256s, contains(blob.sha256));
-        expect(find.textContaining('开始输入内容'), findsNothing);
-        expect(find.textContaining('#私密'), findsNothing);
-
-        // P2 #3a & #3b: `#private`-only memo WITHOUT attachments shows honest error banner
-        // instead of silently ignoring or rendering composer hints.
-        fixture.workspace.clearBanner();
-        await tester.tap(find.byKey(Key('memo_more_${mTagOnly.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(Key('memo_menu_toggle_private_${mTagOnly.id}')),
-        );
-        await pumpUntil(
-          tester,
-          () =>
-              fixture.workspace.bannerIsError &&
-              (fixture.workspace.bannerMessage?.contains('正文为空') ?? false),
-        );
-        expect(fixture.workspace.bannerIsError, isTrue);
-        expect(fixture.workspace.bannerMessage, contains('正文为空'));
-        expect(
-          (await tester.runAsync(
-            () => fixture.vault.raw.getEntryById(mTagOnly.id),
-          ))!.isPrivate,
-          isTrue,
-        );
-
-        fixture.workspace.clearBanner();
-        await tester.tap(find.byKey(Key('memo_bubble_${mTagOnly.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${mTagOnly.id}')));
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('memo_edit_cancel_button')),
-        );
-        await tester.tap(find.byKey(const Key('composer_private_toggle')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await pumpUntil(
-          tester,
-          () =>
-              fixture.workspace.bannerIsError &&
-              (fixture.workspace.bannerMessage?.contains('正文为空') ?? false),
-        );
-        expect(fixture.workspace.bannerIsError, isTrue);
-        expect(fixture.workspace.bannerMessage, contains('正文为空'));
-        await tester.tap(find.byKey(const Key('memo_edit_cancel_button')));
-        await pumpUntilGone(
-          tester,
-          find.byKey(const Key('memo_edit_cancel_button')),
-        );
-
-        // P1 #2-B3: Edit private memo -> toggle 私密 OFF -> switch tab (Memos -> Notes -> Memos)
-        // -> click 保存 -> must preserve explicit downgrade intent and downgrade to normal!
-        await tester.tap(find.byKey(Key('memo_bubble_${mTabSwitch.id}')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(Key('memo_edit_${mTabSwitch.id}')));
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('memo_edit_cancel_button')),
-        );
-        await tester.tap(find.byKey(const Key('composer_private_toggle')));
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const Key('nav_notes')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('nav_memos')));
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await pumpUntilAsync(
-          tester,
-          () async =>
-              (await fixture.vault.raw.getEntryById(mTabSwitch.id))
-                  ?.isPrivate ==
-              false,
-        );
-
-        final mTabSwitchAfter = (await tester.runAsync(
-          () => fixture.vault.raw.getEntryById(mTabSwitch.id),
-        ))!;
-        expect(mTabSwitchAfter.isPrivate, isFalse);
-        expect(mTabSwitchAfter.bodyMd, '跨标签切换测试');
+        expect(fixture.fileVault.trash.listItems(), isEmpty);
       },
     );
   });

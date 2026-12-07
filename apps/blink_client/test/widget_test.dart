@@ -20,6 +20,8 @@ import 'package:blink_client/platform/secret_store.dart';
 import 'package:blink_client/ui/desktop_window_chrome.dart';
 import 'package:blink_client/ui/sync_status_capsule.dart';
 
+import 'test_helpers.dart';
+
 class _NoopWindowAdapter implements DesktopWindowAdapter {
   @override
   Future<WindowGeometrySnapshot?> captureGeometry() async => null;
@@ -176,28 +178,38 @@ void main() {
         );
 
         final vault = await tester.runAsync(
-          () => VaultManager.open(
-            VaultConfig(
+          () => FileVault.create(
+            FileVaultConfig(
               vaultDir: paths.vaultDir,
               expectedChannel: BlinkChannel.blinkDev,
-              enableMirrorExporter: false,
             ),
           ),
         );
         addTearDown(() async {
           await tester.runAsync(() async {
-            await vault!.checkpointAndClose();
+            await vault!.close();
           });
         });
 
+        final workspace = BlinkWorkspaceController(
+          lifecycle: controller,
+          filePicker: const NoopBlinkFilePicker(),
+          initialFileVault: vault,
+          initialDestination: BlinkNavDestination.settings,
+        );
+        await tester.runAsync(() => workspace.initialize());
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await workspace.flushAndCloseForShutdown();
+            if (vault!.isOpen) {
+              await vault.close();
+            }
+          });
+          workspace.dispose();
+        });
+
         await tester.pumpWidget(
-          BlinkApp(
-            controller: controller,
-            initialVault: vault,
-            filePicker: const NoopBlinkFilePicker(),
-            enableMirrorExporter: false,
-            initialDestination: BlinkNavDestination.settings,
-          ),
+          BlinkApp(controller: controller, workspaceController: workspace),
         );
         await tester.pumpAndSettle();
 
@@ -350,28 +362,38 @@ void main() {
         );
 
         final vault = await tester.runAsync(
-          () => VaultManager.open(
-            VaultConfig(
+          () => FileVault.create(
+            FileVaultConfig(
               vaultDir: paths.vaultDir,
               expectedChannel: BlinkChannel.blink,
-              enableMirrorExporter: false,
             ),
           ),
         );
         addTearDown(() async {
           await tester.runAsync(() async {
-            await vault!.checkpointAndClose();
+            await vault!.close();
           });
         });
 
+        final workspace = BlinkWorkspaceController(
+          lifecycle: controller,
+          filePicker: const NoopBlinkFilePicker(),
+          initialFileVault: vault,
+          initialDestination: BlinkNavDestination.settings,
+        );
+        await tester.runAsync(() => workspace.initialize());
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await workspace.flushAndCloseForShutdown();
+            if (vault!.isOpen) {
+              await vault.close();
+            }
+          });
+          workspace.dispose();
+        });
+
         await tester.pumpWidget(
-          BlinkApp(
-            controller: controller,
-            initialVault: vault,
-            filePicker: const NoopBlinkFilePicker(),
-            enableMirrorExporter: false,
-            initialDestination: BlinkNavDestination.settings,
-          ),
+          BlinkApp(controller: controller, workspaceController: workspace),
         );
         await tester.pumpAndSettle();
 
@@ -439,17 +461,16 @@ void main() {
         );
 
         final vault = await tester.runAsync(
-          () => VaultManager.open(
-            VaultConfig(
+          () => FileVault.create(
+            FileVaultConfig(
               vaultDir: paths.vaultDir,
               expectedChannel: BlinkChannel.blinkDev,
-              enableMirrorExporter: false,
             ),
           ),
         );
         addTearDown(() async {
           await tester.runAsync(() async {
-            await vault!.checkpointAndClose();
+            await vault!.close();
           });
         });
 
@@ -458,9 +479,8 @@ void main() {
           await tester.pumpWidget(
             BlinkApp(
               controller: controller,
-              initialVault: vault,
+              initialFileVault: vault,
               filePicker: const NoopBlinkFilePicker(),
-              enableMirrorExporter: false,
               initialDestination: BlinkNavDestination.settings,
             ),
           );
@@ -523,28 +543,38 @@ void main() {
         );
 
         final vault = await tester.runAsync(
-          () => VaultManager.open(
-            VaultConfig(
+          () => FileVault.create(
+            FileVaultConfig(
               vaultDir: paths.vaultDir,
               expectedChannel: BlinkChannel.blinkDev,
-              enableMirrorExporter: false,
             ),
           ),
         );
         addTearDown(() async {
           await tester.runAsync(() async {
-            await vault!.checkpointAndClose();
+            await vault!.close();
           });
         });
 
+        final workspace = BlinkWorkspaceController(
+          lifecycle: controller,
+          filePicker: const NoopBlinkFilePicker(),
+          initialFileVault: vault,
+          initialDestination: BlinkNavDestination.settings,
+        );
+        await tester.runAsync(() => workspace.initialize());
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await workspace.flushAndCloseForShutdown();
+            if (vault!.isOpen) {
+              await vault.close();
+            }
+          });
+          workspace.dispose();
+        });
+
         await tester.pumpWidget(
-          BlinkApp(
-            controller: controller,
-            initialVault: vault,
-            filePicker: const NoopBlinkFilePicker(),
-            enableMirrorExporter: false,
-            initialDestination: BlinkNavDestination.settings,
-          ),
+          BlinkApp(controller: controller, workspaceController: workspace),
         );
         await tester.pumpAndSettle();
 
@@ -640,22 +670,26 @@ void main() {
           }
         }
 
-        // Trigger a top status banner on Files and verify its dismiss button
-        // stays strictly to the left of the top-right caption controls.
-        await tester.tap(find.byKey(const Key('nav_files')));
+        // Trigger a top status banner from Settings -> Storage and verify its
+        // dismiss button stays strictly to the left of the top-right caption controls.
+        await tester.tap(find.byKey(const Key('nav_settings')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('files_gc_button')));
+        await tester.tap(find.byKey(const Key('settings_compact_cat_storage')));
         await tester.pumpAndSettle();
+        await tester.ensureVisible(
+          find.byKey(const Key('vault_rebuild_button')),
+        );
+        await tester.tap(find.byKey(const Key('vault_rebuild_button')));
         final dismissFinder = find.byTooltip('关闭提示');
-        if (dismissFinder.evaluate().isNotEmpty) {
-          final dismissRect = tester.getRect(dismissFinder);
-          final narrowCaptionRect = tester.getRect(
-            find.byKey(const Key('window_caption_buttons')),
-          );
-          expect(dismissRect.right, lessThanOrEqualTo(narrowCaptionRect.left));
-          await tester.tap(dismissFinder);
-          await tester.pumpAndSettle();
-        }
+        await pumpUntilFound(tester, dismissFinder);
+        expect(dismissFinder, findsOneWidget);
+        final dismissRect = tester.getRect(dismissFinder);
+        final narrowCaptionRect = tester.getRect(
+          find.byKey(const Key('window_caption_buttons')),
+        );
+        expect(dismissRect.right, lessThanOrEqualTo(narrowCaptionRect.left));
+        await tester.tap(dismissFinder);
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
         // Mobile viewport (<600px) hides desktop caption controls completely.
@@ -697,28 +731,38 @@ void main() {
         );
 
         final vault = await tester.runAsync(
-          () => VaultManager.open(
-            VaultConfig(
+          () => FileVault.create(
+            FileVaultConfig(
               vaultDir: paths.vaultDir,
               expectedChannel: BlinkChannel.blinkDev,
-              enableMirrorExporter: false,
             ),
           ),
         );
         addTearDown(() async {
           await tester.runAsync(() async {
-            await vault!.checkpointAndClose();
+            await vault!.close();
           });
         });
 
+        final workspace = BlinkWorkspaceController(
+          lifecycle: controller,
+          filePicker: const NoopBlinkFilePicker(),
+          initialFileVault: vault,
+          initialDestination: BlinkNavDestination.settings,
+        );
+        await tester.runAsync(() => workspace.initialize());
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await workspace.flushAndCloseForShutdown();
+            if (vault!.isOpen) {
+              await vault.close();
+            }
+          });
+          workspace.dispose();
+        });
+
         await tester.pumpWidget(
-          BlinkApp(
-            controller: controller,
-            initialVault: vault,
-            filePicker: const NoopBlinkFilePicker(),
-            enableMirrorExporter: false,
-            initialDestination: BlinkNavDestination.settings,
-          ),
+          BlinkApp(controller: controller, workspaceController: workspace),
         );
         await tester.pumpAndSettle();
 
@@ -852,28 +896,38 @@ void main() {
         );
 
         final vault = await tester.runAsync(
-          () => VaultManager.open(
-            VaultConfig(
+          () => FileVault.create(
+            FileVaultConfig(
               vaultDir: paths.vaultDir,
               expectedChannel: BlinkChannel.blinkDev,
-              enableMirrorExporter: false,
             ),
           ),
         );
         addTearDown(() async {
           await tester.runAsync(() async {
-            await vault!.checkpointAndClose();
+            await vault!.close();
           });
         });
 
+        final workspace = BlinkWorkspaceController(
+          lifecycle: controller,
+          filePicker: const NoopBlinkFilePicker(),
+          initialFileVault: vault,
+          initialDestination: BlinkNavDestination.settings,
+        );
+        await tester.runAsync(() => workspace.initialize());
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await workspace.flushAndCloseForShutdown();
+            if (vault!.isOpen) {
+              await vault.close();
+            }
+          });
+          workspace.dispose();
+        });
+
         await tester.pumpWidget(
-          BlinkApp(
-            controller: controller,
-            initialVault: vault,
-            filePicker: const NoopBlinkFilePicker(),
-            enableMirrorExporter: false,
-            initialDestination: BlinkNavDestination.settings,
-          ),
+          BlinkApp(controller: controller, workspaceController: workspace),
         );
         await tester.pumpAndSettle();
 
@@ -897,12 +951,12 @@ void main() {
         expect(find.byKey(const Key('resource_sidebar_pane')), findsOneWidget);
         expect(windowAdapter.toggleMaximizeCalls, 0);
 
-        // Rapid double-click on Files GC button in the 44px header never maximizes.
+        // Rapid double-click on Media import button in the 44px header never maximizes.
         await tester.tap(find.byKey(const Key('nav_files')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('files_gc_button')));
+        await tester.tap(find.byKey(const Key('files_import_button')));
         await tester.pump(const Duration(milliseconds: 40));
-        await tester.tap(find.byKey(const Key('files_gc_button')));
+        await tester.tap(find.byKey(const Key('files_import_button')));
         await tester.pump(const Duration(milliseconds: 40));
         await tester.pumpAndSettle();
         expect(windowAdapter.toggleMaximizeCalls, 0);
