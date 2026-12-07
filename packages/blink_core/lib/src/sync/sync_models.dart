@@ -5,10 +5,7 @@ import 'package:meta/meta.dart';
 
 import '../models/blink_models.dart';
 
-/// Wire protocol version for BLINK format 1 direct & relay sync (`X-Blink-Protocol: 2`).
-const int currentSyncProtocolVersion = 2;
-
-/// Wire protocol version for BLINK format 2 file-level sync (`X-Blink-Protocol: 3`, `SPK-FV-05` R3).
+/// Wire protocol version for BLINK format 2 file-level sync (`X-Blink-Protocol: 3`, `DEC-040`).
 const int currentFileSyncProtocolVersion = 3;
 
 /// Layer classification carried by every [SyncOpEnvelope].
@@ -457,7 +454,7 @@ final class SyncCapabilities {
   }
 }
 
-/// Short-lived, single-use pairing code issued by `DirectShelfServer` (memory-only, `INV-08`).
+/// Short-lived, single-use pairing code issued by `FileDirectShelfServer` (memory-only, `INV-08`).
 @immutable
 final class PairingCodeInfo {
   const PairingCodeInfo({required this.code, required this.expiresAtUtc});
@@ -636,57 +633,7 @@ final class BlobRangeResponse {
   final String mimeType;
 }
 
-/// Result of local causal OpLog ingestion (`SyncEngine.ingestRemoteOps`).
-@immutable
-final class IngestOpsResult {
-  IngestOpsResult({
-    required this.acceptedCount,
-    required this.duplicateCount,
-    required this.conflictsCreated,
-    required this.latestSeqId,
-    List<String> acceptedClientOpIds = const <String>[],
-    List<String> duplicateClientOpIds = const <String>[],
-    List<String> referencedBlobSha256s = const <String>[],
-  }) : acceptedClientOpIds = List<String>.unmodifiable(acceptedClientOpIds),
-       duplicateClientOpIds = List<String>.unmodifiable(duplicateClientOpIds),
-       referencedBlobSha256s = List<String>.unmodifiable(referencedBlobSha256s);
-
-  final int acceptedCount;
-  final int duplicateCount;
-  final int conflictsCreated;
-  final int latestSeqId;
-  final List<String> acceptedClientOpIds;
-  final List<String> duplicateClientOpIds;
-  final List<String> referencedBlobSha256s;
-}
-
-/// Summary of one bidirectional sync cycle (`SyncEngine.syncWithTransport`).
-@immutable
-final class SyncRunResult {
-  const SyncRunResult({
-    required this.pushedOps,
-    required this.duplicateOps,
-    required this.pulledOps,
-    required this.appliedOps,
-    required this.skippedPrivateOps,
-    required this.conflictsCreated,
-    required this.blobsUploaded,
-    required this.blobsDownloaded,
-    required this.completedAtUtc,
-  });
-
-  final int pushedOps;
-  final int duplicateOps;
-  final int pulledOps;
-  final int appliedOps;
-  final int skippedPrivateOps;
-  final int conflictsCreated;
-  final int blobsUploaded;
-  final int blobsDownloaded;
-  final DateTime completedAtUtc;
-}
-
-/// Live snapshot emitted by `VaultManager.watchSyncStatus`.
+/// Live snapshot of pending sync outbox, open conflicts, and OpLog watermark.
 @immutable
 final class SyncStatusSnapshot {
   const SyncStatusSnapshot({

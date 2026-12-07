@@ -11,8 +11,6 @@ import '../errors/blink_error.dart';
 import '../models/blink_models.dart';
 import '../utils/atomic_io.dart';
 import '../utils/uuid_v7.dart';
-import '../vault/vault_config.dart';
-import '../vault/vault_schema.dart';
 import 'echo_suppressor.dart';
 import 'file_derivation_engine.dart';
 import 'file_hashing.dart';
@@ -91,12 +89,12 @@ final class FileVaultConfig {
   final VaultClock? clock;
 }
 
-/// Format 2 file-native vault (`docs/design/file-vault.md`): root `vault.json`
-/// (format 2, channel lock) + `.blink/` internal directory + user files.
+/// Format 2 file-native vault (`docs/design/file-vault.md`, `DEC-040`): root
+/// `vault.json` (format 2, channel lock) + `.blink/` internal directory + user
+/// files.
 ///
-/// Coexists with the format 1 `VaultManager`; it never opens, migrates, or
-/// writes into a format 1 vault (`protocol_mismatch` +
-/// `vault_format_1_requires_migration`, nothing written).
+/// Refuses obsolete `format_version < 2` vaults honestly (`protocol_mismatch` +
+/// `unsupported_vault_format`) without writing or renaming anything on disk.
 final class FileVault {
   FileVault._({
     required this.config,
@@ -393,7 +391,7 @@ final class FileVault {
   ///
   /// Errors (all thrown as [BlinkException] before anything is written):
   /// root missing → `ioError`/`vault_unavailable`; `vault.json` missing,
-  /// invalid, format 1, newer, or other channel → see
+  /// invalid, unsupported legacy (`< 2`), newer, or other channel → see
   /// [FileVaultMetaStore.load]; inside another vault → `invalidArgument`/
   /// `vault_nested`. After `.blink/` exists: db identity differs from
   /// `vault.json` → `ioError`/`vault_db_identity_mismatch`; db schema newer →
@@ -814,7 +812,7 @@ final class FileVault {
     }
   }
 
-  /// Parity alias for [close] (mirrors `VaultManager.checkpointAndClose`).
+  /// Alias for [close] (runs `wal_checkpoint(TRUNCATE)` on both databases).
   Future<void> checkpointAndClose() => close();
 
   /// Read-only handle for `.blink/index/fts.db` (#70 owns its content).

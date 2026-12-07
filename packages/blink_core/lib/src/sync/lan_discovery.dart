@@ -19,7 +19,7 @@ final class LanPeerAnnouncement {
     required this.deviceId,
     required this.deviceName,
     required this.port,
-    this.protocolVersion = currentSyncProtocolVersion,
+    this.protocolVersion = currentFileSyncProtocolVersion,
     this.hostAddress,
   });
 
@@ -76,7 +76,7 @@ final class DiscoveredLanPeer {
   static DiscoveredLanPeer? tryFromServiceEntry(
     ServiceEntry entry, {
     required BlinkChannel expectedChannel,
-    int expectedProtocolVersion = currentSyncProtocolVersion,
+    int expectedProtocolVersion = currentFileSyncProtocolVersion,
   }) {
     final addr = entry.primaryAddress;
     if (addr == null || entry.port <= 0) {

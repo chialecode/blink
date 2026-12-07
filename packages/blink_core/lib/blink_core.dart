@@ -1,5 +1,5 @@
-/// Pure Dart portable vault, SQLite WAL storage, BFM v1 engine, CJK FTS5 search,
-/// content-addressed blobs, and open Markdown mirror exporter for BLINK.
+/// Pure Dart file-native portable vault, SQLite WAL index, BFM v1 engine,
+/// CJK FTS5 search, and file-level sync protocol v3 for BLINK.
 library;
 
 export 'package:blink_sanitizer/blink_sanitizer.dart'
@@ -38,8 +38,7 @@ export 'src/files/cross_vault_task_service.dart'
         CrossVaultTasksSnapshot,
         GlobalVaultTask,
         VaultTaskLoadState,
-        VaultTaskReport,
-        VaultTaskSourceFormat;
+        VaultTaskReport;
 export 'src/files/echo_suppressor.dart'
     show DefaultEchoSuppressor, EchoSuppressor, SelfWriteTicket;
 export 'src/files/file_derivation_engine.dart'
@@ -113,6 +112,7 @@ export 'src/files/file_vault_models.dart'
         ScannedFileMove,
         TrashItem,
         TrashOrigin,
+        VaultBackupResult,
         VaultChangeBatch,
         VaultClock,
         VaultFileKind,
@@ -139,7 +139,9 @@ export 'src/files/file_vault_search.dart'
     show
         FileVaultFtsBatch,
         FileVaultSearchService,
-        SqliteFileVaultSearchService;
+        SqliteFileVaultSearchService,
+        buildSafeFtsMatchQuery,
+        cjkFtsPretokenize;
 export 'src/files/folder_notes.dart'
     show
         ExternalFolderNoteMismatch,
@@ -205,80 +207,8 @@ export 'src/files/vault_watcher.dart'
         VaultWatchStreamFactory,
         VaultWatcher,
         VaultWatcherConfig;
-export 'src/migration/legacy_outbox_converter.dart' show LegacyOutboxConverter;
-export 'src/migration/migration_log_store.dart' show MigrationLogStore;
-export 'src/migration/migration_mapper.dart'
-    show
-        MigrationMapper,
-        TransformedEntryBody,
-        migratedDiaryStemMaxUtf16Units,
-        migratedDiaryStemMaxUtf8Bytes;
-export 'src/migration/migration_models.dart'
-    show
-        ConvertedLegacyOp,
-        DiskFreeBytesProvider,
-        LegacyCleanupResult,
-        LegacyOutboxConversionResult,
-        MigratedFileKind,
-        MigratedFileManifestEntry,
-        MigrationBackupInfo,
-        MigrationConfig,
-        MigrationCounts,
-        MigrationDiagnosticCodes,
-        MigrationDryRunReport,
-        MigrationFaultHook,
-        MigrationLog,
-        MigrationOp,
-        MigrationOpKind,
-        MigrationPhase,
-        MigrationProgress,
-        MigrationProgressStage,
-        MigrationRecoveryOutcome,
-        MigrationRecoveryResult,
-        MigrationRenameItem,
-        MigrationResult,
-        MigrationRewriteItem,
-        MigrationWarning,
-        RollbackEligibility,
-        RollbackGate,
-        RollbackGateCheck,
-        RollbackOp,
-        RollbackOpKind,
-        RollbackPlan,
-        RollbackResult,
-        VaultMigrationStatusSnapshot,
-        currentMigrationLogVersion,
-        defaultMigrationRollbackWindow,
-        migrationDiskSpaceMultiplier,
-        migrationDiskSpaceOverheadBytes;
-export 'src/migration/vault_migration_service.dart' show VaultMigrationService;
-export 'src/mirror/mirror_exporter.dart' show MirrorExporter, MirrorStatus;
 export 'src/models/blink_models.dart'
-    show
-        BfmLinkRecord,
-        BfmLinkTargetKind,
-        BlinkChannel,
-        CaptureOrigin,
-        EditorDraft,
-        EntryKind,
-        MediaBlob,
-        PrivacyLevel,
-        RawEntry,
-        RawTask,
-        TaskStatus,
-        VaultMetadata,
-        VaultStats;
-export 'src/repositories/external_ai_repository.dart' show ExternalAiRepository;
-export 'src/repositories/raw_repository.dart'
-    show EntryQuery, RawRepository, TaskQuery;
-export 'src/search/fts_search_service.dart'
-    show
-        FtsSearchHit,
-        FtsSearchService,
-        buildSafeFtsMatchQuery,
-        cjkFtsPretokenize;
-export 'src/storage/blob_store.dart' show BlobStore, isValidBlobSha256;
-export 'src/sync/direct_shelf_server.dart' show DirectShelfServer;
+    show BfmLinkTargetKind, BlinkChannel, PrivacyLevel, TaskStatus;
 export 'src/sync/direct_shelf_transport.dart' show DirectShelfTransport;
 export 'src/sync/encrypted_relay_transport.dart'
     show EncryptedRelayTransport, RelayObjectStore;
@@ -297,7 +227,6 @@ export 'src/sync/file_sync_models.dart'
         FileSyncRowEntity,
         FileSyncRowEntityHandler,
         FileSyncRunResult,
-        LegacyEntryFileMatch,
         OversizedSyncSkippedFile,
         SyncTargetPlatformCapabilities;
 export 'src/sync/file_sync_path_mapper.dart'
@@ -322,12 +251,10 @@ export 'src/sync/s3_client.dart' show S3Client;
 export 'src/sync/s3_sigv4.dart' show S3SigV4Signer, S3SignedRequest;
 export 'src/sync/sync_crypto.dart'
     show SyncCrypto, SyncKeyBundle, SyncMasterKey;
-export 'src/sync/sync_engine.dart' show SyncEngine;
 export 'src/sync/sync_models.dart'
     show
         BlobRangeResponse,
         ConflictResolutionChoice,
-        IngestOpsResult,
         PairingCodeInfo,
         PairingResult,
         PullOpsResult,
@@ -340,10 +267,8 @@ export 'src/sync/sync_models.dart'
         SyncEntityLayer,
         SyncOpEnvelope,
         SyncPeerHealth,
-        SyncRunResult,
         SyncStatusSnapshot,
-        currentFileSyncProtocolVersion,
-        currentSyncProtocolVersion;
+        currentFileSyncProtocolVersion;
 export 'src/sync/sync_transport.dart' show SyncStateStore, SyncTransport;
 export 'src/sync/webdav_client.dart' show WebDavClient;
 export 'src/utils/unicode_offsets.dart'
@@ -353,7 +278,3 @@ export 'src/utils/unicode_offsets.dart'
         sliceByCodePoints,
         utf16ToCodePointIndex;
 export 'src/utils/uuid_v7.dart' show generateUuidV7, isValidUuidV7;
-export 'src/vault/vault_config.dart' show VaultBackupResult, VaultConfig;
-export 'src/vault/vault_manager.dart' show VaultManager;
-export 'src/vault/vault_schema.dart'
-    show currentVaultFormatVersion, currentVaultSchemaVersion;

@@ -29,27 +29,29 @@ void main() {
       final serverVaultDir = Directory(p.join(tempRoot.path, 'server-vault'));
       final clientVaultDir = Directory(p.join(tempRoot.path, 'client-vault'));
 
-      final serverVault = await VaultManager.open(
-        VaultConfig(
+      final serverVault = await FileVault.create(
+        FileVaultConfig(
           vaultDir: serverVaultDir,
           expectedChannel: BlinkChannel.blinkDev,
           deviceName: 'Desktop-Host',
-          enableMirrorExporter: false,
         ),
       );
-      final clientVault = await VaultManager.open(
-        VaultConfig(
+      final clientVault = await FileVault.create(
+        FileVaultConfig(
           vaultDir: clientVaultDir,
           expectedChannel: BlinkChannel.blinkDev,
           deviceName: 'Mobile-Peer',
-          enableMirrorExporter: false,
         ),
       );
-      final server = DirectShelfServer(vault: serverVault);
+      final serverEngine = FileSyncEngine(vault: serverVault);
+      final clientEngine = FileSyncEngine(vault: clientVault);
+      final server = FileDirectShelfServer(engine: serverEngine);
       await server.start(host: '127.0.0.1', port: 0);
 
       addTearDown(() async {
         await server.stop();
+        await clientEngine.dispose();
+        await serverEngine.dispose();
         await clientVault.checkpointAndClose();
         await serverVault.checkpointAndClose();
       });
@@ -60,11 +62,11 @@ void main() {
       );
       addTearDown(unauthTransport.close);
 
-      // 1. Health check works without authentication.
+      // 1. Health check works without authentication and reports protocol v3.
       final health = await unauthTransport.checkHealth();
       expect(health.channel, equals(BlinkChannel.blinkDev));
-      expect(health.protocolVersion, equals(currentSyncProtocolVersion));
-      expect(health.vaultId, equals(serverVault.metadata.vaultId));
+      expect(health.protocolVersion, equals(currentFileSyncProtocolVersion));
+      expect(health.vaultId, equals(serverVault.meta.vaultId));
 
       // 2. Unauthenticated pull is rejected with authRequired.
       await expectLater(
@@ -98,13 +100,13 @@ void main() {
       final wrongProtoTransport = DirectShelfTransport(
         baseUri: server.baseUri,
         expectedChannel: BlinkChannel.blinkDev,
-        protocolVersion: 1,
+        protocolVersion: 2,
       );
       addTearDown(wrongProtoTransport.close);
       await expectLater(
         () => wrongProtoTransport.pair(
           pairingCode: '0000-0000',
-          deviceId: clientVault.localDeviceId,
+          deviceId: clientVault.deviceId,
           deviceName: 'Mobile-Peer',
         ),
         throwsA(
@@ -121,8 +123,8 @@ void main() {
       await expectLater(
         () => unauthTransport.pair(
           pairingCode: expiredCode.code,
-          deviceId: clientVault.localDeviceId,
-          deviceName: clientVault.localDeviceName,
+          deviceId: clientVault.deviceId,
+          deviceName: clientVault.deviceName,
         ),
         throwsA(
           isA<BlinkException>().having(
@@ -136,11 +138,11 @@ void main() {
       final pairCode = server.createPairingCode();
       final paired = await unauthTransport.pair(
         pairingCode: pairCode.code,
-        deviceId: clientVault.localDeviceId,
-        deviceName: clientVault.localDeviceName,
+        deviceId: clientVault.deviceId,
+        deviceName: clientVault.deviceName,
       );
       expect(paired.deviceToken, isNotEmpty);
-      expect(paired.vaultId, equals(serverVault.metadata.vaultId));
+      expect(paired.vaultId, equals(serverVault.meta.vaultId));
 
       // Reusing the same pairing code MUST fail (single-use!).
       await expectLater(
@@ -160,24 +162,24 @@ void main() {
 
       // INV-08: Verify `sync_devices` stores ONLY SHA-256 hash, NEVER raw token!
       final dbProbe = sq.sqlite3.open(
-        p.join(serverVaultDir.path, 'db', 'blink.db'),
+        p.join(serverVaultDir.path, '.blink', 'db', 'blink.db'),
         mode: sq.OpenMode.readOnly,
       );
       try {
         final row = dbProbe.select(
           'SELECT token_sha256 FROM sync_devices WHERE device_id = ?',
-          <Object?>[clientVault.localDeviceId],
+          <Object?>[clientVault.deviceId],
         ).single;
         final storedHash = row['token_sha256'] as String;
         expect(storedHash, isNot(equals(paired.deviceToken)));
-        expect(isValidBlobSha256(storedHash), isTrue);
+        expect(isLowerHexSha256(storedHash), isTrue);
       } finally {
         dbProbe.close();
       }
 
       final authedTransport = unauthTransport.withDeviceToken(
         paired.deviceToken,
-        transportId: 'direct:${serverVault.metadata.vaultId}',
+        transportId: 'direct:${serverVault.meta.vaultId}',
       );
       addTearDown(authedTransport.close);
 
@@ -186,10 +188,7 @@ void main() {
       expect(caps.supportsSse, isTrue);
       expect(caps.supportsBlobRange, isTrue);
       final devices = await authedTransport.listDevices();
-      expect(
-        devices.map((d) => d.deviceId),
-        contains(clientVault.localDeviceId),
-      );
+      expect(devices.map((d) => d.deviceId), contains(clientVault.deviceId));
 
       // 6. SSE real-time wakeup when server OpLog advances.
       final sseSeqs = <int>[];
@@ -202,38 +201,39 @@ void main() {
       });
       addTearDown(sseSub.cancel);
 
-      // 7. Create entry + 20 KiB binary blob on server and entry on client.
+      // 7. Create 20 KiB binary file + note on server and note on client.
       final blobBytes = Uint8List.fromList(
         List<int>.generate(20 * 1024, (i) => (i * 31 + 7) & 0xFF),
       );
-      final serverBlob = await serverVault.blobs.putBytes(
-        blobBytes,
-        mimeType: 'application/octet-stream',
+      final serverBlob = await serverEngine.writeAndRecordFile(
+        osRelPath: '附件/payload.bin',
+        bytes: blobBytes,
       );
-      final serverEntry = await serverVault.raw.createEntry(
-        bodyMd: '服务端大附件笔记 #直连同步',
-        imageBlobSha256s: <String>[serverBlob.sha256],
+      final serverNote = await serverEngine.writeAndRecordString(
+        osRelPath: '笔记/服务端笔记.md',
+        content: '服务端大附件笔记 #直连同步',
       );
-      final clientEntry = await clientVault.raw.createEntry(
-        bodyMd: '移动端离线闪念 #直连同步',
+      await clientEngine.writeAndRecordString(
+        osRelPath: '笔记/移动端闪念.md',
+        content: '移动端离线闪念 #直连同步',
       );
 
       await sseCompleter.future.timeout(const Duration(seconds: 5));
       expect(sseSeqs, contains(greaterThan(0)));
 
       // Sync client <-> server using small 4 KiB chunks to exercise HTTP 206 Range resume!
-      final run = await clientVault.syncEngine.syncWithTransport(
+      final run = await clientEngine.syncWithTransport(
         authedTransport,
         blobDownloadChunkSize: 4096,
       );
       expect(run.pushedOps, equals(1));
-      expect(run.appliedOps, equals(1));
-      expect(run.blobsDownloaded, equals(1));
-      expect(clientVault.pendingOutboxCount, equals(0));
+      expect(run.appliedOps, equals(2));
+      expect(run.blobsDownloaded, equals(2));
+      expect(clientEngine.getPendingOutboxCount(), equals(0));
 
       // Verify exact Range slice response directly too.
       final slice = await authedTransport.downloadBlobRange(
-        sha256: serverBlob.sha256,
+        sha256: serverBlob.file.contentSha256!,
         startOffset: 100,
         endOffsetInclusive: 299,
       );
@@ -242,17 +242,17 @@ void main() {
       expect(slice.totalLength, equals(blobBytes.length));
       expect(slice.bytes, equals(blobBytes.sublist(100, 300)));
 
-      // Verify both vaults converged with byte-exact blob.
+      // Verify both vaults converged with byte-exact files.
       expect(
-        (await clientVault.raw.getEntryById(serverEntry.id))?.bodyMd,
-        equals(serverEntry.bodyMd),
+        await clientVault.layout.fileOf('笔记/服务端笔记.md').readAsString(),
+        equals('服务端大附件笔记 #直连同步'),
       );
       expect(
-        (await serverVault.raw.getEntryById(clientEntry.id))?.bodyMd,
-        equals(clientEntry.bodyMd),
+        await serverVault.layout.fileOf('笔记/移动端闪念.md').readAsString(),
+        equals('移动端离线闪念 #直连同步'),
       );
       expect(
-        await clientVault.blobs.readBytes(serverBlob.sha256),
+        await clientVault.layout.fileOf('附件/payload.bin').readAsBytes(),
         equals(blobBytes),
       );
 
@@ -272,37 +272,39 @@ void main() {
           ),
         ),
       );
-      expect(await serverVault.blobs.resolveFile(bogusSha), isNull);
+      expect(await serverEngine.resolveContentFile(bogusSha), isNull);
 
       // 8b. Re-pushing the exact same client_op_id batch is idempotent (INV-05).
-      final replayBatch =
-          (await clientVault.syncEngine.readOplogSince(sinceSeq: 0)).ops
-              .where((op) => op.deviceId == clientVault.localDeviceId)
-              .toList(growable: false);
+      final replayBatch = (await clientEngine.readOplogSince(sinceSeq: 0)).ops
+          .where((op) => op.deviceId == clientVault.deviceId)
+          .toList(growable: false);
       final replayPush = await authedTransport.pushOps(replayBatch);
       expect(replayPush.acceptedCount, equals(0));
       expect(replayPush.duplicateCount, equals(replayBatch.length));
 
       // 8c. End-to-end concurrent edit conflict + #private latch over HTTP (AC-04).
-      await serverVault.raw.updateEntry(
-        id: serverEntry.id,
-        bodyMd: '桌面并发修改 琥珀关键词',
+      await serverVault.derivations.deriveFile(serverNote.file.fileId);
+      await serverEngine.writeAndRecordString(
+        osRelPath: '笔记/服务端笔记.md',
+        content: '桌面并发修改 琥珀关键词',
       );
       await Future<void>.delayed(const Duration(milliseconds: 5));
-      await clientVault.raw.updateEntry(
-        id: serverEntry.id,
-        bodyMd: '手机并发升级私密 琥珀关键词 #private',
+      await clientEngine.writeAndRecordString(
+        osRelPath: '笔记/服务端笔记.md',
+        content: '手机并发升级私密 琥珀关键词 #private',
       );
-      await clientVault.syncEngine.syncWithTransport(authedTransport);
-      final syncedServerEntry = await serverVault.raw.getEntryById(
-        serverEntry.id,
+      await clientEngine.syncWithTransport(authedTransport);
+      await serverVault.derivations.deriveFile(serverNote.file.fileId);
+
+      expect(
+        serverEngine.getFilePrivacy(serverNote.file.fileId).level,
+        equals(PrivacyLevel.private),
       );
-      final syncedClientEntry = await clientVault.raw.getEntryById(
-        serverEntry.id,
+      expect(
+        clientEngine.getFilePrivacy(serverNote.file.fileId).level,
+        equals(PrivacyLevel.private),
       );
-      expect(syncedServerEntry!.privacyLevel, equals(PrivacyLevel.private));
-      expect(syncedClientEntry!.privacyLevel, equals(PrivacyLevel.private));
-      expect(serverVault.openConflictCount, equals(1));
+      expect(serverEngine.getOpenConflictCount(), equals(1));
       expect(
         await serverVault.search.search(
           '琥珀关键词',
@@ -312,7 +314,7 @@ void main() {
       );
 
       // 9. Revoking the device immediately rejects subsequent requests with `deviceRevoked`.
-      expect(await server.revokeDevice(clientVault.localDeviceId), isTrue);
+      expect(await server.revokeDevice(clientVault.deviceId), isTrue);
       await expectLater(
         () => authedTransport.pullOps(sinceSeq: 0),
         throwsA(
@@ -326,7 +328,7 @@ void main() {
 
       // 9b. Revoked device calling HEAD /media/blobs/{sha} must ALSO surface `deviceRevoked` (`INV-11`).
       await expectLater(
-        () => authedTransport.hasBlob(serverBlob.sha256),
+        () => authedTransport.hasBlob(serverBlob.file.contentSha256!),
         throwsA(
           isA<BlinkException>().having(
             (e) => e.code,
@@ -338,26 +340,31 @@ void main() {
     });
 
     test('batches > 500 ops cleanly, syncs 0-byte blobs without HTTP 416, accepts hyphenless pairing codes, and closes SSE on revoke', () async {
-      final serverVault = await VaultManager.open(
-        VaultConfig(
+      final serverVault = await FileVault.create(
+        FileVaultConfig(
           vaultDir: Directory(p.join(tempRoot.path, 'batch-server')),
           expectedChannel: BlinkChannel.blinkDev,
           deviceName: 'Batch-Server',
-          enableMirrorExporter: false,
         ),
       );
-      final clientVault = await VaultManager.open(
-        VaultConfig(
+      final clientVault = await FileVault.create(
+        FileVaultConfig(
           vaultDir: Directory(p.join(tempRoot.path, 'batch-client')),
           expectedChannel: BlinkChannel.blinkDev,
           deviceName: 'Batch-Client',
-          enableMirrorExporter: false,
         ),
       );
-      final server = DirectShelfServer(vault: serverVault, maxBatchSize: 500);
+      final serverEngine = FileSyncEngine(vault: serverVault);
+      final clientEngine = FileSyncEngine(vault: clientVault);
+      final server = FileDirectShelfServer(
+        engine: serverEngine,
+        maxBatchSize: 500,
+      );
       await server.start(host: '127.0.0.1', port: 0);
       addTearDown(() async {
         await server.stop();
+        await clientEngine.dispose();
+        await serverEngine.dispose();
         await clientVault.checkpointAndClose();
         await serverVault.checkpointAndClose();
       });
@@ -371,8 +378,8 @@ void main() {
       addTearDown(unauth.close);
       final paired = await unauth.pair(
         pairingCode: code.code.replaceAll('-', '').toLowerCase(),
-        deviceId: clientVault.localDeviceId,
-        deviceName: clientVault.localDeviceName,
+        deviceId: clientVault.deviceId,
+        deviceName: clientVault.deviceName,
       );
       final authed = unauth.withDeviceToken(
         paired.deviceToken,
@@ -380,34 +387,41 @@ void main() {
       );
       addTearDown(authed.close);
 
-      // 1. 0-byte blob on server synced via Range requests must succeed (no HTTP 416!).
-      final emptyBlob = await serverVault.blobs.putBytes(
-        Uint8List(0),
-        mimeType: 'application/octet-stream',
-      );
-      await serverVault.raw.createEntry(
-        bodyMd: '空附件条目',
-        imageBlobSha256s: <String>[emptyBlob.sha256],
+      // 1. 0-byte binary file on server synced via Range requests must succeed (no HTTP 416!).
+      await serverEngine.writeAndRecordFile(
+        osRelPath: '附件/empty.bin',
+        bytes: Uint8List(0),
       );
 
-      // 2. Generate 520 local ops on client (> DirectShelfServer.maxBatchSize = 500).
+      // 2. Generate 520 local ops on client (> FileDirectShelfServer.maxBatchSize = 500).
+      //    Using recordRowEntityChange keeps >500-op HTTP batching fast and deterministic.
       for (var i = 0; i < 520; i++) {
-        await clientVault.raw.createEntry(bodyMd: '批量同步条目 #$i');
+        await clientEngine.recordRowEntityChange(
+          entityLayer: SyncEntityLayer.raw,
+          entityType: FileSyncEntityTypes.taskPlan,
+          entityId: generateUuidV7(),
+          payload: <String, Object?>{
+            'fingerprint': 'batch-fp-$i',
+            'focus_date': '2026-12-07',
+          },
+        );
       }
-      expect(clientVault.pendingOutboxCount, equals(520));
+      expect(clientEngine.getPendingOutboxCount(), equals(520));
 
-      final run = await clientVault.syncEngine.syncWithTransport(
+      final run = await clientEngine.syncWithTransport(
         authed,
         pushBatchSize: 200,
       );
       expect(run.pushedOps, equals(520));
       expect(run.blobsDownloaded, equals(1));
-      expect(clientVault.pendingOutboxCount, equals(0));
-      expect(await clientVault.blobs.readBytes(emptyBlob.sha256), isEmpty);
+      expect(clientEngine.getPendingOutboxCount(), equals(0));
       expect(
-        (await serverVault.raw.listEntries(const EntryQuery(limit: 600)))
-            .length,
-        equals(521),
+        await clientVault.layout.fileOf('附件/empty.bin').readAsBytes(),
+        isEmpty,
+      );
+      expect(
+        serverEngine.listRowEntities(entityType: FileSyncEntityTypes.taskPlan),
+        hasLength(520),
       );
 
       // 3. Active SSE stream is terminated immediately when device is revoked.
@@ -428,7 +442,7 @@ void main() {
       addTearDown(sub.cancel);
       await sseReady.future.timeout(const Duration(seconds: 5));
 
-      expect(await server.revokeDevice(clientVault.localDeviceId), isTrue);
+      expect(await server.revokeDevice(clientVault.deviceId), isTrue);
       await sseClosed.future.timeout(const Duration(seconds: 5));
     });
 
@@ -494,6 +508,10 @@ void main() {
       expect(devPeers, hasLength(1));
       expect(devPeers.single.deviceName, equals('Dev-PC'));
       expect(devPeers.single.channel, equals(BlinkChannel.blinkDev));
+      expect(
+        devPeers.single.protocolVersion,
+        equals(currentFileSyncProtocolVersion),
+      );
       expect(devPeers.single.port, equals(8766));
 
       // BLINK_QUIET=1 must select NoopLanDiscoveryAdapter without opening sockets.

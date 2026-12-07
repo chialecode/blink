@@ -1,8 +1,25 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 import 'package:sqlite3/sqlite3.dart';
+
+/// Result returned by `FileVault.createHotBackup` (`VACUUM INTO`, `INV-07`).
+@immutable
+final class VaultBackupResult {
+  const VaultBackupResult({
+    required this.backupFile,
+    required this.byteSize,
+    required this.sha256,
+    required this.createdAtUtc,
+  });
+
+  final File backupFile;
+  final int byteSize;
+  final String sha256;
+  final DateTime createdAtUtc;
+}
 
 /// Shared value types, enums, and injection typedefs for the format 2
 /// file-native vault (`docs/design/file-vault.md` §2, §4, §6, §8).
@@ -109,8 +126,7 @@ String vaultFileExtension(String relPath) {
 enum RevisionOrigin {
   app('app'),
   external('external'),
-  sync('sync'),
-  migration('migration');
+  sync('sync');
 
   const RevisionOrigin(this.wireValue);
 
@@ -129,8 +145,7 @@ enum RevisionOrigin {
 /// `trash_items.origin`: who moved the item into `.blink/trash/`.
 enum TrashOrigin {
   app('app'),
-  sync('sync'),
-  migration('migration');
+  sync('sync');
 
   const TrashOrigin(this.wireValue);
 
@@ -184,9 +199,8 @@ enum VaultWatchState {
 /// format 2 vault. The top-level [BlinkErrorCode] stays within the existing
 /// taxonomy so exhaustive switches in apps keep compiling.
 abstract final class FileVaultDiagnosticCodes {
-  /// `vault.json` is format 1: needs the #71 migration; nothing was written.
-  static const String format1RequiresMigration =
-      'vault_format_1_requires_migration';
+  /// `vault.json` uses an obsolete unsupported format (`< 2`); nothing was written.
+  static const String unsupportedVaultFormat = 'unsupported_vault_format';
 
   /// `format_version` / `schema_version` newer than this build.
   static const String requiresNewerBlink = 'vault_requires_newer_blink';
@@ -218,9 +232,6 @@ abstract final class FileVaultDiagnosticCodes {
 
   /// Format 2 vault has not built `.blink/db/blink.db` yet (`INV-11`).
   static const String vaultIndexNotBuilt = 'vault_index_not_built';
-
-  /// Vault has an incomplete migration/rollback commit in `.blink/migration.json`.
-  static const String vaultMigrationInProgress = 'vault_migration_in_progress';
 
   /// Target task line moved, changed text, or vanished before toggle (`INV-01`).
   static const String taskLineChanged = 'task_line_changed';
@@ -273,7 +284,6 @@ final class VaultFileRecord {
     this.contentSha256,
     this.title,
     this.deletedAtUtc,
-    this.legacyEntryId,
     this.remapReason,
     this.pathConflictKind,
   });
@@ -305,7 +315,6 @@ final class VaultFileRecord {
   final String createdAt;
   final DateTime firstSeenAtUtc;
   final DateTime? deletedAtUtc;
-  final String? legacyEntryId;
   final String? remapReason;
   final String? pathConflictKind;
 
@@ -323,7 +332,6 @@ final class NewVaultFile {
     this.title,
     this.createdAt,
     this.fileId,
-    this.legacyEntryId,
   });
 
   final String osRelPath;
@@ -335,9 +343,8 @@ final class NewVaultFile {
   /// Offset timestamp; defaults to "now" in local time with offset.
   final String? createdAt;
 
-  /// Pre-assigned UUIDv7 (sync / migration); generated when `null`.
+  /// Pre-assigned UUIDv7 (sync); generated when `null`.
   final String? fileId;
-  final String? legacyEntryId;
 }
 
 /// A move observed by the watcher or reconciled by the scanner.

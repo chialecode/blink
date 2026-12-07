@@ -30,7 +30,6 @@ final class VaultFileLookupSnapshot {
     required this.byCanonicalKey,
     required this.byBasenameKey,
     required this.byMdStemKey,
-    required this.byLegacyEntryId,
     required this.byContentSha256,
     required this.excludedShortNameFileIds,
   });
@@ -50,7 +49,6 @@ final class VaultFileLookupSnapshot {
     final byCanonicalKey = <String, List<VaultFileRecord>>{};
     final byBasenameKey = <String, List<VaultFileRecord>>{};
     final byMdStemKey = <String, List<VaultFileRecord>>{};
-    final byLegacyEntryId = <String, List<VaultFileRecord>>{};
     final byContentSha256 = <String, List<VaultFileRecord>>{};
     final excludedShortNameFileIds = <String>{};
 
@@ -96,13 +94,6 @@ final class VaultFileLookupSnapshot {
         }
       }
 
-      final legacyId = record.legacyEntryId;
-      if (legacyId != null && legacyId.isNotEmpty) {
-        byLegacyEntryId
-            .putIfAbsent(legacyId, () => <VaultFileRecord>[])
-            .add(record);
-      }
-
       final sha = record.contentSha256;
       if (sha != null && sha.isNotEmpty) {
         byContentSha256.putIfAbsent(sha, () => <VaultFileRecord>[]).add(record);
@@ -118,9 +109,6 @@ final class VaultFileLookupSnapshot {
     for (final list in byMdStemKey.values) {
       list.sort((a, b) => a.relPath.compareTo(b.relPath));
     }
-    for (final list in byLegacyEntryId.values) {
-      list.sort((a, b) => a.relPath.compareTo(b.relPath));
-    }
     for (final list in byContentSha256.values) {
       list.sort((a, b) => a.relPath.compareTo(b.relPath));
     }
@@ -131,7 +119,6 @@ final class VaultFileLookupSnapshot {
       byCanonicalKey: byCanonicalKey,
       byBasenameKey: byBasenameKey,
       byMdStemKey: byMdStemKey,
-      byLegacyEntryId: byLegacyEntryId,
       byContentSha256: byContentSha256,
       excludedShortNameFileIds: Set<String>.unmodifiable(
         excludedShortNameFileIds,
@@ -144,7 +131,6 @@ final class VaultFileLookupSnapshot {
   final Map<String, List<VaultFileRecord>> byCanonicalKey;
   final Map<String, List<VaultFileRecord>> byBasenameKey;
   final Map<String, List<VaultFileRecord>> byMdStemKey;
-  final Map<String, List<VaultFileRecord>> byLegacyEntryId;
   final Map<String, List<VaultFileRecord>> byContentSha256;
 
   /// `file_id`s of Layer 2 files excluded from short-name competition & default
@@ -171,7 +157,6 @@ final class VaultFileLookupSnapshot {
       createdAt: r.createdAt,
       firstSeenAtUtc: r.firstSeenAtUtc,
       deletedAtUtc: r.deletedAtUtc,
-      legacyEntryId: r.legacyEntryId,
       remapReason: r.remapReason,
       pathConflictKind: r.pathConflictKind,
     );
@@ -1970,10 +1955,6 @@ final class DefaultFileLinkService implements FileLinkService {
     if (legacyId == null || legacyId.isEmpty) {
       return _broken(rawTarget, FileVaultDiagnosticCodes.legacyLinkUnresolved);
     }
-    final byLegacy = lookup.byLegacyEntryId[legacyId];
-    if (byLegacy != null && byLegacy.isNotEmpty) {
-      return _singleOrAmbiguous(byLegacy, rawTarget);
-    }
     final direct = lookup.byFileId[legacyId];
     if (direct != null) {
       return LinkResolutionResult(
@@ -1991,10 +1972,6 @@ final class DefaultFileLinkService implements FileLinkService {
   ) {
     if (legacyId == null || legacyId.isEmpty) {
       return _broken(rawTarget, FileVaultDiagnosticCodes.legacyLinkUnresolved);
-    }
-    final byLegacy = lookup.byLegacyEntryId[legacyId];
-    if (byLegacy != null && byLegacy.isNotEmpty) {
-      return _singleOrAmbiguous(byLegacy, rawTarget);
     }
     final direct = lookup.byFileId[legacyId];
     if (direct != null) {

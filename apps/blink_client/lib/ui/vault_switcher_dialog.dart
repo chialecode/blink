@@ -23,7 +23,6 @@ String describeVaultUnavailableReason(VaultTaskReport? report) {
     VaultTaskLoadState.indexNotBuilt => '索引尚未建立，切换到该数据文件夹即可自动建立',
     VaultTaskLoadState.dbIdentityMismatch => '目录标识与已登记信息不一致，请检查目录',
     VaultTaskLoadState.ioError => '读取异常，请检查目录访问权限后重试',
-    _ => '格式或版本不受当前应用支持',
   };
 }
 

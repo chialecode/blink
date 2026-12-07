@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:blink_core/blink_core.dart';
 import 'package:path/path.dart' as p;
-import 'package:sqlite3/sqlite3.dart' as sq;
 import 'package:test/test.dart';
 
 void main() {
@@ -107,80 +106,6 @@ void main() {
       if (await tempRoot.exists()) {
         await tempRoot.delete(recursive: true);
       }
-    });
-
-    test('format 1 VaultManager maintains fts_doc_map on create, update, privacy downgrade, delete, and legacy unmapped backfill', () async {
-      final dir = Directory(p.join(tempRoot.path, 'f1_fts_map'));
-      final vault = await VaultManager.open(
-        VaultConfig(
-          vaultDir: dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-
-      final e1 = await vault.raw.createEntry(bodyMd: '第一版架构设计讨论');
-      final e2 = await vault.raw.createEntry(bodyMd: '私密记录内容 #private');
-      await vault.checkpointAndClose();
-
-      // Inspect fts.db directly to verify `fts_doc_map` tracks both rows.
-      final ftsFile = File(p.join(dir.path, 'index', 'fts.db'));
-      var rawFts = sq.sqlite3.open(ftsFile.path);
-      var mapRows = rawFts.select(
-        'SELECT doc_id, is_private, fts_rowid FROM fts_doc_map ORDER BY doc_id',
-      );
-      expect(mapRows, hasLength(2));
-      final mapById = <String, (int, int)>{
-        for (final r in mapRows)
-          r['doc_id'] as String: (
-            r['is_private'] as int,
-            r['fts_rowid'] as int,
-          ),
-      };
-      expect(mapById[e1.id]?.$1, 0);
-      expect(mapById[e2.id]?.$1, 1);
-
-      // Simulate a legacy unmapped fts.db (empty fts_doc_map & missing doc_map_ready)
-      // to prove one-time automatic backfill works without leaving orphans.
-      rawFts.execute('DELETE FROM fts_doc_map;');
-      rawFts.execute("DELETE FROM fts_meta WHERE key = 'doc_map_ready';");
-      rawFts.close();
-
-      final reopened = await VaultManager.open(
-        VaultConfig(
-          vaultDir: dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      addTearDown(reopened.checkpointAndClose);
-
-      // Update e1 & explicitly downgrade e2 from private -> normal.
-      await reopened.raw.updateEntry(id: e1.id, bodyMd: '第二版全新架构方案');
-      await reopened.raw.updateEntry(
-        id: e2.id,
-        bodyMd: '已公开的记录内容',
-        privacyLocked: false,
-        allowPrivacyDowngrade: true,
-      );
-
-      // Old text from e1 must be gone (no stale duplicate row in fts_normal).
-      expect(await reopened.search.search('第一版'), isEmpty);
-      expect(
-        (await reopened.search.search('第二版')).map((h) => h.docId),
-        equals(<String>[e1.id]),
-      );
-      // e2 moved cleanly from fts_private to fts_normal.
-      expect(
-        (await reopened.search.search(
-          '已公开的记录内容',
-          scope: PrivacyScope.normalOnly,
-        )).map((h) => h.docId),
-        equals(<String>[e2.id]),
-      );
-
-      await reopened.raw.softDeleteEntry(e1.id);
-      expect(await reopened.search.search('第二版'), isEmpty);
     });
 
     test('format 2 FileVaultSearchService updates and removes hundreds of docs via fts_doc_map with zero orphan rows', () async {

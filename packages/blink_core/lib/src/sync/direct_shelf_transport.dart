@@ -6,20 +6,20 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 
 import '../errors/blink_error.dart';
+import '../files/file_vault_layout.dart';
 import '../models/blink_models.dart';
-import '../storage/blob_store.dart';
 import 'sync_models.dart';
 import 'sync_transport.dart';
 
 /// Pure-Dart `dart:io` HTTP/SSE client implementing [SyncTransport] against
-/// [DirectShelfServer] or headless `blink sync serve` (Channel A).
+/// [FileDirectShelfServer] or headless `blink sync serve` (Channel A).
 final class DirectShelfTransport implements SyncTransport {
   DirectShelfTransport({
     required this.baseUri,
     required this.expectedChannel,
     this.deviceToken,
     String? transportId,
-    this.protocolVersion = currentSyncProtocolVersion,
+    this.protocolVersion = currentFileSyncProtocolVersion,
     this.requestTimeout = const Duration(seconds: 15),
     HttpClient? httpClient,
   }) : transportId = transportId ?? 'direct:${baseUri.host}:${baseUri.port}',
@@ -188,12 +188,12 @@ final class DirectShelfTransport implements SyncTransport {
 
   @override
   Future<void> commitPullCursor(int nextCursorSeq) async {
-    // Direct sync persists cursor directly inside SyncEngine `sync_state`.
+    // Direct sync persists cursor directly inside FileSyncEngine `sync_state`.
   }
 
   @override
   Future<bool> hasBlob(String sha256) async {
-    if (!isValidBlobSha256(sha256)) {
+    if (!isLowerHexSha256(sha256)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Invalid blob SHA-256 digest',
@@ -222,7 +222,7 @@ final class DirectShelfTransport implements SyncTransport {
     required Uint8List bytes,
     required String mimeType,
   }) async {
-    if (!isValidBlobSha256(sha256)) {
+    if (!isLowerHexSha256(sha256)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Invalid blob SHA-256 digest',
@@ -247,7 +247,7 @@ final class DirectShelfTransport implements SyncTransport {
     int startOffset = 0,
     int? endOffsetInclusive,
   }) async {
-    if (!isValidBlobSha256(sha256)) {
+    if (!isLowerHexSha256(sha256)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Invalid blob SHA-256 digest',

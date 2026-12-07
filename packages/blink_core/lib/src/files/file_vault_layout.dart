@@ -33,7 +33,7 @@ final class FileVaultLayout {
   /// `.blink/db/blink.db`.
   File get mainDbFile => File(p.join(dbDir.path, 'blink.db'));
 
-  /// `.blink/db/backups/` (`VACUUM INTO` snapshots and pre-migration backups).
+  /// `.blink/db/backups/` (`VACUUM INTO` hot snapshots).
   Directory get backupsDir => Directory(p.join(dbDir.path, 'backups'));
 
   /// `.blink/index/` (rebuildable).
@@ -47,9 +47,6 @@ final class FileVaultLayout {
 
   /// `.blink/trash/`.
   Directory get trashDir => Directory(p.join(internalDir.path, 'trash'));
-
-  /// `.blink/legacy/` (created only by the #71 migration).
-  Directory get legacyDir => Directory(p.join(internalDir.path, 'legacy'));
 
   /// `.blink/cache/` (thumbnails etc.; may be deleted wholesale).
   Directory get cacheDir => Directory(p.join(internalDir.path, 'cache'));

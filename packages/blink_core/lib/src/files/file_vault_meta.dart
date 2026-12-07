@@ -7,15 +7,13 @@ import '../errors/blink_error.dart';
 import '../models/blink_models.dart';
 import '../utils/atomic_io.dart';
 import '../utils/uuid_v7.dart';
-import '../vault/vault_schema.dart';
 import 'file_vault_models.dart';
 
-/// `vault.json.format_version` of the file-native vault.
+/// `vault.json.format_version` of the file-native vault (sole supported format, `DEC-040`).
 const int fileVaultFormatVersion = 2;
 
 /// `vault.json.schema_version` / `vault_meta.schema_version` of the format 2
-/// `.blink/db/blink.db`. Starts at 3 so it is strictly above format 1's
-/// [currentVaultSchemaVersion] (2).
+/// `.blink/db/blink.db`.
 const int fileVaultSchemaVersion = 3;
 
 const Set<String> _requiredKeys = <String>{
@@ -28,8 +26,7 @@ const Set<String> _requiredKeys = <String>{
 
 /// Parsed root `vault.json` of a format 2 vault.
 ///
-/// Keeps all five format 1 fields with identical JSON types (R1 in
-/// SPK-FV-05) and round-trips unknown extension keys verbatim.
+/// Round-trips unknown extension keys verbatim.
 @immutable
 final class FileVaultMeta {
   FileVaultMeta({
@@ -63,15 +60,6 @@ final class FileVaultMeta {
   /// five required keys).
   final Map<String, Object?> extra;
 
-  /// Same five fields as the format 1 [VaultMetadata].
-  VaultMetadata toVaultMetadata() => VaultMetadata(
-    formatVersion: formatVersion,
-    schemaVersion: schemaVersion,
-    vaultId: vaultId,
-    channel: channel,
-    createdAtUtc: createdAtUtc,
-  );
-
   Map<String, Object?> toJson() => <String, Object?>{
     'format_version': formatVersion,
     'schema_version': schemaVersion,
@@ -100,8 +88,8 @@ enum VaultJsonKind {
   /// Present but not readable JSON or with wrong field types.
   invalid,
 
-  /// Valid format 1 (database-as-source-of-truth) vault.
-  format1,
+  /// Valid shape with obsolete `format_version < 2` (unsupported per `DEC-040`).
+  unsupportedLegacy,
 
   /// Valid format 2 (file-native) vault.
   format2,
@@ -186,7 +174,7 @@ abstract final class FileVaultMetaStore {
   }
 
   /// Classifies raw `vault.json` text (a leading UTF-8 BOM is tolerated on
-  /// read, like the format 1 reader; BLINK never writes one).
+  /// read; BLINK never writes one).
   static VaultJsonProbe classify(String raw) {
     final text = raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
     Object? decoded;
@@ -229,11 +217,11 @@ abstract final class FileVaultMetaStore {
         error: 'vault.json fields missing or of the wrong type',
       );
     }
-    final kind = switch (formatVersion) {
-      1 => VaultJsonKind.format1,
-      fileVaultFormatVersion => VaultJsonKind.format2,
-      _ => VaultJsonKind.newer,
-    };
+    final kind = formatVersion < fileVaultFormatVersion
+        ? VaultJsonKind.unsupportedLegacy
+        : formatVersion == fileVaultFormatVersion
+        ? VaultJsonKind.format2
+        : VaultJsonKind.newer;
     return VaultJsonProbe(
       kind: kind,
       json: decoded,
@@ -247,7 +235,7 @@ abstract final class FileVaultMetaStore {
   /// writes nothing on every failure:
   /// - missing → `ioError` + `vault_json_missing`
   /// - invalid → `ioError` + `vault_json_invalid` (file is NOT renamed)
-  /// - format 1 → `protocolMismatch` + `vault_format_1_requires_migration`
+  /// - obsolete legacy format (`< 2`) → `protocolMismatch` + `unsupported_vault_format`
   /// - newer format / schema → `protocolMismatch` + `vault_requires_newer_blink`
   /// - other channel → `channelMismatch`
   static Future<FileVaultMeta> load(
@@ -268,11 +256,12 @@ abstract final class FileVaultMetaStore {
           FileVaultDiagnosticCodes.vaultJsonInvalid,
           'vault.json is invalid (${probe.error}); left untouched',
         );
-      case VaultJsonKind.format1:
+      case VaultJsonKind.unsupportedLegacy:
         throw _error(
           BlinkErrorCode.protocolMismatch,
-          FileVaultDiagnosticCodes.format1RequiresMigration,
-          'Vault is format 1; migrate it before opening as a file-native vault',
+          FileVaultDiagnosticCodes.unsupportedVaultFormat,
+          'Vault uses unsupported legacy format_version=${probe.formatVersion}; '
+          'BLINK only supports format $fileVaultFormatVersion (left untouched)',
         );
       case VaultJsonKind.newer:
         throw _error(
@@ -322,57 +311,13 @@ abstract final class FileVaultMetaStore {
     );
   }
 
-  /// Encodes [meta] as pretty JSON (no BOM, trailing newline) after verifying
-  /// that the format 1 reader would reject it with `protocol_mismatch`.
-  static String encode(FileVaultMeta meta) {
-    final text =
-        '${const JsonEncoder.withIndent('  ').convert(meta.toJson())}\n';
-    assertLegacyVaultJsonGuardCompatible(text);
-    return text;
-  }
+  /// Encodes [meta] as pretty JSON (no BOM, trailing newline).
+  static String encode(FileVaultMeta meta) =>
+      '${const JsonEncoder.withIndent('  ').convert(meta.toJson())}\n';
 
   /// Atomically writes [meta] to [vaultJson] (`.blink-tmp` → flush → rename).
   static Future<void> write(File vaultJson, FileVaultMeta meta) async {
     await writeStringAtomically(vaultJson, encode(meta));
-  }
-
-  /// Replays the format 1 `VaultManager` `vault.json` checks on [encoded] and
-  /// throws [StateError] unless an old build would stably refuse it with
-  /// `protocol_mismatch` (never "corrupt → rename → create empty vault", R1).
-  static void assertLegacyVaultJsonGuardCompatible(String encoded) {
-    if (encoded.startsWith('\uFEFF')) {
-      throw StateError('vault.json must not start with a BOM');
-    }
-    final decoded = jsonDecode(encoded);
-    if (decoded is! Map<String, Object?>) {
-      throw StateError('vault.json root must be an object');
-    }
-    final formatVersion = decoded['format_version'];
-    final schemaVersion = decoded['schema_version'];
-    final vaultId = decoded['vault_id'];
-    final rawChannel = decoded['channel'];
-    final rawCreatedAt = decoded['created_at_utc'];
-    // Mirrors VaultManager._loadOrCreateVaultMetadata type checks: any failure
-    // here would make an old build rename vault.json and create an empty vault.
-    if (formatVersion is! int ||
-        schemaVersion is! int ||
-        vaultId is! String ||
-        !isValidUuidV7(vaultId) ||
-        rawChannel is! String ||
-        rawCreatedAt is! String) {
-      throw StateError('vault.json would be treated as corrupt by format 1');
-    }
-    if (BlinkChannel.tryParse(rawChannel) == null) {
-      throw StateError('vault.json channel unknown to format 1');
-    }
-    if (DateTime.tryParse(rawCreatedAt) == null) {
-      throw StateError('vault.json created_at_utc unparseable by format 1');
-    }
-    if (formatVersion <= currentVaultFormatVersion) {
-      throw StateError(
-        'format_version $formatVersion would be opened by a format 1 build',
-      );
-    }
   }
 
   static BlinkException _error(

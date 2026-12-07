@@ -29,8 +29,8 @@ void main() {
     deviceName: 'CrossVaultTestHost',
   );
 
-  group('Cross-vault task aggregation (F2 active/inactive + F1 + rules + privacy + INV-11)', () {
-    test('aggregates tasks across active F2, inactive F2, and inactive F1 while isolating unavailable vaults', () async {
+  group('Cross-vault task aggregation (F2 active/inactive + rules + privacy + INV-11)', () {
+    test('aggregates tasks across active and inactive F2 vaults while honestly isolating unsupported/unavailable vaults', () async {
       // 1. Active Format 2 vault ("工作库") with normal, private, meta-doc, and excluded-dir tasks.
       final activeDir = Directory(p.join(tempRoot.path, 'work_vault'));
       final activeVault = await FileVault.create(f2Config(activeDir));
@@ -110,27 +110,21 @@ void main() {
       );
       await lifeVault.close();
 
-      // 3. Inactive Format 1 vault ("旧库") with normal & private entries.
-      final f1Dir = Directory(p.join(tempRoot.path, 'legacy_f1'));
-      final f1Vault = await VaultManager.open(
-        VaultConfig(
-          vaultDir: f1Dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      final f1Id = f1Vault.metadata.vaultId;
-      await f1Vault.raw.createEntry(
-        entryKind: EntryKind.diary,
-        bodyMd: '# 旧日记\n- [ ] 迁移旧资料\n',
-      );
-      await f1Vault.raw.createEntry(
-        entryKind: EntryKind.blink,
-        bodyMd: '私密旧小记\n- [ ] 处理私密旧待办 #private',
-      );
-      await f1Vault.checkpointAndClose();
+      // 3. Unsupported legacy Format 1 vault ("旧库") -> reported as formatUnsupported with zero writes.
+      final legacyDir = Directory(p.join(tempRoot.path, 'legacy_f1'));
+      await legacyDir.create(recursive: true);
+      final legacyId = generateUuidV7();
+      final legacyVaultJson = jsonEncode(<String, Object?>{
+        'format_version': 1,
+        'schema_version': 2,
+        'vault_id': legacyId,
+        'channel': BlinkChannel.blinkDev.wireValue,
+        'created_at_utc': DateTime.utc(2026, 11, 20).toIso8601String(),
+      });
+      await File(p.join(legacyDir.path, 'vault.json'))
+          .writeAsString(legacyVaultJson);
 
-      // 4. Unavailable / mismatched / corrupt / unindexed / migrating vaults.
+      // 4. Unavailable / mismatched / corrupt / unindexed vaults.
       final missingDir = Directory(p.join(tempRoot.path, 'unmounted_drive'));
       final wrongChanDir = Directory(p.join(tempRoot.path, 'prod_vault'));
       final prodV = await FileVault.create(
@@ -150,12 +144,6 @@ void main() {
         FileVaultMeta.create(channel: BlinkChannel.blinkDev),
       );
 
-      final migratingDir = Directory(p.join(tempRoot.path, 'migrating_vault'));
-      final migV = await FileVault.create(f2Config(migratingDir));
-      await migV.close();
-      await File(p.join(migratingDir.path, '.blink', 'migration.json'))
-          .writeAsString(jsonEncode(<String, Object?>{'phase': 'committing'}));
-
       final targets = <CrossVaultTarget>[
         CrossVaultTarget(
           id: 't-work',
@@ -172,8 +160,8 @@ void main() {
         CrossVaultTarget(
           id: 't-legacy',
           displayName: '旧库',
-          directory: f1Dir,
-          expectedVaultId: f1Id,
+          directory: legacyDir,
+          expectedVaultId: legacyId,
         ),
         CrossVaultTarget(
           id: 't-missing',
@@ -195,11 +183,6 @@ void main() {
           displayName: '未索引库',
           directory: unindexedDir,
         ),
-        CrossVaultTarget(
-          id: 't-migrating',
-          displayName: '迁移中库',
-          directory: migratingDir,
-        ),
       ];
 
       // Full local query (runs inactive vaults inside Isolate.run).
@@ -209,9 +192,9 @@ void main() {
         activeFileVault: activeVault,
       );
 
-      // Healthy tasks: 4 (work) + 3 (life) + 2 (legacy) = 9.
+      // Healthy tasks: 4 (work) + 3 (life) = 7.
       // Meta doc, Layer 2 excluded dir, and Layer 1 ignored dir are omitted!
-      expect(snap.tasks, hasLength(9));
+      expect(snap.tasks, hasLength(7));
       final titles = snap.tasks.map((t) => t.title).toSet();
       expect(
         titles,
@@ -223,8 +206,6 @@ void main() {
           '买咖啡豆',
           '取消健身卡',
           '续签保险',
-          '迁移旧资料',
-          '处理私密旧待办 #private',
         }),
       );
 
@@ -234,15 +215,6 @@ void main() {
       expect(coffee.vaultDisplayName, '生活库');
       expect(coffee.sourceDisplayName, '周末采购');
       expect(coffee.focusDate, '2026-12-06');
-      expect(coffee.isFormat2, isTrue);
-
-      final legacyTask = snap.tasks.singleWhere((t) => t.title == '迁移旧资料');
-      expect(legacyTask.vaultTargetId, 't-legacy');
-      expect(legacyTask.vaultDisplayName, '旧库');
-      expect(legacyTask.sourceDisplayName, '旧日记');
-      expect(legacyTask.isFormat1, isTrue);
-      expect(legacyTask.legacyTaskId, isNotNull);
-      expect(legacyTask.legacyOriginEntryId, isNotNull);
 
       // Verify honest per-vault reports (INV-11).
       expect(snap.hasUnavailableVaults, isTrue);
@@ -253,8 +225,18 @@ void main() {
       expect(reportById['t-work']!.taskCount, 4);
       expect(reportById['t-life']!.state, VaultTaskLoadState.ok);
       expect(reportById['t-life']!.taskCount, 3);
-      expect(reportById['t-legacy']!.state, VaultTaskLoadState.ok);
-      expect(reportById['t-legacy']!.taskCount, 2);
+      expect(
+        reportById['t-legacy']!.state,
+        VaultTaskLoadState.formatUnsupported,
+      );
+      expect(
+        reportById['t-legacy']!.errorCode,
+        BlinkErrorCode.protocolMismatch,
+      );
+      expect(
+        reportById['t-legacy']!.diagnosticCode,
+        FileVaultDiagnosticCodes.unsupportedVaultFormat,
+      );
       expect(reportById['t-missing']!.state, VaultTaskLoadState.unavailable);
       expect(reportById['t-prod']!.state, VaultTaskLoadState.channelMismatch);
       expect(reportById['t-prod']!.errorCode, BlinkErrorCode.channelMismatch);
@@ -263,12 +245,16 @@ void main() {
         reportById['t-unindexed']!.state,
         VaultTaskLoadState.indexNotBuilt,
       );
-      expect(
-        reportById['t-migrating']!.state,
-        VaultTaskLoadState.migrationInProgress,
-      );
 
-      // Read-only guarantee: corrupt vault.json untouched & unindexed has no `.blink/`.
+      // Read-only guarantee: legacy/corrupt vault.json untouched & no `.blink/` created.
+      expect(
+        await File(p.join(legacyDir.path, 'vault.json')).readAsString(),
+        legacyVaultJson,
+      );
+      expect(
+        await Directory(p.join(legacyDir.path, '.blink')).exists(),
+        isFalse,
+      );
       expect(
         await File(p.join(corruptDir.path, 'vault.json')).readAsString(),
         '{broken',
@@ -278,7 +264,7 @@ void main() {
         isFalse,
       );
 
-      // INV-03: PrivacyScope.normalOnly leaks ZERO private tasks across all 3 healthy vaults.
+      // INV-03: PrivacyScope.normalOnly leaks ZERO private tasks across all healthy vaults.
       final normalOnlySnap = await service.queryTasks(
         targets: targets,
         expectedChannel: BlinkChannel.blinkDev,
@@ -288,7 +274,7 @@ void main() {
       expect(normalOnlySnap.tasks.any((t) => t.isPrivate), isFalse);
       expect(
         normalOnlySnap.tasks.map((t) => t.title).toSet(),
-        equals(<String>{'审核架构方案', '发布测试版', '整理复盘文档', '买咖啡豆', '取消健身卡', '迁移旧资料'}),
+        equals(<String>{'审核架构方案', '发布测试版', '整理复盘文档', '买咖啡豆', '取消健身卡'}),
       );
 
       // INV-03: normalOnly + privacyFilter=private returns ZERO tasks.
@@ -537,60 +523,6 @@ void main() {
       );
     });
 
-    test(
-      'toggles task in inactive Format 1 vault cleanly and checkpoints WAL',
-      () async {
-        final dir = Directory(p.join(tempRoot.path, 'inactive_f1_toggle'));
-        final legacy = await VaultManager.open(
-          VaultConfig(
-            vaultDir: dir,
-            expectedChannel: BlinkChannel.blinkDev,
-            enableMirrorExporter: false,
-          ),
-        );
-        final f1Id = legacy.metadata.vaultId;
-        final entry = await legacy.raw.createEntry(
-          entryKind: EntryKind.diary,
-          bodyMd: '# 旧笔记\n- [ ] 旧格式待办\n',
-        );
-        await legacy.checkpointAndClose();
-
-        final target = CrossVaultTarget(
-          id: 'f1-1',
-          displayName: '旧库',
-          directory: dir,
-          expectedVaultId: f1Id,
-        );
-        final snap = await service.queryTasks(
-          targets: <CrossVaultTarget>[target],
-          expectedChannel: BlinkChannel.blinkDev,
-        );
-        expect(snap.tasks, hasLength(1));
-
-        final updated = await service.updateTaskStatus(
-          task: snap.tasks.single,
-          target: target,
-          newStatus: TaskStatus.done,
-          expectedChannel: BlinkChannel.blinkDev,
-        );
-        expect(updated.status, TaskStatus.done);
-
-        final wal = File(p.join(dir.path, 'db', 'blink.db-wal'));
-        expect(!await wal.exists() || await wal.length() == 0, isTrue);
-
-        final verify = await VaultManager.open(
-          VaultConfig(
-            vaultDir: dir,
-            expectedChannel: BlinkChannel.blinkDev,
-            enableMirrorExporter: false,
-          ),
-        );
-        addTearDown(verify.checkpointAndClose);
-        final refreshedEntry = await verify.raw.getEntryById(entry.id);
-        expect(refreshedEntry!.bodyMd, contains('- [x] 旧格式待办'));
-      },
-    );
-
     test('recovers shifted line via fingerprint, preserves external history, and rejects removed/changed task with structured BlinkException', () async {
       final dir = Directory(p.join(tempRoot.path, 'stale_line_vault'));
       final vault = await FileVault.create(f2Config(dir));
@@ -669,115 +601,64 @@ void main() {
       expect(await noteFile.readAsString(), removedBody);
     });
 
-    test('refuses toggling into opposite-channel or migrating vault with zero writes', () async {
-      final prodDir = Directory(p.join(tempRoot.path, 'prod_toggle'));
-      final prod = await FileVault.create(
-        f2Config(prodDir, channel: BlinkChannel.blink),
-      );
-      final note = await prod.repository.createNote(
-        title: '正式笔记',
-        bodyMd: '# 正式笔记\n- [ ] 正式待办\n',
-      );
-      final prodTasks = prod.repository.listTasks(fileId: note.fileId);
-      final prodId = prod.meta.vaultId;
-      await prod.close();
+    test(
+      'refuses toggling into opposite-channel vault with zero writes',
+      () async {
+        final prodDir = Directory(p.join(tempRoot.path, 'prod_toggle'));
+        final prod = await FileVault.create(
+          f2Config(prodDir, channel: BlinkChannel.blink),
+        );
+        final note = await prod.repository.createNote(
+          title: '正式笔记',
+          bodyMd: '# 正式笔记\n- [ ] 正式待办\n',
+        );
+        final prodTasks = prod.repository.listTasks(fileId: note.fileId);
+        final prodId = prod.meta.vaultId;
+        await prod.close();
 
-      final fakeTask = GlobalVaultTask(
-        vaultTargetId: 'prod-t',
-        vaultId: prodId,
-        vaultDisplayName: '正式库',
-        vaultPath: prodDir.path,
-        sourceFormat: VaultTaskSourceFormat.format2FileNative,
-        title: prodTasks.single.title,
-        status: prodTasks.single.status,
-        privacyLevel: prodTasks.single.privacyLevel,
-        sourceDisplayName: '正式笔记',
-        fileId: prodTasks.single.fileId,
-        relPath: prodTasks.single.relPath,
-        osRelPath: prodTasks.single.osRelPath,
-        lineIndex: prodTasks.single.lineIndex,
-        normalizedText: prodTasks.single.normalizedText,
-        occurrenceIndex: prodTasks.single.occurrenceIndex,
-      );
-      final prodTarget = CrossVaultTarget(
-        id: 'prod-t',
-        displayName: '正式库',
-        directory: prodDir,
-      );
+        final fakeTask = GlobalVaultTask(
+          vaultTargetId: 'prod-t',
+          vaultId: prodId,
+          vaultDisplayName: '正式库',
+          vaultPath: prodDir.path,
+          title: prodTasks.single.title,
+          status: prodTasks.single.status,
+          privacyLevel: prodTasks.single.privacyLevel,
+          sourceDisplayName: '正式笔记',
+          fileId: prodTasks.single.fileId,
+          relPath: prodTasks.single.relPath,
+          osRelPath: prodTasks.single.osRelPath,
+          lineIndex: prodTasks.single.lineIndex,
+          normalizedText: prodTasks.single.normalizedText,
+          occurrenceIndex: prodTasks.single.occurrenceIndex,
+        );
+        final prodTarget = CrossVaultTarget(
+          id: 'prod-t',
+          displayName: '正式库',
+          directory: prodDir,
+        );
 
-      await expectLater(
-        () => service.updateTaskStatus(
-          task: fakeTask,
-          target: prodTarget,
-          newStatus: TaskStatus.done,
-          expectedChannel: BlinkChannel.blinkDev,
-        ),
-        throwsA(
-          isA<BlinkException>().having(
-            (e) => e.code,
-            'code',
-            BlinkErrorCode.channelMismatch,
+        await expectLater(
+          () => service.updateTaskStatus(
+            task: fakeTask,
+            target: prodTarget,
+            newStatus: TaskStatus.done,
+            expectedChannel: BlinkChannel.blinkDev,
           ),
-        ),
-      );
-      expect(
-        await File(p.join(prodDir.path, note.osRelPath)).readAsString(),
-        contains('- [ ] 正式待办'),
-      );
-    });
-
-    test('queries and toggles active Format 1 vault in-process without duplicate SQLite handles', () async {
-      final f1Dir = Directory(p.join(tempRoot.path, 'active_f1'));
-      final f1 = await VaultManager.open(
-        VaultConfig(
-          vaultDir: f1Dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      addTearDown(() async {
-        if (f1.isOpen) {
-          await f1.checkpointAndClose();
-        }
-      });
-      await f1.raw.createEntry(
-        entryKind: EntryKind.diary,
-        bodyMd: '# 今日\n- [ ] 旧库在线任务\n',
-      );
-
-      final target = CrossVaultTarget(
-        id: 'active-f1',
-        displayName: '当前旧库',
-        directory: f1Dir,
-        expectedVaultId: f1.metadata.vaultId,
-      );
-      final snap = await service.queryTasks(
-        targets: <CrossVaultTarget>[target],
-        expectedChannel: BlinkChannel.blinkDev,
-        activeLegacyVault: f1,
-      );
-      expect(snap.vaultReports.single.isAvailable, isTrue);
-      expect(
-        snap.vaultReports.single.sourceFormat,
-        VaultTaskSourceFormat.legacyFormat1,
-      );
-      expect(snap.tasks, hasLength(1));
-      final task = snap.tasks.single;
-      expect(task.title, '旧库在线任务');
-
-      final updated = await service.updateTaskStatus(
-        task: task,
-        target: target,
-        newStatus: TaskStatus.done,
-        expectedChannel: BlinkChannel.blinkDev,
-        activeLegacyVault: f1,
-      );
-      expect(updated.status, TaskStatus.done);
-      expect(updated.completedAtUtc, isNotNull);
-
-      final refreshed = await f1.raw.listTasks();
-      expect(refreshed.single.status, TaskStatus.done);
-    });
+          throwsA(
+            isA<BlinkException>().having(
+              (e) => e.code,
+              'code',
+              BlinkErrorCode.channelMismatch,
+            ),
+          ),
+        );
+        expect(
+          await File(p.join(prodDir.path, note.osRelPath)).readAsString(),
+          contains('- [ ] 正式待办'),
+        );
+      },
+    );
 
     test('DefaultFileVaultRepository.updateTaskStatus rejects out-of-range or non-task line with structured BlinkException', () async {
       final dir = Directory(p.join(tempRoot.path, 'direct_repo_guard'));

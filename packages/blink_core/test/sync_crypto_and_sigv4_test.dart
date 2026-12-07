@@ -130,7 +130,7 @@ void main() {
           sha256: rawSha,
         );
         expect(blinded1, equals(blinded2));
-        expect(isValidBlobSha256(blinded1), isTrue);
+        expect(isLowerHexSha256(blinded1), isTrue);
         expect(blinded1, isNot(equals(rawSha)));
       },
     );

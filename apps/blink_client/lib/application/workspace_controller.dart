@@ -532,7 +532,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
             created.meta.vaultId,
           );
           await _attachFileVault(created, isInitialAttach: true);
-        case VaultJsonKind.format1:
+        case VaultJsonKind.unsupportedLegacy:
           _vaultErrorCode = BlinkErrorCode.protocolMismatch;
           _vaultErrorMessage = _unsupportedLegacyFormatMessage;
         case VaultJsonKind.newer:
@@ -906,8 +906,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
       return '目标目录已包含数据文件夹（vault.json 或 .blink），请改用“添加已有数据文件夹”。';
     }
     if (validation.diagnosticCode ==
-            FileVaultDiagnosticCodes.format1RequiresMigration ||
-        validation.diagnosticCode == 'unsupported_vault_format') {
+        FileVaultDiagnosticCodes.unsupportedVaultFormat) {
       return _unsupportedLegacyFormatMessage;
     }
     return _formatInspectionError(validation.inspection);
@@ -920,8 +919,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
             '${expectedChannel.wireValue}，已拒绝跨通道打开。';
       case VaultInspectionStatus.requiresNewerBlink:
         return '版本不兼容（protocol_mismatch）：目标数据文件夹由更新版本的 BLINK 创建，请先升级客户端。';
-      case VaultInspectionStatus.readyFormat1:
-      case VaultInspectionStatus.migrationInProgress:
+      case VaultInspectionStatus.unsupportedFormat:
         return _unsupportedLegacyFormatMessage;
       case VaultInspectionStatus.dbIdentityMismatch:
         return '目标数据文件夹的数据库身份与 vault.json 不一致，已保持原文件不动。';
@@ -1005,7 +1003,6 @@ class BlinkWorkspaceController extends ChangeNotifier {
       expectedChannel: expectedChannel,
       existingVaults: _registeredVaultRefs(),
       allowCreateNew: false,
-      allowFormat1Existing: false,
       allowInitializePlainFolder: true,
       checkDbIdentity: true,
     );
@@ -1614,8 +1611,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
           nextFileVault = await FileVault.open(
             _buildFileVaultConfig(inspection.directory),
           );
-        case VaultInspectionStatus.readyFormat1:
-        case VaultInspectionStatus.migrationInProgress:
+        case VaultInspectionStatus.unsupportedFormat:
           _setVaultError(
             BlinkErrorCode.protocolMismatch,
             _unsupportedLegacyFormatMessage,
@@ -2001,8 +1997,7 @@ class BlinkWorkspaceController extends ChangeNotifier {
         final isLegacy = error.diagnostics.any(
           (diagnostic) =>
               diagnostic.code ==
-                  FileVaultDiagnosticCodes.format1RequiresMigration ||
-              diagnostic.code == 'unsupported_vault_format',
+              FileVaultDiagnosticCodes.unsupportedVaultFormat,
         );
         if (isLegacy) {
           return _unsupportedLegacyFormatMessage;

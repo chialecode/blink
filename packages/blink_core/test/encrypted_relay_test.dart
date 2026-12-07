@@ -1,10 +1,12 @@
+@Tags(<String>['sync_loopback'])
+library;
+
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:blink_core/blink_core.dart';
 import 'package:path/path.dart' as p;
-import 'package:sqlite3/sqlite3.dart' as sq;
 import 'package:test/test.dart';
 
 void main() {
@@ -20,454 +22,412 @@ void main() {
     }
   });
 
-  group(
-    'AC-05 & INV-03: E2EE WebDAV Async Relay & 0-Byte #private Sentinel',
-    () {
-      test('syncs E2EE batches/blobs with zero plaintext, enforces 0-byte #private exclusion, and recovers on new device', () async {
-        final fakeDav = _FakeLoopbackWebDavServer(
-          username: 'blink-user',
-          password: 'synthetic-dav-password',
-        );
-        await fakeDav.start();
-        addTearDown(fakeDav.stop);
+  Future<({FileVault vault, FileSyncEngine engine})> openTempNode(
+    String name,
+    String deviceName,
+  ) async {
+    final vault = await FileVault.create(
+      FileVaultConfig(
+        vaultDir: Directory(p.join(tempRoot.path, name)),
+        expectedChannel: BlinkChannel.blinkDev,
+        deviceName: deviceName,
+      ),
+    );
+    final engine = FileSyncEngine(vault: vault);
+    addTearDown(() async {
+      await engine.dispose();
+      await vault.checkpointAndClose();
+    });
+    return (vault: vault, engine: engine);
+  }
 
-        final cryptoEngine = SyncCrypto();
-        final masterKey = cryptoEngine.generateMasterKey();
-        final recoveryCode = cryptoEngine.encodeRecoveryCode(masterKey);
+  group('AC-05 & INV-03: E2EE WebDAV Async Relay & 0-Byte #private Sentinel', () {
+    test('syncs E2EE batches/blobs with zero plaintext, enforces 0-byte #private exclusion, and recovers on new device', () async {
+      final fakeDav = _FakeLoopbackWebDavServer(
+        username: 'blink-user',
+        password: 'synthetic-dav-password',
+      );
+      await fakeDav.start();
+      addTearDown(fakeDav.stop);
 
-        final vaultA = await _openTempVault(tempRoot, 'dav-a', 'Phone-A');
-        final vaultB = await _openTempVault(tempRoot, 'dav-b', 'New-Laptop-B');
-        addTearDown(vaultA.checkpointAndClose);
-        addTearDown(vaultB.checkpointAndClose);
+      final cryptoEngine = SyncCrypto();
+      final masterKey = cryptoEngine.generateMasterKey();
+      final recoveryCode = cryptoEngine.encodeRecoveryCode(masterKey);
 
-        final davClientA = WebDavClient(
+      final nodeA = await openTempNode('dav-a', 'Phone-A');
+      final nodeB = await openTempNode('dav-b', 'New-Laptop-B');
+
+      final relayA = EncryptedRelayTransport.forFileSync(
+        store: WebDavClient(
           baseUri: fakeDav.baseUri,
           username: 'blink-user',
           password: 'synthetic-dav-password',
-        );
-        final relayA = EncryptedRelayTransport(
-          store: davClientA,
-          masterKey: masterKey,
-          localVaultId: vaultA.metadata.vaultId,
-          expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultA.localDeviceId,
-          excludePrivateFromRelay: true,
-          stateStore: vaultA.syncEngine,
-        );
-        addTearDown(relayA.close);
+        ),
+        masterKey: masterKey,
+        localVaultId: nodeA.vault.meta.vaultId,
+        expectedChannel: BlinkChannel.blinkDev,
+        localDeviceId: nodeA.vault.deviceId,
+        excludePrivateFromRelay: true,
+        stateStore: nodeA.engine,
+      );
+      addTearDown(relayA.close);
 
-        // 1. Create a normal entry + attachment blob on Device A and sync to WebDAV relay.
-        final normalBlobBytes = Uint8List.fromList(
-          utf8.encode('NORMAL_ATTACHMENT_CONTENT_SENTINEL_12345'),
-        );
-        final normalBlob = await vaultA.blobs.putBytes(
-          normalBlobBytes,
-          mimeType: 'text/plain',
-        );
-        final normalEntry = await vaultA.raw.createEntry(
-          bodyMd: '公开中继笔记 PLAINTEXT_SENTINEL_WEBDAV_42 #同步',
-          imageBlobSha256s: <String>[normalBlob.sha256],
-        );
+      // 1. Create a normal note + binary attachment on Device A and sync to WebDAV relay.
+      final normalBlobBytes = Uint8List.fromList(
+        utf8.encode('NORMAL_ATTACHMENT_CONTENT_SENTINEL_12345'),
+      );
+      final normalBin = await nodeA.engine.writeAndRecordFile(
+        osRelPath: '附件/normal.bin',
+        bytes: normalBlobBytes,
+      );
+      final normalNote = await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/公开中继.md',
+        content: '公开中继笔记 PLAINTEXT_SENTINEL_WEBDAV_42 #同步',
+      );
 
-        final run1 = await vaultA.syncEngine.syncWithTransport(relayA);
-        expect(run1.pushedOps, equals(1));
-        expect(run1.blobsUploaded, equals(1));
-        expect(run1.skippedPrivateOps, equals(0));
-        expect(vaultA.pendingOutboxCount, equals(0));
+      final run1 = await nodeA.engine.syncWithTransport(relayA);
+      expect(run1.pushedOps, equals(2));
+      expect(run1.blobsUploaded, equals(2));
+      expect(run1.skippedPrivateOps, equals(0));
+      expect(nodeA.engine.getPendingOutboxCount(), equals(0));
 
-        // 2. Zero-plaintext inspection of EVERY stored WebDAV key and payload (`AC-05`).
-        expect(fakeDav.objects.keys, isNotEmpty);
-        expect(
-          fakeDav.objects.keys.any((k) => k.contains('blink.db')),
-          isFalse,
-        );
-        expect(
-          fakeDav.objects.keys.any((k) => k.contains(normalBlob.sha256)),
-          isFalse,
-        );
-        for (final entry in fakeDav.objects.entries) {
-          final asText = utf8.decode(entry.value, allowMalformed: true);
-          expect(asText, isNot(contains('PLAINTEXT_SENTINEL_WEBDAV_42')));
-          expect(asText, isNot(contains('公开中继笔记')));
-          expect(asText, isNot(contains('NORMAL_ATTACHMENT_CONTENT_SENTINEL')));
-          expect(asText, isNot(contains(normalEntry.id)));
-        }
+      // 2. Zero-plaintext inspection of EVERY stored WebDAV key and payload (`AC-05`).
+      expect(fakeDav.objects.keys, isNotEmpty);
+      expect(
+        fakeDav.objects.keys.any((k) => k.startsWith('v3/oplogs/')),
+        isTrue,
+      );
+      expect(
+        fakeDav.objects.keys.any((k) => k.startsWith('v3/blobs/')),
+        isTrue,
+      );
+      expect(fakeDav.objects.keys.any((k) => k.contains('blink.db')), isFalse);
+      expect(
+        fakeDav.objects.keys.any(
+          (k) => k.contains(normalBin.file.contentSha256!),
+        ),
+        isFalse,
+      );
+      for (final entry in fakeDav.objects.entries) {
+        final asText = utf8.decode(entry.value, allowMalformed: true);
+        expect(asText, isNot(contains('PLAINTEXT_SENTINEL_WEBDAV_42')));
+        expect(asText, isNot(contains('公开中继笔记')));
+        expect(asText, isNot(contains('NORMAL_ATTACHMENT_CONTENT_SENTINEL')));
+        expect(asText, isNot(contains(normalNote.file.fileId)));
+      }
 
-        // 3. 0-BYTE #private RELAY EXCLUSION SENTINEL (`INV-03`, `AC-05`)!
-        fakeDav.resetWriteCounters();
-        final privBlob = await vaultA.blobs.putBytes(
-          Uint8List.fromList(utf8.encode('PRIVATE_BINARY_SECRET_999')),
-          mimeType: 'application/octet-stream',
-        );
-        final privEntry = await vaultA.raw.createEntry(
-          bodyMd: '绝密个人日记 PRIVATE_ZERO_EGRESS_SENTINEL_99 #private',
-          imageBlobSha256s: <String>[privBlob.sha256],
-        );
+      // 3. 0-BYTE #private RELAY EXCLUSION SENTINEL (`INV-03`, `AC-05`)!
+      fakeDav.resetWriteCounters();
+      final privNote = await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/绝密日记.md',
+        content: '绝密个人日记 PRIVATE_ZERO_EGRESS_SENTINEL_99 #private',
+      );
+      await nodeA.engine.createAndRecordFolder('保密夹', isPrivate: true);
+      final privBin = await nodeA.engine.writeAndRecordFile(
+        osRelPath: '保密夹/secret.bin',
+        bytes: Uint8List.fromList(utf8.encode('PRIVATE_BINARY_SECRET_999')),
+      );
 
-        // Also create a normal entry offline and promote it to `#private` BEFORE syncing!
-        final promotedEntry = await vaultA.raw.createEntry(
-          bodyMd: '最初公开但随后加密的条目 PROMOTED_PRIVATE_SENTINEL_77',
-        );
-        await vaultA.raw.updateEntry(
-          id: promotedEntry.id,
-          bodyMd: '升级私密 PROMOTED_PRIVATE_SENTINEL_77 #private',
-        );
+      // Also create a normal note offline and promote it to `#private` BEFORE syncing!
+      final promoted = await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/升级私密.md',
+        content: '最初公开但随后加密的条目 PROMOTED_PRIVATE_SENTINEL_77',
+      );
+      await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/升级私密.md',
+        content: '升级私密 PROMOTED_PRIVATE_SENTINEL_77 #private',
+      );
 
-        final privRun = await vaultA.syncEngine.syncWithTransport(relayA);
-        expect(privRun.pushedOps, equals(0));
-        expect(privRun.blobsUploaded, equals(0));
-        expect(privRun.skippedPrivateOps, equals(3));
-        // HARD ASSERTION: 0 PUT requests and 0 bytes uploaded to cloud relay!
-        expect(fakeDav.putRequestCount, equals(0));
-        expect(fakeDav.putTotalBytes, equals(0));
-        // Private ops stay pending in local outbox so Direct LAN sync still delivers them!
-        expect(vaultA.pendingOutboxCount, equals(3));
+      final privRun = await nodeA.engine.syncWithTransport(relayA);
+      expect(privRun.pushedOps, equals(0));
+      expect(privRun.blobsUploaded, equals(0));
+      expect(privRun.skippedPrivateOps, equals(5));
+      // HARD ASSERTION: 0 PUT requests and 0 bytes uploaded to cloud relay!
+      expect(fakeDav.putRequestCount, equals(0));
+      expect(fakeDav.putTotalBytes, equals(0));
+      // Private ops stay pending in local outbox so Direct LAN sync still delivers them!
+      expect(nodeA.engine.getPendingOutboxCount(), equals(5));
 
-        // 4. Brand-new Device B imports ONLY the printable Recovery Code -> full E2EE convergence!
-        final recoveredKey = cryptoEngine.decodeRecoveryCode(recoveryCode);
-        final davClientB = WebDavClient(
+      // 4. Brand-new Device B imports ONLY the printable Recovery Code -> full E2EE convergence!
+      final recoveredKey = cryptoEngine.decodeRecoveryCode(recoveryCode);
+      final relayB = EncryptedRelayTransport.forFileSync(
+        store: WebDavClient(
           baseUri: fakeDav.baseUri,
           username: 'blink-user',
           password: 'synthetic-dav-password',
-        );
-        final relayB = EncryptedRelayTransport(
-          store: davClientB,
-          masterKey: recoveredKey,
-          localVaultId: vaultB.metadata.vaultId,
-          expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultB.localDeviceId,
-          excludePrivateFromRelay: true,
-          stateStore: vaultB.syncEngine,
-        );
-        addTearDown(relayB.close);
+        ),
+        masterKey: recoveredKey,
+        localVaultId: nodeB.vault.meta.vaultId,
+        expectedChannel: BlinkChannel.blinkDev,
+        localDeviceId: nodeB.vault.deviceId,
+        excludePrivateFromRelay: true,
+        stateStore: nodeB.engine,
+      );
+      addTearDown(relayB.close);
 
-        final recoverRun = await vaultB.syncEngine.syncWithTransport(relayB);
-        expect(recoverRun.appliedOps, equals(1));
-        expect(recoverRun.blobsDownloaded, equals(1));
-        expect(
-          (await vaultB.raw.getEntryById(normalEntry.id))?.bodyMd,
-          equals(normalEntry.bodyMd),
-        );
-        expect(
-          await vaultB.blobs.readBytes(normalBlob.sha256),
-          equals(normalBlobBytes),
-        );
-        // Private entries never went to relay -> absent on B until Direct LAN sync!
-        expect(await vaultB.raw.getEntryById(privEntry.id), isNull);
-        expect(await vaultB.raw.getEntryById(promotedEntry.id), isNull);
+      final recoverRun = await nodeB.engine.syncWithTransport(relayB);
+      expect(recoverRun.appliedOps, equals(2));
+      expect(recoverRun.blobsDownloaded, equals(2));
+      expect(
+        await nodeB.vault.layout.fileOf('笔记/公开中继.md').readAsString(),
+        equals('公开中继笔记 PLAINTEXT_SENTINEL_WEBDAV_42 #同步'),
+      );
+      expect(
+        await nodeB.vault.layout.fileOf('附件/normal.bin').readAsBytes(),
+        equals(normalBlobBytes),
+      );
+      // Private files never went to relay -> absent on B until Direct LAN sync!
+      expect(nodeB.vault.index.byId(privNote.file.fileId), isNull);
+      expect(nodeB.vault.index.byId(privBin.file.fileId), isNull);
+      expect(nodeB.vault.index.byId(promoted.file.fileId), isNull);
 
-        // 5. Wrong recovery key & wrong channel are rejected cleanly.
-        final wrongKeyRelay = EncryptedRelayTransport(
-          store: WebDavClient(
-            baseUri: fakeDav.baseUri,
-            username: 'blink-user',
-            password: 'synthetic-dav-password',
-          ),
-          masterKey: cryptoEngine.generateMasterKey(),
-          localVaultId: vaultB.metadata.vaultId,
-          expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: generateUuidV7(),
-        );
-        addTearDown(wrongKeyRelay.close);
-        await expectLater(
-          () => wrongKeyRelay.checkHealth(),
-          throwsA(
-            isA<BlinkException>().having(
-              (e) => e.code,
-              'code',
-              BlinkErrorCode.authRequired,
-            ),
-          ),
-        );
-
-        final wrongChannelRelay = EncryptedRelayTransport(
-          store: WebDavClient(
-            baseUri: fakeDav.baseUri,
-            username: 'blink-user',
-            password: 'synthetic-dav-password',
-          ),
-          masterKey: recoveredKey,
-          localVaultId: vaultB.metadata.vaultId,
-          expectedChannel: BlinkChannel.blink,
-          localDeviceId: generateUuidV7(),
-        );
-        addTearDown(wrongChannelRelay.close);
-        await expectLater(
-          () => wrongChannelRelay.checkHealth(),
-          throwsA(
-            isA<BlinkException>().having(
-              (e) => e.code,
-              'code',
-              BlinkErrorCode.channelMismatch,
-            ),
-          ),
-        );
-
-        // 6. Now connect Device A & Device B via Direct LAN -> `#private` entries sync cleanly!
-        final directServer = DirectShelfServer(vault: vaultB);
-        await directServer.start(host: '127.0.0.1', port: 0);
-        addTearDown(directServer.stop);
-
-        final code = directServer.createPairingCode();
-        final unauth = DirectShelfTransport(
-          baseUri: directServer.baseUri,
-          expectedChannel: BlinkChannel.blinkDev,
-        );
-        addTearDown(unauth.close);
-        final paired = await unauth.pair(
-          pairingCode: code.code,
-          deviceId: vaultA.localDeviceId,
-          deviceName: vaultA.localDeviceName,
-        );
-        final directA = unauth.withDeviceToken(paired.deviceToken);
-        addTearDown(directA.close);
-
-        await vaultA.syncEngine.syncWithTransport(directA);
-        expect(vaultA.pendingOutboxCount, equals(0));
-        expect(
-          (await vaultB.raw.getEntryById(privEntry.id))?.privacyLevel,
-          equals(PrivacyLevel.private),
-        );
-        expect(
-          (await vaultB.raw.getEntryById(promotedEntry.id))?.privacyLevel,
-          equals(PrivacyLevel.private),
-        );
-        expect(
-          await vaultB.blobs.readBytes(privBlob.sha256),
-          equals(utf8.encode('PRIVATE_BINARY_SECRET_999')),
-        );
-      });
-
-      test('blocks #private leakage across orphan tasks, purged entries, ai_synthesis, and excludePrivate=false override, and backfills when relay switch toggles off (INV-03, INV-05)', () async {
-        final fakeDav = _FakeLoopbackWebDavServer(
+      // 5. Wrong recovery key & wrong channel are rejected cleanly.
+      final wrongKeyRelay = EncryptedRelayTransport.forFileSync(
+        store: WebDavClient(
+          baseUri: fakeDav.baseUri,
           username: 'blink-user',
           password: 'synthetic-dav-password',
-        );
-        await fakeDav.start();
-        addTearDown(fakeDav.stop);
-
-        final masterKey = SyncCrypto().generateMasterKey();
-        final vaultA = await _openTempVault(tempRoot, 'priv-hard-a', 'Phone-A');
-        final vaultB = await _openTempVault(
-          tempRoot,
-          'priv-hard-b',
-          'Laptop-B',
-        );
-        addTearDown(vaultB.checkpointAndClose);
-
-        const sharedTransportId = 'relay:dav-toggle-test';
-        final strictRelayA = EncryptedRelayTransport(
-          store: WebDavClient(
-            baseUri: fakeDav.baseUri,
-            username: 'blink-user',
-            password: 'synthetic-dav-password',
+        ),
+        masterKey: cryptoEngine.generateMasterKey(),
+        localVaultId: nodeB.vault.meta.vaultId,
+        expectedChannel: BlinkChannel.blinkDev,
+        localDeviceId: generateUuidV7(),
+      );
+      addTearDown(wrongKeyRelay.close);
+      await expectLater(
+        () => wrongKeyRelay.checkHealth(),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.authRequired,
           ),
-          masterKey: masterKey,
-          localVaultId: vaultA.metadata.vaultId,
-          expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultA.localDeviceId,
-          excludePrivateFromRelay: true,
-          stateStore: vaultA.syncEngine,
-          transportId: sharedTransportId,
-        );
-        addTearDown(strictRelayA.close);
+        ),
+      );
 
-        // Initialize vault.meta.enc via a baseline normal sync.
-        final baselineEntry = await vaultA.raw.createEntry(
-          bodyMd: '公开基线笔记 BASELINE_NORMAL',
-        );
-        await vaultA.syncEngine.syncWithTransport(strictRelayA);
-        fakeDav.resetWriteCounters();
+      final wrongChannelRelay = EncryptedRelayTransport.forFileSync(
+        store: WebDavClient(
+          baseUri: fakeDav.baseUri,
+          username: 'blink-user',
+          password: 'synthetic-dav-password',
+        ),
+        masterKey: recoveredKey,
+        localVaultId: nodeB.vault.meta.vaultId,
+        expectedChannel: BlinkChannel.blink,
+        localDeviceId: generateUuidV7(),
+      );
+      addTearDown(wrongChannelRelay.close);
+      await expectLater(
+        () => wrongChannelRelay.checkHealth(),
+        throwsA(
+          isA<BlinkException>().having(
+            (e) => e.code,
+            'code',
+            BlinkErrorCode.channelMismatch,
+          ),
+        ),
+      );
 
-        // Path A (P0): normal entry with task -> toggle task -> promote to #private & remove task (orphan soft-delete).
-        final taskEntry = await vaultA.raw.createEntry(
-          bodyMd: '待升级笔记\n- [ ] 敏感任务 ORPHAN_PRIVATE_TASK_88',
-        );
-        final task = (await vaultA.raw.listTasks()).single;
-        await vaultA.raw.toggleTaskStatus(task.id);
-        await vaultA.raw.updateEntry(
-          id: taskEntry.id,
-          bodyMd: '已移除子任务并升级私密 ORPHAN_PRIVATE_BODY_88 #private',
-        );
+      // 6. Connect Device A & Device B via Direct LAN -> `#private` files sync cleanly!
+      final directServer = FileDirectShelfServer(engine: nodeB.engine);
+      await directServer.start(host: '127.0.0.1', port: 0);
+      addTearDown(directServer.stop);
 
-        // Path B (P0): normal entry with blob promoted to #private then permanently purged.
-        final purgedBlob = await vaultA.blobs.putBytes(
-          Uint8List.fromList(utf8.encode('PURGED_PRIVATE_BLOB_77')),
-          mimeType: 'application/octet-stream',
-        );
-        final purgedEntry = await vaultA.raw.createEntry(
-          bodyMd: '将要清空的普通笔记',
-          imageBlobSha256s: <String>[purgedBlob.sha256],
-        );
-        await vaultA.raw.updateEntry(
-          id: purgedEntry.id,
-          bodyMd: '升级后永久清空 PURGED_PRIVATE_BODY_77 #private',
-        );
-        await vaultA.raw.purgeEntryPermanently(purgedEntry.id);
+      final code = directServer.createPairingCode();
+      final unauth = DirectShelfTransport.forFileSync(
+        baseUri: directServer.baseUri,
+        expectedChannel: BlinkChannel.blinkDev,
+      );
+      addTearDown(unauth.close);
+      final paired = await unauth.pair(
+        pairingCode: code.code,
+        deviceId: nodeA.vault.deviceId,
+        deviceName: nodeA.vault.deviceName,
+      );
+      final directA = unauth.withDeviceToken(paired.deviceToken);
+      addTearDown(directA.close);
 
-        // Path C (P0): active #private entry + attachment blob, synced with explicit `excludePrivate: false`
-        // against a relay configured with `excludePrivateFromRelay: true` -> MUST NOT bypass!
-        final privBlob = await vaultA.blobs.putBytes(
-          Uint8List.fromList(utf8.encode('STRICT_PRIVATE_BLOB_55')),
-          mimeType: 'application/octet-stream',
-        );
-        final strictPrivEntry = await vaultA.raw.createEntry(
-          bodyMd: '严格本地私密 STRICT_PRIVATE_BODY_55 #private',
-          imageBlobSha256s: <String>[privBlob.sha256],
-        );
+      await nodeA.engine.syncWithTransport(directA);
+      expect(nodeA.engine.getPendingOutboxCount(), equals(0));
+      expect(
+        nodeB.engine.getFilePrivacy(privNote.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(promoted.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(privBin.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+      expect(
+        await nodeB.vault.layout.fileOf('保密夹/secret.bin').readAsBytes(),
+        equals(utf8.encode('PRIVATE_BINARY_SECRET_999')),
+      );
+    });
 
-        // Path D (P0): ai_synthesis with `privacy_scope = 'local_with_private'` (even if oplog privacy_level was 'normal').
-        final synthId = generateUuidV7();
-        final synthOpId = generateUuidV7();
-        final synthNow = DateTime.now().toUtc().toIso8601String();
-        final synthPayload = jsonEncode(<String, Object?>{
+    test('blocks #private leakage across deleted private files, private row entities, and excludePrivate=false override, and backfills when relay switch toggles off (INV-03, INV-05)', () async {
+      final fakeDav = _FakeLoopbackWebDavServer(
+        username: 'blink-user',
+        password: 'synthetic-dav-password',
+      );
+      await fakeDav.start();
+      addTearDown(fakeDav.stop);
+
+      final masterKey = SyncCrypto().generateMasterKey();
+      final nodeA = await openTempNode('priv-hard-a', 'Phone-A');
+      final nodeB = await openTempNode('priv-hard-b', 'Laptop-B');
+
+      const sharedTransportId = 'relay:dav-toggle-test';
+      final strictRelayA = EncryptedRelayTransport.forFileSync(
+        store: WebDavClient(
+          baseUri: fakeDav.baseUri,
+          username: 'blink-user',
+          password: 'synthetic-dav-password',
+        ),
+        masterKey: masterKey,
+        localVaultId: nodeA.vault.meta.vaultId,
+        expectedChannel: BlinkChannel.blinkDev,
+        localDeviceId: nodeA.vault.deviceId,
+        excludePrivateFromRelay: true,
+        stateStore: nodeA.engine,
+        transportId: sharedTransportId,
+      );
+      addTearDown(strictRelayA.close);
+
+      // Initialize vault.meta.enc via a baseline normal sync.
+      await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/基线.md',
+        content: '公开基线笔记 BASELINE_NORMAL',
+      );
+      await nodeA.engine.syncWithTransport(strictRelayA);
+      fakeDav.resetWriteCounters();
+
+      // Path A (P0): normal file promoted to `#private`, then deleted -> neither op leaks!
+      final promotedDel = await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/待删除私密.md',
+        content: '将要删除的普通笔记',
+      );
+      await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/待删除私密.md',
+        content: '升级后删除 PURGED_PRIVATE_BODY_77 #private',
+      );
+      await nodeA.engine.deleteAndRecordFile(promotedDel.file.fileId);
+
+      // Path B (P0): active `#private` note + binary in private folder.
+      final strictPrivNote = await nodeA.engine.writeAndRecordString(
+        osRelPath: '笔记/严格私密.md',
+        content: '严格本地私密 STRICT_PRIVATE_BODY_55 #private',
+      );
+      await nodeA.engine.createAndRecordFolder('严密夹', isPrivate: true);
+      final strictPrivBin = await nodeA.engine.writeAndRecordFile(
+        osRelPath: '严密夹/strict.bin',
+        bytes: Uint8List.fromList(utf8.encode('STRICT_PRIVATE_BLOB_55')),
+      );
+
+      // Path C (P0): row entity with `privacy_scope = 'local_with_private'`
+      // even when oplog `privacyLevel` defaults to `normal`.
+      await nodeA.engine.recordRowEntityChange(
+        entityLayer: SyncEntityLayer.ai,
+        entityType: 'ai_synthesis',
+        entityId: generateUuidV7(),
+        privacyLevel: PrivacyLevel.normal,
+        payload: <String, Object?>{
           'synth_kind': 'morning_brief',
-          'period_key': '2026-11-27',
-          'title': '私密总结',
+          'privacy_scope': 'local_with_private',
           'summary_md': 'LOCAL_WITH_PRIVATE_SYNTH_99',
-          'view_html': '<p>LOCAL_WITH_PRIVATE_SYNTH_99</p>',
-        });
-        final localDeviceIdA = vaultA.localDeviceId;
-        await vaultA.checkpointAndClose();
+        },
+      );
 
-        final rawDbPath = p.join(
-          tempRoot.path,
-          'priv-hard-a',
-          'db',
-          'blink.db',
-        );
-        final directDb = sq.sqlite3.open(rawDbPath);
-        try {
-          directDb.execute(
-            "INSERT INTO ai_syntheses (id, synth_kind, period_key, title, privacy_scope, render_surface, summary_md, view_html, citations_json, model_id, source_agent, computed_at) "
-            "VALUES (?, 'morning_brief', '2026-11-27', '私密总结', 'local_with_private', 'surface1_native', 'LOCAL_WITH_PRIVATE_SYNTH_99', '<p>ok</p>', '[]', 'm', 'a', ?)",
-            <Object?>[synthId, synthNow],
-          );
-          directDb.execute(
-            "INSERT INTO sync_oplog (device_id, client_op_id, hlc_ts, base_revision, entity_layer, entity_type, entity_id, op_type, op_origin, privacy_level, payload_json, created_at) "
-            "VALUES (?, ?, '2026-11-27T10:00:00.000Z-0000-00000001', 0, 'ai', 'ai_synthesis', ?, 'upsert', 'mcp_capture', 'normal', ?, ?)",
-            <Object?>[
-              localDeviceIdA,
-              synthOpId,
-              synthId,
-              synthPayload,
-              synthNow,
-            ],
-          );
-          directDb.execute(
-            "INSERT INTO outbox_ops (client_op_id, device_id, hlc_ts, base_revision, entity_layer, entity_type, entity_id, op_type, privacy_level, payload_json, status, created_at) "
-            "VALUES (?, ?, '2026-11-27T10:00:00.000Z-0000-00000001', 0, 'ai', 'ai_synthesis', ?, 'upsert', 'normal', ?, 'pending', ?)",
-            <Object?>[
-              synthOpId,
-              localDeviceIdA,
-              synthId,
-              synthPayload,
-              synthNow,
-            ],
-          );
-        } finally {
-          directDb.close();
-        }
+      // Even with explicit `excludePrivate: false`, relay's `excludePrivateFromRelay: true`
+      // MUST NOT be bypassed -> 0 PUT requests and 0 bytes uploaded!
+      final blockedRun = await nodeA.engine.syncWithTransport(
+        strictRelayA,
+        excludePrivate: false,
+      );
+      expect(blockedRun.pushedOps, equals(0));
+      expect(blockedRun.blobsUploaded, equals(0));
+      expect(blockedRun.skippedPrivateOps, equals(7));
+      expect(fakeDav.putRequestCount, equals(0));
+      expect(fakeDav.putTotalBytes, equals(0));
+      expect(nodeA.engine.getPendingOutboxCount(), equals(7));
 
-        final vaultAReopened = await _openTempVault(
-          tempRoot,
-          'priv-hard-a',
-          'Phone-A',
-        );
-        addTearDown(vaultAReopened.checkpointAndClose);
+      // P1 Toggle Switch: BOTH `FileSyncConfig.blockPrivateRelay` AND
+      // `EncryptedRelayTransport.excludePrivateFromRelay` guard private ops.
+      // Toggling only transport while `blockPrivateRelay: true` STILL blocks 0 bytes!
+      final optInRelayA = EncryptedRelayTransport.forFileSync(
+        store: WebDavClient(
+          baseUri: fakeDav.baseUri,
+          username: 'blink-user',
+          password: 'synthetic-dav-password',
+        ),
+        masterKey: masterKey,
+        localVaultId: nodeA.vault.meta.vaultId,
+        expectedChannel: BlinkChannel.blinkDev,
+        localDeviceId: nodeA.vault.deviceId,
+        excludePrivateFromRelay: false,
+        stateStore: nodeA.engine,
+        transportId: sharedTransportId,
+      );
+      addTearDown(optInRelayA.close);
 
-        final strictRelayA2 = EncryptedRelayTransport(
-          store: WebDavClient(
-            baseUri: fakeDav.baseUri,
-            username: 'blink-user',
-            password: 'synthetic-dav-password',
-          ),
-          masterKey: masterKey,
-          localVaultId: vaultAReopened.metadata.vaultId,
-          expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultAReopened.localDeviceId,
-          excludePrivateFromRelay: true,
-          stateStore: vaultAReopened.syncEngine,
-          transportId: sharedTransportId,
-        );
-        addTearDown(strictRelayA2.close);
+      final stillBlockedByConfig = await nodeA.engine.syncWithTransport(
+        optInRelayA,
+        excludePrivate: false,
+      );
+      expect(stillBlockedByConfig.pushedOps, equals(0));
+      expect(fakeDav.putRequestCount, equals(0));
+      expect(fakeDav.putTotalBytes, equals(0));
 
-        // Even with explicit `excludePrivate: false`, relay's `excludePrivateFromRelay: true`
-        // MUST NOT be bypassed -> 0 PUT requests and 0 bytes uploaded!
-        final blockedRun = await vaultAReopened.syncEngine.syncWithTransport(
-          strictRelayA2,
-          excludePrivate: false,
-        );
-        expect(blockedRun.pushedOps, equals(0));
-        expect(blockedRun.blobsUploaded, equals(0));
-        expect(blockedRun.skippedPrivateOps, greaterThanOrEqualTo(6));
-        expect(fakeDav.putRequestCount, equals(0));
-        expect(fakeDav.putTotalBytes, equals(0));
-        // All skipped private ops MUST remain pending in `outbox_ops`!
-        expect(vaultAReopened.pendingOutboxCount, greaterThanOrEqualTo(6));
+      // Once the user explicitly opts in at BOTH engine & transport layers
+      // on the SAME transportId -> historical `#private` ops AND blobs backfill!
+      final optInEngineA = FileSyncEngine(
+        vault: nodeA.vault,
+        config: const FileSyncConfig(blockPrivateRelay: false),
+      );
+      addTearDown(optInEngineA.dispose);
+      final backfillRun = await optInEngineA.syncWithTransport(optInRelayA);
+      expect(backfillRun.pushedOps, equals(7));
+      expect(backfillRun.blobsUploaded, greaterThanOrEqualTo(2));
+      expect(optInEngineA.getPendingOutboxCount(), equals(0));
 
-        // P1 Toggle Switch: user explicitly opts in (`excludePrivateFromRelay: false`)
-        // on the SAME transportId -> historical `#private` ops AND blobs MUST backfill!
-        final optInRelayA = EncryptedRelayTransport(
-          store: WebDavClient(
-            baseUri: fakeDav.baseUri,
-            username: 'blink-user',
-            password: 'synthetic-dav-password',
-          ),
-          masterKey: masterKey,
-          localVaultId: vaultAReopened.metadata.vaultId,
-          expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultAReopened.localDeviceId,
-          excludePrivateFromRelay: false,
-          stateStore: vaultAReopened.syncEngine,
-          transportId: sharedTransportId,
-        );
-        addTearDown(optInRelayA.close);
+      // Device B pulls from relay and receives baseline + backfilled `#private` note & binary!
+      final relayB = EncryptedRelayTransport.forFileSync(
+        store: WebDavClient(
+          baseUri: fakeDav.baseUri,
+          username: 'blink-user',
+          password: 'synthetic-dav-password',
+        ),
+        masterKey: masterKey,
+        localVaultId: nodeB.vault.meta.vaultId,
+        expectedChannel: BlinkChannel.blinkDev,
+        localDeviceId: nodeB.vault.deviceId,
+        excludePrivateFromRelay: false,
+        stateStore: nodeB.engine,
+        transportId: sharedTransportId,
+      );
+      addTearDown(relayB.close);
 
-        final backfillRun = await vaultAReopened.syncEngine.syncWithTransport(
-          optInRelayA,
-        );
-        expect(backfillRun.pushedOps, greaterThanOrEqualTo(6));
-        expect(
-          backfillRun.blobsUploaded,
-          equals(1),
-        ); // strictPrivEntry's active privBlob
-        expect(vaultAReopened.pendingOutboxCount, equals(0));
-
-        // Device B pulls from relay and receives baseline + backfilled `#private` entry & blob!
-        final relayB = EncryptedRelayTransport(
-          store: WebDavClient(
-            baseUri: fakeDav.baseUri,
-            username: 'blink-user',
-            password: 'synthetic-dav-password',
-          ),
-          masterKey: masterKey,
-          localVaultId: vaultB.metadata.vaultId,
-          expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultB.localDeviceId,
-          excludePrivateFromRelay: false,
-          stateStore: vaultB.syncEngine,
-          transportId: sharedTransportId,
-        );
-        addTearDown(relayB.close);
-
-        await vaultB.syncEngine.syncWithTransport(relayB);
-        expect(
-          (await vaultB.raw.getEntryById(baselineEntry.id))?.bodyMd,
-          equals(baselineEntry.bodyMd),
-        );
-        final syncedPriv = await vaultB.raw.getEntryById(strictPrivEntry.id);
-        expect(syncedPriv, isNotNull);
-        expect(syncedPriv!.privacyLevel, equals(PrivacyLevel.private));
-        expect(
-          await vaultB.blobs.readBytes(privBlob.sha256),
-          equals(utf8.encode('STRICT_PRIVATE_BLOB_55')),
-        );
-        final syncedTaskEntry = await vaultB.raw.getEntryById(taskEntry.id);
-        expect(syncedTaskEntry!.privacyLevel, equals(PrivacyLevel.private));
-      });
-    },
-  );
+      await nodeB.engine.syncWithTransport(relayB);
+      expect(
+        await nodeB.vault.layout.fileOf('笔记/基线.md').readAsString(),
+        equals('公开基线笔记 BASELINE_NORMAL'),
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(strictPrivNote.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+      expect(
+        nodeB.engine.getFilePrivacy(strictPrivBin.file.fileId).level,
+        equals(PrivacyLevel.private),
+      );
+      expect(
+        await nodeB.vault.layout.fileOf('严密夹/strict.bin').readAsBytes(),
+        equals(utf8.encode('STRICT_PRIVATE_BLOB_55')),
+      );
+    });
+  });
 
   group(
     'AC-05 & INV-03: E2EE S3 Async Relay (SigV4 + Pagination + Zero Plaintext)',
@@ -482,12 +442,10 @@ void main() {
         addTearDown(fakeS3.stop);
 
         final masterKey = SyncCrypto().generateMasterKey();
-        final vaultA = await _openTempVault(tempRoot, 's3-a', 'Desktop-S3');
-        final vaultB = await _openTempVault(tempRoot, 's3-b', 'Phone-S3');
-        addTearDown(vaultA.checkpointAndClose);
-        addTearDown(vaultB.checkpointAndClose);
+        final nodeA = await openTempNode('s3-a', 'Desktop-S3');
+        final nodeB = await openTempNode('s3-b', 'Phone-S3');
 
-        final relayA = EncryptedRelayTransport(
+        final relayA = EncryptedRelayTransport.forFileSync(
           store: S3Client(
             endpoint: fakeS3.baseUri,
             bucket: 'blink-relay-test',
@@ -497,13 +455,13 @@ void main() {
             keyPrefix: 'vault-prefix',
           ),
           masterKey: masterKey,
-          localVaultId: vaultA.metadata.vaultId,
+          localVaultId: nodeA.vault.meta.vaultId,
           expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultA.localDeviceId,
+          localDeviceId: nodeA.vault.deviceId,
           excludePrivateFromRelay: true,
-          stateStore: vaultA.syncEngine,
+          stateStore: nodeA.engine,
         );
-        final relayB = EncryptedRelayTransport(
+        final relayB = EncryptedRelayTransport.forFileSync(
           store: S3Client(
             endpoint: fakeS3.baseUri,
             bucket: 'blink-relay-test',
@@ -513,35 +471,39 @@ void main() {
             keyPrefix: 'vault-prefix',
           ),
           masterKey: masterKey,
-          localVaultId: vaultB.metadata.vaultId,
+          localVaultId: nodeB.vault.meta.vaultId,
           expectedChannel: BlinkChannel.blinkDev,
-          localDeviceId: vaultB.localDeviceId,
+          localDeviceId: nodeB.vault.deviceId,
           excludePrivateFromRelay: true,
-          stateStore: vaultB.syncEngine,
+          stateStore: nodeB.engine,
         );
         addTearDown(relayA.close);
         addTearDown(relayB.close);
 
         // Create multiple batches on A to exercise S3 ListObjectsV2 pagination!
-        final e1 = await vaultA.raw.createEntry(
-          bodyMd: 'S3 批次一 S3_SENTINEL_ALPHA',
+        await nodeA.engine.writeAndRecordString(
+          osRelPath: '笔记/s3-1.md',
+          content: 'S3 批次一 S3_SENTINEL_ALPHA',
         );
-        await vaultA.syncEngine.syncWithTransport(relayA);
-        final e2 = await vaultA.raw.createEntry(
-          bodyMd: 'S3 批次二 S3_SENTINEL_BETA',
+        await nodeA.engine.syncWithTransport(relayA);
+        await nodeA.engine.writeAndRecordString(
+          osRelPath: '笔记/s3-2.md',
+          content: 'S3 批次二 S3_SENTINEL_BETA',
         );
-        await vaultA.syncEngine.syncWithTransport(relayA);
-        final e3 = await vaultA.raw.createEntry(
-          bodyMd: 'S3 批次三 S3_SENTINEL_GAMMA',
+        await nodeA.engine.syncWithTransport(relayA);
+        await nodeA.engine.writeAndRecordString(
+          osRelPath: '笔记/s3-3.md',
+          content: 'S3 批次三 S3_SENTINEL_GAMMA',
         );
-        await vaultA.syncEngine.syncWithTransport(relayA);
+        await nodeA.engine.syncWithTransport(relayA);
 
         // Verify 0-byte `#private` sentinel on S3 relay.
         fakeS3.resetWriteCounters();
-        await vaultA.raw.createEntry(
-          bodyMd: 'S3 私密条目 S3_PRIVATE_SENTINEL #private',
+        await nodeA.engine.writeAndRecordString(
+          osRelPath: '笔记/s3-private.md',
+          content: 'S3 私密条目 S3_PRIVATE_SENTINEL #private',
         );
-        final privRes = await vaultA.syncEngine.syncWithTransport(relayA);
+        final privRes = await nodeA.engine.syncWithTransport(relayA);
         expect(privRes.skippedPrivateOps, equals(1));
         expect(fakeS3.putRequestCount, equals(0));
         expect(fakeS3.putTotalBytes, equals(0));
@@ -556,46 +518,36 @@ void main() {
         }
 
         // Device B pulls all 3 paginated batches and converges!
-        final bEntry = await vaultB.raw.createEntry(bodyMd: 'B 端并发新笔记');
-        final pullRes = await vaultB.syncEngine.syncWithTransport(relayB);
+        await nodeB.engine.writeAndRecordString(
+          osRelPath: '笔记/b-note.md',
+          content: 'B 端并发新笔记',
+        );
+        final pullRes = await nodeB.engine.syncWithTransport(relayB);
         expect(pullRes.appliedOps, equals(3));
         expect(
-          (await vaultB.raw.getEntryById(e1.id))?.bodyMd,
-          equals(e1.bodyMd),
+          await nodeB.vault.layout.fileOf('笔记/s3-1.md').readAsString(),
+          equals('S3 批次一 S3_SENTINEL_ALPHA'),
         );
         expect(
-          (await vaultB.raw.getEntryById(e2.id))?.bodyMd,
-          equals(e2.bodyMd),
+          await nodeB.vault.layout.fileOf('笔记/s3-2.md').readAsString(),
+          equals('S3 批次二 S3_SENTINEL_BETA'),
         );
         expect(
-          (await vaultB.raw.getEntryById(e3.id))?.bodyMd,
-          equals(e3.bodyMd),
+          await nodeB.vault.layout.fileOf('笔记/s3-3.md').readAsString(),
+          equals('S3 批次三 S3_SENTINEL_GAMMA'),
         );
 
         // Device A pulls B's new note back.
-        final aPull = await vaultA.syncEngine.syncWithTransport(relayA);
+        final aPull = await nodeA.engine.syncWithTransport(relayA);
         expect(aPull.appliedOps, equals(1));
         expect(
-          (await vaultA.raw.getEntryById(bEntry.id))?.bodyMd,
-          equals(bEntry.bodyMd),
+          await nodeA.vault.layout.fileOf('笔记/b-note.md').readAsString(),
+          equals('B 端并发新笔记'),
         );
       });
     },
   );
 }
-
-Future<VaultManager> _openTempVault(
-  Directory root,
-  String name,
-  String deviceName,
-) => VaultManager.open(
-  VaultConfig(
-    vaultDir: Directory(p.join(root.path, name)),
-    expectedChannel: BlinkChannel.blinkDev,
-    deviceName: deviceName,
-    enableMirrorExporter: false,
-  ),
-);
 
 /// Minimal quiet loopback-only RFC 4918 WebDAV test server (`127.0.0.1:0`).
 final class _FakeLoopbackWebDavServer {

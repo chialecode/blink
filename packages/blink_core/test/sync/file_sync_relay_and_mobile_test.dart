@@ -219,32 +219,30 @@ void main() {
       );
     });
 
-    test('SPK-FV-05 R3: relay v2 -> v3 upgrade updates vault.meta.enc first, rejects v2 clients, and validates per-batch protocol_version', () async {
-      final relayStore = _InMemoryRelayStore();
+    test('SPK-FV-05 R3: relay rejects legacy v2 vault.meta.enc, rejects v2 clients on v3 relay, and validates per-batch protocol_version', () async {
+      final legacyRelayStore = _InMemoryRelayStore();
       final cryptoEngine = SyncCrypto();
       final masterKey = cryptoEngine.generateMasterKey();
       final vaultId = generateUuidV7();
 
-      // Legacy v2 client initializes `vault.meta.enc` with `protocol_version: 2`.
-      final v2Relay = EncryptedRelayTransport(
-        store: relayStore,
+      // 1. Pre-existing legacy v2 `vault.meta.enc` on relay is cleanly rejected by v3 clients!
+      final legacyV2Relay = EncryptedRelayTransport(
+        store: legacyRelayStore,
         masterKey: masterKey,
         localVaultId: vaultId,
         expectedChannel: BlinkChannel.blinkDev,
         localDeviceId: generateUuidV7(),
-        protocolVersion: currentSyncProtocolVersion,
+        protocolVersion: 2,
       );
-      final v2Health = await v2Relay.checkHealth();
+      final v2Health = await legacyV2Relay.checkHealth();
       expect(v2Health.protocolVersion, equals(2));
 
-      // v3 client WITHOUT `allowUpgradeVaultMeta` rejects v2 relay with protocolMismatch.
       final strictV3 = EncryptedRelayTransport.forFileSync(
-        store: relayStore,
+        store: legacyRelayStore,
         masterKey: masterKey,
         localVaultId: vaultId,
         expectedChannel: BlinkChannel.blinkDev,
         localDeviceId: generateUuidV7(),
-        allowUpgradeVaultMeta: false,
       );
       await expectLater(
         () => strictV3.checkHealth(),
@@ -255,22 +253,29 @@ void main() {
         ),
       );
 
-      // v3 client WITH `allowUpgradeVaultMeta: true` upgrades `vault.meta.enc` to v3 first!
-      final upgradeV3 = EncryptedRelayTransport.forFileSync(
+      // 2. Fresh v3 relay initializes `vault.meta.enc` at v3 and rejects legacy v2 clients!
+      final relayStore = _InMemoryRelayStore();
+      final v3Relay = EncryptedRelayTransport.forFileSync(
         store: relayStore,
         masterKey: masterKey,
         localVaultId: vaultId,
         expectedChannel: BlinkChannel.blinkDev,
         localDeviceId: generateUuidV7(),
-        allowUpgradeVaultMeta: true,
       );
-      final upgradedHealth = await upgradeV3.checkHealth();
-      expect(upgradedHealth.protocolVersion, equals(3));
-      expect(upgradedHealth.vaultId, equals(vaultId));
+      final v3Health = await v3Relay.checkHealth();
+      expect(v3Health.protocolVersion, equals(3));
+      expect(v3Health.vaultId, equals(vaultId));
 
-      // Now legacy v2 client calling `checkHealth()` is cleanly rejected with protocolMismatch!
+      final v2ClientOnV3 = EncryptedRelayTransport(
+        store: relayStore,
+        masterKey: masterKey,
+        localVaultId: vaultId,
+        expectedChannel: BlinkChannel.blinkDev,
+        localDeviceId: generateUuidV7(),
+        protocolVersion: 2,
+      );
       await expectLater(
-        () => v2Relay.checkHealth(),
+        () => v2ClientOnV3.checkHealth(),
         throwsA(
           isA<BlinkException>()
               .having((e) => e.code, 'code', BlinkErrorCode.protocolMismatch)
@@ -278,7 +283,7 @@ void main() {
         ),
       );
 
-      // Inject a tampered v2 batch under `v3/oplogs/` -> `pullOps()` MUST catch per-batch protocol mismatch!
+      // 3. Inject a tampered v2 batch under `v3/oplogs/` -> `pullOps()` MUST catch per-batch protocol mismatch!
       final readerV3 = EncryptedRelayTransport.forFileSync(
         store: relayStore,
         masterKey: masterKey,

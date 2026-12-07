@@ -283,8 +283,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
   static const String _fileColumns =
       'file_id, rel_path, canonical_key, local_rel_path, local_canonical_key, '
       'os_rel_path, remap_reason, path_conflict_kind, kind, ext, byte_size, '
-      'mtime, content_sha256, title, created_at, first_seen_at, deleted_at, '
-      'legacy_entry_id';
+      'mtime, content_sha256, title, created_at, first_seen_at, deleted_at';
 
   @override
   Future<VaultFileRecord> createBlink({
@@ -877,7 +876,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       'vf.local_canonical_key, vf.os_rel_path, vf.remap_reason, '
       'vf.path_conflict_kind, vf.kind, vf.ext, vf.byte_size, vf.mtime, '
       'vf.content_sha256, vf.title, vf.created_at, vf.first_seen_at, '
-      'vf.deleted_at, vf.legacy_entry_id '
+      'vf.deleted_at '
       'FROM $sourceView vf $whereSql ORDER BY $orderSql$limitSql',
       args,
     );
@@ -1359,7 +1358,7 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       'vf.local_rel_path, vf.local_canonical_key, vf.os_rel_path, '
       'vf.remap_reason, vf.path_conflict_kind, vf.kind, vf.ext, vf.byte_size, '
       'vf.mtime, vf.content_sha256, vf.title, vf.created_at, vf.first_seen_at, '
-      'vf.deleted_at, vf.legacy_entry_id '
+      'vf.deleted_at '
       'FROM $tagTable ft '
       'INNER JOIN $fileTable vf ON vf.file_id = ft.file_id '
       'WHERE ${where.join(' AND ')} '
@@ -1608,7 +1607,6 @@ final class DefaultFileVaultRepository implements FileVaultRepository {
       deletedAtUtc: deletedAt == null
           ? null
           : DateTime.parse(deletedAt).toUtc(),
-      legacyEntryId: row['legacy_entry_id'] as String?,
     );
   }
 }

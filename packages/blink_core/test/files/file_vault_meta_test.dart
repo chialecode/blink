@@ -28,11 +28,11 @@ void main() {
       };
 
   group('FileVaultMetaStore.classify', () {
-    test('classifies format 1, format 2, newer, and invalid', () {
+    test('classifies unsupportedLegacy, format 2, newer, and invalid', () {
       expect(
         FileVaultMetaStore.classify(jsonEncode(validJson(format: 1, schema: 2)))
             .kind,
-        VaultJsonKind.format1,
+        VaultJsonKind.unsupportedLegacy,
       );
       expect(
         FileVaultMetaStore.classify(jsonEncode(validJson())).kind,
@@ -79,7 +79,7 @@ void main() {
 
   group('FileVaultMetaStore write / load', () {
     test(
-      'writes all five format 1 fields with format 1 types, no BOM',
+      'writes all five format 2 fields with expected types, no BOM',
       () async {
         final file = File(p.join(tempRoot.path, 'vault.json'));
         final meta = FileVaultMeta.create(channel: BlinkChannel.blinkDev);
@@ -101,7 +101,7 @@ void main() {
           expectedChannel: BlinkChannel.blinkDev,
         );
         expect(loaded.vaultId, meta.vaultId);
-        expect(loaded.toVaultMetadata().formatVersion, 2);
+        expect(loaded.formatVersion, fileVaultFormatVersion);
         final leftovers = tempRoot.listSync().where(
           (e) => p.basename(e.path).endsWith('.blink-tmp'),
         );
@@ -162,50 +162,47 @@ void main() {
       );
     }
 
-    test(
-      'rejects format 1 / missing / invalid / newer / channel, writing nothing',
-      () async {
-        await expectLoadError(
-          validJson(format: 1, schema: 2),
-          code: BlinkErrorCode.protocolMismatch,
-          diagnostic: FileVaultDiagnosticCodes.format1RequiresMigration,
-        );
-        await expectLoadError(
-          null,
-          code: BlinkErrorCode.ioError,
-          diagnostic: FileVaultDiagnosticCodes.vaultJsonMissing,
-        );
-        await expectLoadError(
-          '{broken',
-          code: BlinkErrorCode.ioError,
-          diagnostic: FileVaultDiagnosticCodes.vaultJsonInvalid,
-        );
-        await expectLoadError(
-          validJson(format: 3),
-          code: BlinkErrorCode.protocolMismatch,
-          diagnostic: FileVaultDiagnosticCodes.requiresNewerBlink,
-        );
-        await expectLoadError(
-          validJson(schema: fileVaultSchemaVersion + 1),
-          code: BlinkErrorCode.protocolMismatch,
-          diagnostic: FileVaultDiagnosticCodes.requiresNewerBlink,
-        );
-        await expectLoadError(
-          validJson(schema: 2),
-          code: BlinkErrorCode.ioError,
-          diagnostic: FileVaultDiagnosticCodes.vaultJsonInvalid,
-        );
-        await expectLoadError(
-          validJson(),
-          code: BlinkErrorCode.channelMismatch,
-          channel: BlinkChannel.blink,
-        );
-      },
-    );
+    test('rejects unsupported legacy / missing / invalid / newer / channel, writing nothing', () async {
+      await expectLoadError(
+        validJson(format: 1, schema: 2),
+        code: BlinkErrorCode.protocolMismatch,
+        diagnostic: FileVaultDiagnosticCodes.unsupportedVaultFormat,
+      );
+      await expectLoadError(
+        null,
+        code: BlinkErrorCode.ioError,
+        diagnostic: FileVaultDiagnosticCodes.vaultJsonMissing,
+      );
+      await expectLoadError(
+        '{broken',
+        code: BlinkErrorCode.ioError,
+        diagnostic: FileVaultDiagnosticCodes.vaultJsonInvalid,
+      );
+      await expectLoadError(
+        validJson(format: 3),
+        code: BlinkErrorCode.protocolMismatch,
+        diagnostic: FileVaultDiagnosticCodes.requiresNewerBlink,
+      );
+      await expectLoadError(
+        validJson(schema: fileVaultSchemaVersion + 1),
+        code: BlinkErrorCode.protocolMismatch,
+        diagnostic: FileVaultDiagnosticCodes.requiresNewerBlink,
+      );
+      await expectLoadError(
+        validJson(schema: 2),
+        code: BlinkErrorCode.ioError,
+        diagnostic: FileVaultDiagnosticCodes.vaultJsonInvalid,
+      );
+      await expectLoadError(
+        validJson(),
+        code: BlinkErrorCode.channelMismatch,
+        channel: BlinkChannel.blink,
+      );
+    });
   });
 
-  group('R1: format 1 reader must stably refuse format 2 vault.json', () {
-    test('isLiveVaultSync checks identity, format, and presence', () async {
+  group('FileVaultMetaStore.isLiveVaultSync', () {
+    test('checks identity, format, and presence', () async {
       final file = File(p.join(tempRoot.path, 'vault.json'));
       final meta = FileVaultMeta.create(channel: BlinkChannel.blink);
       expect(FileVaultMetaStore.isLiveVaultSync(file, meta), isFalse);
@@ -215,76 +212,6 @@ void main() {
       expect(FileVaultMetaStore.isLiveVaultSync(file, other), isFalse);
       await file.writeAsString('{');
       expect(FileVaultMetaStore.isLiveVaultSync(file, meta), isFalse);
-    });
-    test('guard accepts encoded format 2 meta', () {
-      final encoded = FileVaultMetaStore.encode(
-        FileVaultMeta.create(channel: BlinkChannel.blink),
-      );
-      expect(
-        () => FileVaultMetaStore.assertLegacyVaultJsonGuardCompatible(encoded),
-        returnsNormally,
-      );
-    });
-
-    test('guard rejects shapes an old build would rename or open', () {
-      for (final bad in <Map<String, Object?>>[
-        validJson(format: 1, schema: 2),
-        validJson(format: 2.0),
-        validJson()..remove('schema_version'),
-        validJson()..['vault_id'] = 'nope',
-        validJson()..['created_at_utc'] = 'yesterday',
-      ]) {
-        expect(
-          () => FileVaultMetaStore.assertLegacyVaultJsonGuardCompatible(
-            jsonEncode(bad),
-          ),
-          throwsStateError,
-          reason: '$bad',
-        );
-      }
-      expect(
-        () => FileVaultMetaStore.assertLegacyVaultJsonGuardCompatible(
-          '\uFEFF${jsonEncode(validJson())}',
-        ),
-        throwsStateError,
-      );
-    });
-
-    test('format 1 VaultManager refuses a written format 2 vault twice with zero diff', () async {
-      final vaultDir = Directory(p.join(tempRoot.path, 'f2'));
-      await vaultDir.create();
-      await FileVaultMetaStore.write(
-        File(p.join(vaultDir.path, 'vault.json')),
-        FileVaultMeta.create(channel: BlinkChannel.blinkDev),
-      );
-      final before = await File(p.join(vaultDir.path, 'vault.json'))
-          .readAsString();
-      for (var i = 0; i < 2; i++) {
-        await expectLater(
-          () => VaultManager.open(
-            VaultConfig(
-              vaultDir: vaultDir,
-              expectedChannel: BlinkChannel.blinkDev,
-              enableMirrorExporter: false,
-            ),
-          ),
-          throwsA(
-            isA<BlinkException>().having(
-              (e) => e.code,
-              'code',
-              BlinkErrorCode.protocolMismatch,
-            ),
-          ),
-        );
-      }
-      expect(
-        vaultDir.listSync().map((e) => p.basename(e.path)).toList(),
-        <String>['vault.json'],
-      );
-      expect(
-        await File(p.join(vaultDir.path, 'vault.json')).readAsString(),
-        before,
-      );
     });
   });
 }

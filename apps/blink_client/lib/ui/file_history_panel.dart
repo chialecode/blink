@@ -53,7 +53,7 @@ enum _HistoryViewMode { diffVsCurrent, fullSnapshot }
 
 /// Per-file version history viewer & append-only restorer.
 ///
-/// Displays timestamp, origin (`应用`/`外部`/`同步`/`迁移`), and byte size for
+/// Displays timestamp, origin (`应用`/`外部`/`同步`), and byte size for
 /// every revision in `file_revisions`, computes line-level diffs against the
 /// active disk version, and restores any textual snapshot by writing a NEW
 /// revision without deleting any prior history.
@@ -643,7 +643,6 @@ class _BlinkFileHistoryPanelState extends State<BlinkFileHistoryPanel> {
       RevisionOrigin.app => '应用',
       RevisionOrigin.external => '外部',
       RevisionOrigin.sync => '同步',
-      _ => '系统',
     };
   }
 
@@ -667,7 +666,6 @@ class _BlinkFileHistoryPanelState extends State<BlinkFileHistoryPanel> {
         fg: tokens.statusOk,
         bg: tokens.statusOkSubtle,
       ),
-      _ => (label: '系统', fg: tokens.textSecondary, bg: tokens.sidebar),
     };
   }
 

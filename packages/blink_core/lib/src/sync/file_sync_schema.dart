@@ -103,7 +103,6 @@ CREATE TABLE IF NOT EXISTS file_sync_meta (
   last_privacy_hlc_ts TEXT NOT NULL DEFAULT '',
   last_privacy_device_id TEXT NOT NULL DEFAULT '',
   last_privacy_client_op_id TEXT NOT NULL DEFAULT '',
-  migration_base_sha256 TEXT NULL CHECK(migration_base_sha256 IS NULL OR length(migration_base_sha256) = 64),
   download_state TEXT NOT NULL DEFAULT 'downloaded'
     CHECK(download_state IN ('downloaded', 'placeholder', 'downloading')),
   remote_mime_type TEXT NULL,

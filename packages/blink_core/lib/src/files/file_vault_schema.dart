@@ -1,14 +1,62 @@
 import 'package:sqlite3/sqlite3.dart';
 
-import '../vault/vault_schema.dart';
+/// Applies BLINK's mandatory SQLite WAL & safety pragmas on [db].
+void applyBlinkSqlitePragmas(Database db) {
+  db.execute('PRAGMA journal_mode=WAL;');
+  db.execute('PRAGMA synchronous=NORMAL;');
+  db.execute('PRAGMA busy_timeout=15000;');
+  db.execute('PRAGMA foreign_keys=ON;');
+  db.execute('PRAGMA temp_store=MEMORY;');
+  db.execute('PRAGMA cache_size=-32000;');
+}
 
-/// Format 2 `.blink/db/blink.db` tables owned by #69 (file identity, history
-/// metadata, privacy state, draft slots, trash, pending external deletes).
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on [db] before closing (`INV-07`).
+void checkpointSqliteTruncate(Database db) {
+  db.execute('PRAGMA wal_checkpoint(TRUNCATE);');
+}
+
+/// Initializes isolated FTS5 schema (`fts_normal` and `fts_private`) plus
+/// `fts_doc_map` in `.blink/index/fts.db` (`INV-03`, `INV-09`).
+void initializeFtsDatabaseSchema(Database ftsDb) {
+  ftsDb.execute('''
+CREATE TABLE IF NOT EXISTS fts_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_normal USING fts5(
+  doc_id UNINDEXED,
+  doc_kind UNINDEXED,
+  updated_at UNINDEXED,
+  content,
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_private USING fts5(
+  doc_id UNINDEXED,
+  doc_kind UNINDEXED,
+  updated_at UNINDEXED,
+  content,
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS fts_doc_map (
+  doc_id TEXT PRIMARY KEY,
+  is_private INTEGER NOT NULL CHECK(is_private IN (0, 1)),
+  fts_rowid INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fts_doc_map_rowid
+  ON fts_doc_map (is_private, fts_rowid);
+''');
+}
+
+/// Format 2 `.blink/db/blink.db` tables (file identity, history metadata,
+/// privacy state, draft slots, trash, pending external deletes, derived
+/// headings/tags/tasks/links).
 ///
 /// Tables are created idempotently (`IF NOT EXISTS`). Rebuilding the index
-/// only wipes `.blink/index/`; none of these tables are derived data.
-/// Later issues add their own tables (#70 links/tasks, #71 legacy tables,
-/// #72 sync tables) next to these.
+/// only wipes `.blink/index/` and derived tables; retained tables are never
+/// wiped. Sync tables are initialized separately by `initializeFileSyncSchema`.
 void initializeFileVaultMainSchema(Database db) {
   db.execute('''
 CREATE TABLE IF NOT EXISTS vault_meta (
@@ -37,8 +85,7 @@ CREATE TABLE IF NOT EXISTS vault_files (
   title TEXT NULL,
   created_at TEXT NOT NULL,
   first_seen_at TEXT NOT NULL,
-  deleted_at TEXT NULL,
-  legacy_entry_id TEXT NULL
+  deleted_at TEXT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_files_active_os_path
   ON vault_files (os_rel_path) WHERE deleted_at IS NULL;
@@ -52,8 +99,6 @@ CREATE INDEX IF NOT EXISTS idx_vault_files_kind_created
   ON vault_files (deleted_at, kind, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_vault_files_size_sha
   ON vault_files (byte_size, content_sha256);
-CREATE INDEX IF NOT EXISTS idx_vault_files_legacy_entry
-  ON vault_files (legacy_entry_id) WHERE legacy_entry_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS file_revisions (
   revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,7 +106,7 @@ CREATE TABLE IF NOT EXISTS file_revisions (
   sha256 TEXT NOT NULL CHECK(length(sha256) = 64),
   byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
   seen_at TEXT NOT NULL,
-  origin TEXT NOT NULL CHECK(origin IN ('app', 'external', 'sync', 'migration')),
+  origin TEXT NOT NULL CHECK(origin IN ('app', 'external', 'sync')),
   device_id TEXT NOT NULL,
   has_content INTEGER NOT NULL DEFAULT 0 CHECK(has_content IN (0, 1))
 );
@@ -102,7 +147,7 @@ CREATE TABLE IF NOT EXISTS trash_items (
   byte_size INTEGER NULL,
   content_sha256 TEXT NULL CHECK(content_sha256 IS NULL OR length(content_sha256) = 64),
   deleted_at TEXT NOT NULL,
-  origin TEXT NOT NULL CHECK(origin IN ('app', 'sync', 'migration')),
+  origin TEXT NOT NULL CHECK(origin IN ('app', 'sync')),
   restored_at TEXT NULL,
   purged_at TEXT NULL
 );
@@ -131,7 +176,6 @@ CREATE TABLE IF NOT EXISTS ignored_file_identities (
   privacy_source TEXT NULL CHECK(privacy_source IS NULL OR
     privacy_source IN ('tag', 'folder', 'referenced', 'sticky')),
   created_at TEXT NULL,
-  legacy_entry_id TEXT NULL,
   ignored_at TEXT NOT NULL,
   CHECK((privacy_level = 'private') = (privacy_source IS NOT NULL))
 );
@@ -305,9 +349,9 @@ CREATE VIEW IF NOT EXISTS v_normal_file_headings AS
 ''');
 }
 
-/// Format 2 `.blink/index/fts.db`: the format 1 `fts_normal` / `fts_private`
-/// split (`INV-03`) plus `fts_doc_map` so deletes hit `rowid` in O(1) instead
-/// of scanning `UNINDEXED doc_id` (SPK-FV-02: 86.6× faster). Fully rebuildable.
+/// Format 2 `.blink/index/fts.db`: `fts_normal` / `fts_private` split
+/// (`INV-03`) plus `fts_doc_map` so deletes hit `rowid` in O(1) instead of
+/// scanning `UNINDEXED doc_id` (`SPK-FV-02`). Fully rebuildable.
 void initializeFileVaultFtsSchema(Database ftsDb) {
   initializeFtsDatabaseSchema(ftsDb);
 }

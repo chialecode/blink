@@ -59,7 +59,6 @@ void main() {
         for (final sub in vault.layout.requiredDirectories) {
           expect(await sub.exists(), isTrue, reason: sub.path);
         }
-        expect(await vault.layout.legacyDir.exists(), isFalse);
         expect(await vault.layout.mainDbFile.exists(), isTrue);
         expect(await vault.layout.ftsDbFile.exists(), isTrue);
 
@@ -152,50 +151,52 @@ void main() {
       expect(await inner.exists(), isFalse);
     });
 
-    test('rejects a format 1 vault without writing anything', () async {
-      final dir = Directory(p.join(tempRoot.path, 'f1'));
-      final legacy = await VaultManager.open(
-        VaultConfig(
-          vaultDir: dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      await legacy.checkpointAndClose();
-      final before = snapshot(dir);
-      final vaultJsonBefore = await File(p.join(dir.path, 'vault.json'))
-          .readAsString();
+    test(
+      'rejects an unsupported legacy format 1 vault without writing anything',
+      () async {
+        final dir = Directory(p.join(tempRoot.path, 'f1'));
+        await dir.create(recursive: true);
+        final rawLegacyJson = jsonEncode(<String, Object?>{
+          'format_version': 1,
+          'schema_version': 2,
+          'vault_id': generateUuidV7(),
+          'channel': BlinkChannel.blinkDev.wireValue,
+          'created_at_utc': DateTime.utc(2026, 11, 20).toIso8601String(),
+        });
+        await File(p.join(dir.path, 'vault.json')).writeAsString(rawLegacyJson);
+        final sentinel = File(p.join(dir.path, 'db', 'sentinel.txt'));
+        await sentinel.parent.create(recursive: true);
+        await sentinel.writeAsString('legacy-bytes-untouched');
 
-      await expectLater(
-        () => FileVault.open(configFor(dir)),
-        throwsA(
-          isA<BlinkException>()
-              .having((e) => e.code, 'code', BlinkErrorCode.protocolMismatch)
-              .having(
-                (e) => e.diagnostics.single.code,
-                'diagnostic',
-                FileVaultDiagnosticCodes.format1RequiresMigration,
-              ),
-        ),
-      );
-      expect(snapshot(dir), before);
-      expect(await Directory(p.join(dir.path, '.blink')).exists(), isFalse);
-      expect(
-        await File(p.join(dir.path, 'vault.json')).readAsString(),
-        vaultJsonBefore,
-      );
+        final before = snapshot(dir);
 
-      // The format 1 vault still opens normally with the existing code.
-      final again = await VaultManager.open(
-        VaultConfig(
-          vaultDir: dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      expect(again.metadata.formatVersion, 1);
-      await again.checkpointAndClose();
-    });
+        for (var i = 0; i < 2; i++) {
+          await expectLater(
+            () => FileVault.open(configFor(dir)),
+            throwsA(
+              isA<BlinkException>()
+                  .having(
+                    (e) => e.code,
+                    'code',
+                    BlinkErrorCode.protocolMismatch,
+                  )
+                  .having(
+                    (e) => e.diagnostics.single.code,
+                    'diagnostic',
+                    FileVaultDiagnosticCodes.unsupportedVaultFormat,
+                  ),
+            ),
+          );
+        }
+        expect(snapshot(dir), before);
+        expect(await Directory(p.join(dir.path, '.blink')).exists(), isFalse);
+        expect(
+          await File(p.join(dir.path, 'vault.json')).readAsString(),
+          rawLegacyJson,
+        );
+        expect(await sentinel.readAsString(), 'legacy-bytes-untouched');
+      },
+    );
 
     test('open never creates a vault: missing root or vault.json', () async {
       final missing = Directory(p.join(tempRoot.path, 'missing'));
