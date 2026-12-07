@@ -205,8 +205,8 @@ class BlinkSettingsSidebar extends StatelessWidget {
 /// - Desktop / Tablet (`!isMobile`): renders ONLY the currently selected
 ///   [BlinkWorkspaceController.selectedSettingsCategory] inside a focused
 ///   max-width `720px` panel.
-/// - Mobile (`isMobile`): renders a crisp 2-level list (`常规与外观`, `存储与备份`,
-///   `多端同步`, `附件管理`, `关于 BLINK`) that pushes clean single-category sub-pages.
+/// - Mobile (`isMobile`): renders a crisp 2-level list (`常规与外观`, `文件与文件夹`,
+///   `存储与备份`, `多端同步`, `关于 BLINK`) that pushes clean single-category sub-pages.
 class BlinkSettingsPage extends StatefulWidget {
   const BlinkSettingsPage({
     required this.workspace,

@@ -552,12 +552,20 @@ Future<FileVault> _openFormat2Vault({
       probe.formatVersion != null &&
       probe.formatVersion! >= 1 &&
       probe.formatVersion! < fileVaultFormatVersion) {
+    final message =
+        'Unsupported legacy vault format_version=${probe.formatVersion}; '
+        'BLINK only supports Format $fileVaultFormatVersion vaults '
+        '(vault left untouched)';
     throw BlinkException(
       code: BlinkErrorCode.protocolMismatch,
-      message:
-          'Unsupported legacy vault format_version=${probe.formatVersion}; '
-          'BLINK only supports Format $fileVaultFormatVersion vaults '
-          '(vault left untouched)',
+      message: message,
+      diagnostics: <BlinkDiagnostic>[
+        BlinkDiagnostic(
+          code: FileVaultDiagnosticCodes.unsupportedVaultFormat,
+          message: message,
+          path: FileVaultLayout.vaultJsonFileName,
+        ),
+      ],
     );
   }
 

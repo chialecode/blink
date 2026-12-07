@@ -564,6 +564,10 @@ void main() {
         expect(errJson['error'], equals('protocol_mismatch'));
         expect(errJson['message'] as String, contains('format_version=1'));
         expect(errJson['message'] as String, contains('Format 2'));
+        final diagnostics = (errJson['diagnostics'] as List<Object?>)
+            .cast<Map<String, Object?>>();
+        expect(diagnostics, isNotEmpty);
+        expect(diagnostics.first['code'], equals('unsupported_vault_format'));
       }
 
       // Zero disk mutation: no .blink/ created and vault.json byte-identical.

@@ -3323,6 +3323,18 @@ class BlinkSyncController extends ChangeNotifier {
         } catch (_) {
           // mDNS failure must not bring down the HTTP direct sync host.
         }
+        if (_isDisposed ||
+            _isStopping ||
+            expectedGeneration != _attachGeneration ||
+            !identical(_server, server)) {
+          try {
+            await _lanDiscovery.stopAdvertising();
+          } catch (_) {}
+          if (identical(_server, server)) {
+            await _stopDesktopHostInternal();
+          }
+          return false;
+        }
       }
       if (_uiStatus == BlinkSyncUiStatus.error) {
         _lastErrorCode = null;

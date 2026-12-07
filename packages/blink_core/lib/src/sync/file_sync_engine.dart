@@ -70,12 +70,11 @@ final class FileSyncEngine implements SyncStateStore {
   /// Broadcast stream emitting strictly increasing `sync_oplog.seq_id` values.
   Stream<int> get seqStream => _seqController.stream;
 
-  /// Whether this vault has completed at least one format 2 sync cycle
-  /// (`SPK-FV-05` §6.6 rollback gate ③).
+  /// Whether this vault has completed at least one Format 2 sync cycle
+  /// (used as a safety precondition before evicting local cached copies).
   bool get hasFormat2SyncOccurred => read(_format2SyncOccurredKey) == '1';
 
-  /// Permanently marks that a format 2 sync exchange has occurred
-  /// (`SPK-FV-05` §6.6 rollback gate ③), locking format 1 rollback.
+  /// Records that a Format 2 sync exchange has occurred for this vault.
   void markFormat2SyncOccurred({DateTime? atUtc}) {
     final iso = (atUtc ?? _now()).toUtc().toIso8601String();
     write(_format2SyncOccurredKey, '1');
