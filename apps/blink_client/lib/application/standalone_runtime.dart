@@ -618,13 +618,23 @@ class StandaloneRuntimeCoordinator {
 
   /// Starts polling `<appRoot>/standalone/runtime/quit-request.json` every
   /// [interval] (default `300ms`).
+  ///
+  /// When [onQuitRequest] returns a `leaving` decision, `quit-ack-<pid>.json`
+  /// is atomically written and `instances/<pid>.json` is removed BEFORE
+  /// [onAfterLeavingAck] is invoked.
   void startQuitPolling({
     Duration interval = const Duration(milliseconds: 300),
     required StandaloneQuitRequestHandler onQuitRequest,
+    Future<void> Function()? onAfterLeavingAck,
   }) {
     _quitPollTimer?.cancel();
     _quitPollTimer = Timer.periodic(interval, (_) {
-      unawaited(pollQuitRequestOnce(onQuitRequest: onQuitRequest));
+      unawaited(
+        pollQuitRequestOnce(
+          onQuitRequest: onQuitRequest,
+          onAfterLeavingAck: onAfterLeavingAck,
+        ),
+      );
     });
   }
 
@@ -632,6 +642,7 @@ class StandaloneRuntimeCoordinator {
   /// Exposed publicly so unit tests can drive handshake checks deterministically.
   Future<void> pollQuitRequestOnce({
     required StandaloneQuitRequestHandler onQuitRequest,
+    Future<void> Function()? onAfterLeavingAck,
   }) async {
     if (_cleanedUp || _pollingInFlight) {
       return;
@@ -662,6 +673,7 @@ class StandaloneRuntimeCoordinator {
       if (decision.leaving) {
         writeQuitAckSync(requestId: requestId, status: 'leaving');
         cleanupOnExit();
+        await onAfterLeavingAck?.call();
       } else {
         writeQuitAckSync(
           requestId: requestId,

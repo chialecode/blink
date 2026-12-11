@@ -276,6 +276,7 @@ class StandaloneEditorController extends ChangeNotifier {
       runtime.startQuitPolling(
         interval: quitPollInterval,
         onQuitRequest: _handleQuitRequest,
+        onAfterLeavingAck: _finalizeCleanExit,
       );
     }
 
@@ -703,8 +704,10 @@ class StandaloneEditorController extends ChangeNotifier {
   }
 
   /// Drives one poll cycle of `quit-request.json` (used by unit tests).
-  Future<void> pollQuitRequestOnce() =>
-      runtime.pollQuitRequestOnce(onQuitRequest: _handleQuitRequest);
+  Future<void> pollQuitRequestOnce() => runtime.pollQuitRequestOnce(
+    onQuitRequest: _handleQuitRequest,
+    onAfterLeavingAck: _finalizeCleanExit,
+  );
 
   Future<StandaloneQuitDecision> _handleQuitRequest(
     String requestId,
@@ -717,23 +720,12 @@ class StandaloneEditorController extends ChangeNotifier {
       if (autoSave && _filePath != null) {
         final flushed = await save(showFeedback: false);
         if (flushed && !_isDirty) {
-          _scheduleCleanExitAfterAck();
           return const StandaloneQuitDecision.leaving();
         }
       }
       return const StandaloneQuitDecision.refused(reason: 'unsaved_changes');
     }
-    _scheduleCleanExitAfterAck();
     return const StandaloneQuitDecision.leaving();
-  }
-
-  void _scheduleCleanExitAfterAck() {
-    // Allow `runtime.pollQuitRequestOnce` to write `quit-ack-<pid>.json` and
-    // delete `instances/<pid>.json` synchronously right after we return
-    // `leaving`, then destroy window and terminate cleanly.
-    scheduleMicrotask(() {
-      unawaited(_finalizeCleanExit());
-    });
   }
 
   Future<void> _finalizeCleanExit() async {

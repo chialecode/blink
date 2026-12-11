@@ -323,6 +323,8 @@ void main() {
             }),
           );
 
+      String? ackStatusAtExit;
+      bool? markerExistsAtExit;
       final controller = StandaloneEditorController(
         buildInfo: _testBuildInfo(),
         paths: env.paths,
@@ -330,7 +332,17 @@ void main() {
         windowAdapter: window,
         runtimeCoordinator: runtime,
         enableQuitPolling: false,
-        exitProcess: (code) => exitCode = code,
+        exitProcess: (code) {
+          exitCode = code;
+          final ackAtExit = env.paths.standaloneQuitAckFile(42424);
+          expect(ackAtExit.existsSync(), isTrue);
+          final parsed =
+              jsonDecode(ackAtExit.readAsStringSync()) as Map<String, Object?>;
+          ackStatusAtExit = parsed['status'] as String?;
+          markerExistsAtExit = env.paths
+              .standaloneInstanceFile(42424)
+              .existsSync();
+        },
       );
       addTearDown(controller.dispose);
 
@@ -400,12 +412,13 @@ void main() {
         }),
       );
       await controller.pollQuitRequestOnce();
-      await Future<void>.delayed(Duration.zero);
 
       final leavingAck =
           jsonDecode(ackFile.readAsStringSync()) as Map<String, Object?>;
       expect(leavingAck['id'], 'req-2');
       expect(leavingAck['status'], 'leaving');
+      expect(ackStatusAtExit, 'leaving');
+      expect(markerExistsAtExit, isFalse);
       expect(markerFile.existsSync(), isFalse);
       expect(exitCode, 0);
       expect(window.hideToTrayCalled, isFalse);
@@ -429,6 +442,8 @@ void main() {
         identity: 'blink-dev-test',
         processId: 51515,
       );
+      String? quietAckStatusAtExit;
+      bool? quietMarkerExistsAtExit;
       final controller = StandaloneEditorController(
         buildInfo: _testBuildInfo(),
         paths: env.paths,
@@ -436,7 +451,17 @@ void main() {
         windowAdapter: window,
         runtimeCoordinator: runtime,
         enableQuitPolling: false,
-        exitProcess: (code) => exitCode = code,
+        exitProcess: (code) {
+          exitCode = code;
+          final ackAtExit = env.paths.standaloneQuitAckFile(51515);
+          expect(ackAtExit.existsSync(), isTrue);
+          final parsed =
+              jsonDecode(ackAtExit.readAsStringSync()) as Map<String, Object?>;
+          quietAckStatusAtExit = parsed['status'] as String?;
+          quietMarkerExistsAtExit = env.paths
+              .standaloneInstanceFile(51515)
+              .existsSync();
+        },
       );
       addTearDown(controller.dispose);
 
@@ -452,9 +477,10 @@ void main() {
         jsonEncode(<String, Object?>{'id': 'quiet-quit-1'}),
       );
       await controller.pollQuitRequestOnce();
-      await Future<void>.delayed(Duration.zero);
 
       expect(exitCode, 0);
+      expect(quietAckStatusAtExit, 'leaving');
+      expect(quietMarkerExistsAtExit, isFalse);
       expect(env.paths.standaloneInstanceFile(51515).existsSync(), isFalse);
       final ack = jsonDecode(
         env.paths.standaloneQuitAckFile(51515).readAsStringSync(),
