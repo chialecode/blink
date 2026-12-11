@@ -904,6 +904,65 @@ class DevAutoInstallDecisionTests(unittest.TestCase):
         self.assertEqual(harness.installer_calls, [])
         self.assertEqual(harness.force_kill_calls, 0)
 
+    def test_standalone_window_open_without_main_mutex_defers_and_skips(self) -> None:
+        # Standalone Markdown editor uses the same blink-dev.exe without acquiring blink-dev-instance mutex.
+        harness = FakeInstallHarness(
+            dev_entry=self._entry(),
+            stays_running_forever=False,
+            exe_running_forever=True,
+            window_open_forever=True,
+        )
+        rc, receipt = self._run_case(harness, defer_timeout_s=60.0)
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(receipt["installed"])
+        self.assertTrue(receipt["skipped"])
+        self.assertEqual(receipt["reason"], "window_open")
+        self.assertFalse(receipt["wasRunning"])
+        self.assertTrue(receipt["windowOpen"])
+        self.assertTrue(receipt["deferred"])
+        self.assertGreaterEqual(int(receipt["deferMs"]), 60_000)
+        self.assertEqual(harness.quit_calls, [])
+        self.assertEqual(harness.installer_calls, [])
+        self.assertEqual(harness.force_kill_calls, 0)
+
+    def test_standalone_window_closes_without_main_mutex_then_installs(self) -> None:
+        harness = FakeInstallHarness(
+            dev_entry=self._entry(),
+            stays_running_forever=False,
+            exe_running_polls=4,
+            window_open_polls=3,
+            post_install_reg_version=self.NEW,
+            post_install_exe_version=self.NEW,
+        )
+        rc, receipt = self._run_case(harness)
+
+        self._assert_installed(rc, receipt, harness)
+        self.assertFalse(receipt["wasRunning"])
+        self.assertTrue(receipt["windowOpen"])
+        self.assertTrue(receipt["deferred"])
+        self.assertEqual(harness.quit_calls, [])
+        self.assertEqual(harness.exe_running_at_install, [False])
+
+    def test_main_exits_while_standalone_window_stays_open_keeps_deferring(self) -> None:
+        harness = FakeInstallHarness(
+            dev_entry=self._entry(),
+            running_polls_before_exit=1,
+            exe_running_forever=True,
+            window_open_forever=True,
+        )
+        rc, receipt = self._run_case(harness, defer_timeout_s=30.0)
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(receipt["installed"])
+        self.assertTrue(receipt["skipped"])
+        self.assertEqual(receipt["reason"], "window_open")
+        self.assertTrue(receipt["wasRunning"])
+        self.assertTrue(receipt["windowOpen"])
+        self.assertTrue(receipt["deferred"])
+        self.assertEqual(harness.quit_calls, [])
+        self.assertEqual(harness.installer_calls, [])
+
     def test_running_instance_30s_timeout_aborts_without_force_kill(self) -> None:
         harness = FakeInstallHarness(dev_entry=self._entry(), stays_running_forever=True)
         rc, receipt = self._run_case(harness)
@@ -1531,6 +1590,351 @@ class LicenseComplianceTests(unittest.TestCase):
             self.assertFalse(version_h.exists())
             self.assertFalse(runner_res.exists())
             self.assertFalse(exe.exists())
+
+
+_NSIS_WRITE_REG_EXT_DEFAULT_RE = re.compile(
+    r"""(?ix)
+    ^\s*WriteReg(?:Str|ExpandStr|DWORD|Bin|MultiStr)\s+
+    (?:HKCU|HKCR|HKLM|SHCTX)\s+
+    ["'](?:Software\\Classes\\)?(?:\.[A-Za-z0-9_-]+|\$\{EXT\})["']\s+
+    (?:""|'')\s+
+    """
+)
+
+
+def writes_extension_default(nsis_text: str) -> bool:
+    """Return True if any non-comment NSIS WriteReg* instruction writes the default value on a file extension key."""
+    for raw_line in nsis_text.splitlines():
+        line = raw_line.split(";", 1)[0].strip()
+        if not line:
+            continue
+        if _NSIS_WRITE_REG_EXT_DEFAULT_RE.match(line):
+            return True
+    return False
+
+
+class FakeHkcuRegistry:
+    """In-memory case-insensitive HKCU registry store for quiet cross-platform unit tests."""
+
+    def __init__(self) -> None:
+        self._keys: dict[str, dict[str, str]] = {}
+        self._canonical_names: dict[str, str] = {}
+
+    @staticmethod
+    def _norm(subkey: str) -> str:
+        return subkey.strip("\\").lower()
+
+    def create_key(self, subkey: str) -> None:
+        parts = [p for p in subkey.strip("\\").split("\\") if p]
+        prefix = ""
+        for part in parts:
+            prefix = f"{prefix}\\{part}" if prefix else part
+            norm = self._norm(prefix)
+            if norm not in self._keys:
+                self._keys[norm] = {}
+                self._canonical_names[norm] = prefix
+
+    def set_value(self, subkey: str, value_name: str, value: str) -> None:
+        self.create_key(subkey)
+        self._keys[self._norm(subkey)][value_name] = value
+
+    def apply_entries(self, entries: dict[str, dict[str, str]]) -> None:
+        for subkey, values in entries.items():
+            for name, val in values.items():
+                self.set_value(subkey, name, val)
+
+    def snapshot_reg_key(self, subkey: str) -> dict[str, object]:
+        norm = self._norm(subkey)
+        if norm not in self._keys:
+            return {"exists": False, "values": {}}
+        return {"exists": True, "values": dict(sorted(self._keys[norm].items()))}
+
+    def enum_subkeys(self, subkey: str) -> list[str]:
+        norm = self._norm(subkey)
+        if norm not in self._keys:
+            return []
+        prefix = norm + "\\"
+        children: list[str] = []
+        for candidate, display in self._canonical_names.items():
+            if candidate.startswith(prefix):
+                rest = display[len(prefix) :]
+                if "\\" not in rest:
+                    children.append(rest)
+        return sorted(children)
+
+    def key_info(self, subkey: str) -> tuple[int, int] | None:
+        norm = self._norm(subkey)
+        if norm not in self._keys:
+            return None
+        return len(self.enum_subkeys(subkey)), len(self._keys[norm])
+
+    def delete_key(self, subkey: str) -> bool:
+        norm = self._norm(subkey)
+        if norm not in self._keys:
+            return False
+        if self.enum_subkeys(subkey):
+            raise OSError(f"Refusing to delete non-empty key {subkey}")
+        del self._keys[norm]
+        del self._canonical_names[norm]
+        return True
+
+    def delete_value(self, subkey: str, value_name: str) -> bool:
+        norm = self._norm(subkey)
+        if norm not in self._keys or value_name not in self._keys[norm]:
+            return False
+        del self._keys[norm][value_name]
+        return True
+
+
+class FileAssociationAndStandaloneTests(unittest.TestCase):
+    def test_writes_extension_default_detector_and_blink_nsi_never_hijacks_defaults(self) -> None:
+        self.assertTrue(writes_extension_default('  WriteRegStr HKCU "Software\\Classes\\.md" "" "Hijack.md"'))
+        self.assertTrue(writes_extension_default('  WriteRegStr HKCR ".markdown" "" "Hijack.md"'))
+        self.assertTrue(writes_extension_default('  WriteRegExpandStr HKCU "Software\\Classes\\${EXT}" "" "Hijack"'))
+        self.assertFalse(
+            writes_extension_default('  WriteRegStr HKCU "Software\\Classes\\.md\\OpenWithProgids" "Blink.md" ""')
+        )
+        self.assertFalse(writes_extension_default('; WriteRegStr HKCU "Software\\Classes\\.md" "" "Commented"'))
+
+        nsis_text = package.NSI_PATH.read_text(encoding="utf-8")
+        self.assertFalse(
+            writes_extension_default(nsis_text),
+            "blink.nsi must NEVER write the default value on Software\\Classes\\.md or .markdown",
+        )
+
+    def test_four_identity_file_association_specs_are_strictly_disjoint(self) -> None:
+        identities = ("blink", "blink-dev", "blink-test", "blink-dev-test")
+        specs = [package.file_association_spec_for_identity(i) for i in identities]
+
+        self.assertEqual(len({s.prog_id for s in specs}), 4)
+        self.assertEqual(len({s.exe_name for s in specs}), 4)
+        self.assertEqual(len({s.capabilities_root_subkey for s in specs}), 4)
+        self.assertEqual(len({s.capabilities_subkey for s in specs}), 4)
+        self.assertEqual(len({s.registered_app_name for s in specs}), 4)
+        self.assertEqual(len({s.prog_id_subkey for s in specs}), 4)
+        self.assertEqual(len({s.app_subkey for s in specs}), 4)
+
+        dev_spec = package.file_association_spec_for_identity("blink-dev")
+        self.assertEqual(dev_spec.prog_id, "io.github.chialecode.blink-dev.markdown")
+        self.assertEqual(dev_spec.capabilities_root_subkey, r"Software\blink\blink-dev")
+        self.assertEqual(dev_spec.capabilities_subkey, r"Software\blink\blink-dev\Capabilities")
+        self.assertEqual(dev_spec.registered_app_name, "BLINK Dev")
+        self.assertEqual(dev_spec.extensions, (".md", ".markdown"))
+
+        with self.assertRaises(package.PackageError):
+            package.file_association_spec_for_identity("unknown-id")
+
+    def test_nsi_file_association_install_uninstall_and_extension_parity_contract(self) -> None:
+        text = package.NSI_PATH.read_text(encoding="utf-8")
+        for needle in (
+            '!define BLINK_PROG_ID "${BLINK_APP_ID}.markdown"',
+            '!define BLINK_CAPABILITIES_ROOT "Software\\blink\\${BLINK_IDENTITY}"',
+            '!define BLINK_CAPABILITIES_KEY "${BLINK_CAPABILITIES_ROOT}\\Capabilities"',
+            '!define BLINK_REGISTERED_APP_NAME "${BLINK_PRODUCT_NAME}"',
+            "!macro DeleteBareKey KEY",
+            "!macro BLINK_REGISTER_MARKDOWN_EXT EXT",
+            "!macro BLINK_UNREGISTER_MARKDOWN_EXT EXT",
+            'WriteRegStr HKCU "Software\\Classes\\${BLINK_PROG_ID}\\shell\\open\\command" "" \'"$INSTDIR\\${BLINK_EXE}" --open-markdown "%1"\'',
+            'WriteRegStr HKCU "Software\\Classes\\Applications\\${BLINK_EXE}\\shell\\open\\command" "" \'"$INSTDIR\\${BLINK_EXE}" --open-markdown "%1"\'',
+            'WriteRegStr HKCU "Software\\RegisteredApplications" "${BLINK_REGISTERED_APP_NAME}" "${BLINK_CAPABILITIES_KEY}"',
+            'DeleteRegValue HKCU "Software\\Classes\\${EXT}\\OpenWithProgids" "${BLINK_PROG_ID}"',
+            '!insertmacro DeleteBareKey "Software\\Classes\\${EXT}\\OpenWithProgids"',
+            '!insertmacro DeleteBareKey "Software\\Classes\\${EXT}"',
+            'DeleteRegKey /ifempty HKCU "Software\\blink"',
+        ):
+            self.assertIn(needle, text)
+
+        # DeleteBareKey must check default value unset + 0 named values + 0 subkeys before DeleteRegKey.
+        bare_macro = text[text.index("!macro DeleteBareKey KEY") : text.index("!macroend", text.index("!macro DeleteBareKey KEY"))]
+        self.assertIn('ReadRegStr $R7 HKCU "${KEY}" ""', bare_macro)
+        self.assertIn("${If} ${Errors}", bare_macro)
+        self.assertIn('EnumRegValue $R8 HKCU "${KEY}" 0', bare_macro)
+        self.assertIn('EnumRegKey $R9 HKCU "${KEY}" 0', bare_macro)
+        self.assertIn('DeleteRegKey /ifempty HKCU "${KEY}"', bare_macro)
+
+        # No raw DeleteRegKey directly on .md, .markdown, OpenWithProgids, or RegisteredApplications.
+        self.assertNotRegex(
+            text,
+            r'(?im)^\s*DeleteRegKey\b.*(?:\\\.(?:md|markdown)|OpenWithProgids|RegisteredApplications)',
+        )
+
+        # All install-time file association writes & SHChangeNotify must come AFTER WriteUninstaller.
+        install_sec = text[text.index('Section "Install"') : text.index("SectionEnd", text.index('Section "Install"'))]
+        write_uninst_pos = install_sec.index("WriteUninstaller ")
+        sh_notify = "System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'"
+        for marker in (
+            'WriteRegStr HKCU "Software\\Classes\\${BLINK_PROG_ID}"',
+            'WriteRegStr HKCU "Software\\Classes\\Applications\\${BLINK_EXE}"',
+            'WriteRegStr HKCU "${BLINK_CAPABILITIES_KEY}"',
+            'WriteRegStr HKCU "Software\\RegisteredApplications"',
+            "!insertmacro BLINK_REGISTER_MARKDOWN_EXT",
+            sh_notify,
+        ):
+            self.assertIn(marker, install_sec)
+            self.assertGreater(install_sec.index(marker), write_uninst_pos, f"{marker} must follow WriteUninstaller")
+
+        # Uninstall must remove associations and call SHChangeNotify ONLY in the full-uninstall (non-/UPDATE) block.
+        uninst_sec = text[text.index('Section "Uninstall"') : text.index("SectionEnd", text.index('Section "Uninstall"'))]
+        update_guard_pos = uninst_sec.index('${GetOptions} $0 "/UPDATE" $1', uninst_sec.index("BLINK_REMOVE_INSTALLED_FILES"))
+        for marker in (
+            'DeleteRegKey HKCU "Software\\Classes\\${BLINK_PROG_ID}"',
+            "!insertmacro BLINK_UNREGISTER_MARKDOWN_EXT",
+            'DeleteRegKey HKCU "Software\\Classes\\Applications\\${BLINK_EXE}"',
+            'DeleteRegValue HKCU "Software\\RegisteredApplications" "${BLINK_REGISTERED_APP_NAME}"',
+            'DeleteRegKey HKCU "${BLINK_CAPABILITIES_ROOT}"',
+            'DeleteRegKey /ifempty HKCU "Software\\blink"',
+            sh_notify,
+        ):
+            self.assertIn(marker, uninst_sec)
+            self.assertGreater(uninst_sec.index(marker), update_guard_pos, f"{marker} must be skipped on /UPDATE")
+
+        # Extension lists in blink.nsi must match STANDALONE_MARKDOWN_EXTENSIONS exactly.
+        reg_exts = tuple(re.findall(r'!insertmacro BLINK_REGISTER_MARKDOWN_EXT "([^"]+)"', install_sec))
+        unreg_exts = tuple(re.findall(r'!insertmacro BLINK_UNREGISTER_MARKDOWN_EXT "([^"]+)"', uninst_sec))
+        self.assertEqual(reg_exts, package.STANDALONE_MARKDOWN_EXTENSIONS)
+        self.assertEqual(unreg_exts, package.STANDALONE_MARKDOWN_EXTENSIONS)
+
+        # Cross-check cli_args.dart once standalone CLI support is merged.
+        cli_args_path = package.CLIENT_DIR / "lib" / "platform" / "cli_args.dart"
+        if cli_args_path.is_file():
+            cli_text = cli_args_path.read_text(encoding="utf-8")
+            if package.OPEN_MARKDOWN_FLAG in cli_text:
+                for ext in package.STANDALONE_MARKDOWN_EXTENSIONS:
+                    self.assertIn(ext, cli_text, f"cli_args.dart must handle extension {ext}")
+
+    def test_parse_explorer_open_command_round_trip_and_errors(self) -> None:
+        exe = Path("mock_programs") / "blink dev test" / "blink-dev-test.exe"
+        md_file = Path("mock_tmp") / "sample folder" / "my note.md"
+
+        cmd = f'"{exe}" {package.OPEN_MARKDOWN_FLAG} "%1"'
+        self.assertEqual(
+            package.parse_explorer_open_command(cmd, md_file),
+            [str(exe), package.OPEN_MARKDOWN_FLAG, str(md_file)],
+        )
+
+        # Also supports %L and unquoted placeholders.
+        self.assertEqual(
+            package.parse_explorer_open_command(f'"{exe}" --open-markdown %L', md_file),
+            [str(exe), "--open-markdown", str(md_file)],
+        )
+
+        for bad in ("", "   ", f'"{exe} --open-markdown "%1"', f'"{exe}" --open-markdown'):
+            with self.assertRaises(package.PackageError):
+                package.parse_explorer_open_command(bad, md_file)
+
+    def test_verify_file_associations_installed_and_hijack_guard(self) -> None:
+        reg = FakeHkcuRegistry()
+        reg.set_value(r"Software\Classes\.md", "", "ExistingEditor.md")
+        install_dir = Path("mock_tmp") / "rehearsal" / "install"
+
+        with mock.patch.object(package, "_snapshot_reg_key", side_effect=reg.snapshot_reg_key):
+            before_defaults = package.snapshot_extension_defaults()
+            assoc = package.file_association_spec_for_identity("blink-dev-test")
+            reg.apply_entries(assoc.expected_registry_entries(install_dir))
+
+            summary = package.verify_file_associations_installed(
+                "blink-dev-test",
+                install_dir,
+                before_extension_defaults=before_defaults,
+            )
+            self.assertEqual(summary["progId"], assoc.prog_id)
+            self.assertTrue(summary["extensionDefaultsUntouched"])
+
+            # Mutating .md default value must be rejected immediately.
+            reg.set_value(r"Software\Classes\.md", "", assoc.prog_id)
+            with self.assertRaisesRegex(package.PackageError, "default hijacking"):
+                package.verify_file_associations_installed(
+                    "blink-dev-test",
+                    install_dir,
+                    before_extension_defaults=before_defaults,
+                )
+
+            # Restoring .md default but corrupting shell\open\command must fail.
+            reg.set_value(r"Software\Classes\.md", "", "ExistingEditor.md")
+            reg.set_value(assoc.prog_id_command_subkey, "", '"wrong.exe" "%1"')
+            with self.assertRaisesRegex(package.PackageError, "mismatch"):
+                package.verify_file_associations_installed(
+                    "blink-dev-test",
+                    install_dir,
+                    before_extension_defaults=before_defaults,
+                )
+
+    def test_capture_host_snapshot_hashes_file_associations_and_detects_mutations(self) -> None:
+        reg = FakeHkcuRegistry()
+        secret_install_dir = Path("mock_private_machine_path") / "blink-dev"
+        dev_assoc = package.file_association_spec_for_identity("blink-dev")
+        reg.apply_entries(dev_assoc.expected_registry_entries(secret_install_dir))
+        reg.set_value(r"Software\Classes\.md", "", "SecretUserDefaultProgId")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_env = {"LOCALAPPDATA": str(root / "lad"), "USERPROFILE": str(root / "profile")}
+            with mock.patch.object(package, "_snapshot_reg_key", side_effect=reg.snapshot_reg_key):
+                before = package.capture_host_snapshot(fake_env, documents_dir_resolver=lambda _env: root / "docs")
+                serialized = json.dumps(before, ensure_ascii=False)
+                self.assertNotIn("mock_private_machine_path", serialized)
+                self.assertNotIn("SecretUserDefaultProgId", serialized)
+                self.assertTrue(before["extensionDefaults"][".md"]["defaultSet"])
+                self.assertIsNotNone(before["extensionDefaults"][".md"]["defaultSha256"])
+                self.assertFalse(before["extensionDefaults"][".markdown"]["defaultSet"])
+
+                # Mutating .md default value shows up in snapshot diff.
+                reg.set_value(r"Software\Classes\.md", "", "ChangedProgId")
+                after_default = package.capture_host_snapshot(fake_env, documents_dir_resolver=lambda _env: root / "docs")
+                diff_default = package.diff_snapshots(before, after_default)
+                self.assertIn("extensionDefaults", diff_default)
+
+                # Restoring default and mutating blink-dev open command shows up in file_associations diff.
+                reg.set_value(r"Software\Classes\.md", "", "SecretUserDefaultProgId")
+                reg.set_value(dev_assoc.prog_id_command_subkey, "", '"other.exe" --open-markdown "%1"')
+                after_assoc = package.capture_host_snapshot(fake_env, documents_dir_resolver=lambda _env: root / "docs")
+                diff_assoc = package.diff_snapshots(before, after_assoc)
+                self.assertIn("file_associations", diff_assoc)
+
+    def test_cleanup_test_file_associations_refuses_real_channels_and_respects_bare_keys(self) -> None:
+        reg = FakeHkcuRegistry()
+        for forbidden in ("blink", "blink-dev", "unknown"):
+            with self.assertRaises(package.PackageError):
+                package.cleanup_test_file_associations(forbidden, reg_ops=reg, notify_shell=False)
+
+        # Scenario A: isolated blink-dev-test only -> all owned trees and bare parent keys are removed; idempotent.
+        test_assoc = package.file_association_spec_for_identity("blink-dev-test")
+        reg.apply_entries(test_assoc.expected_registry_entries(Path("mock_tmp") / "install"))
+        with mock.patch.object(package, "_snapshot_reg_key", side_effect=reg.snapshot_reg_key):
+            self.assertEqual(len(package.find_file_association_residue("blink-dev-test")), 6)
+            first = package.cleanup_test_file_associations("blink-dev-test", reg_ops=reg, notify_shell=False)
+            self.assertEqual(package.find_file_association_residue("blink-dev-test"), [])
+            self.assertIsNone(reg.key_info(r"Software\Classes\.md"))
+            self.assertIsNone(reg.key_info(r"Software\Classes\.markdown"))
+            self.assertIsNone(reg.key_info(r"Software\blink"))
+            self.assertTrue(first["removedTrees"])
+            self.assertTrue(first["prunedBareKeys"])
+
+            second = package.cleanup_test_file_associations("blink-dev-test", reg_ops=reg, notify_shell=False)
+            self.assertEqual(second["removedTrees"], [])
+            self.assertEqual(second["removedValues"], [])
+            self.assertEqual(second["prunedBareKeys"], [])
+
+        # Scenario B: preserve non-bare .md (default value set to ""), non-bare .markdown (other app in OpenWithProgids),
+        # and Software\blink (real blink-dev sibling present).
+        reg2 = FakeHkcuRegistry()
+        dev_assoc = package.file_association_spec_for_identity("blink-dev")
+        reg2.apply_entries(dev_assoc.expected_registry_entries(Path("mock_programs") / "blink-dev"))
+        reg2.apply_entries(test_assoc.expected_registry_entries(Path("mock_tmp") / "install"))
+        reg2.set_value(r"Software\Classes\.md", "", "")  # explicitly set empty default value
+        reg2.set_value(r"Software\Classes\.markdown\OpenWithProgids", "OtherApp.markdown", "")
+
+        with mock.patch.object(package, "_snapshot_reg_key", side_effect=reg2.snapshot_reg_key):
+            package.cleanup_test_file_associations("blink-dev-test", reg_ops=reg2, notify_shell=False)
+            self.assertEqual(package.find_file_association_residue("blink-dev-test"), [])
+            # Real blink-dev entries, .md empty default, .markdown OtherApp, and Software\blink all survive untouched.
+            self.assertIn("", reg2.snapshot_reg_key(r"Software\Classes\.md")["values"])
+            self.assertIn(
+                "OtherApp.markdown",
+                reg2.snapshot_reg_key(r"Software\Classes\.markdown\OpenWithProgids")["values"],
+            )
+            self.assertIsNotNone(reg2.key_info(r"Software\blink"))
+            package.verify_file_associations_installed("blink-dev", Path("mock_programs") / "blink-dev")
 
 
 if __name__ == "__main__":

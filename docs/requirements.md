@@ -1,6 +1,6 @@
 # BLINK 需求
 
-本页是“用户要什么”的唯一正本。需求状态只分三种：**已实现**、**本阶段**、**待实现**（已退役条目保留编号并标注 `DEC-*`）。治理、产品与纯 Dart 技术栈决定见[有效决定](decisions.md#governance)（含 `DEC-022`～`DEC-040`），系统分层与边界见[系统架构](design/architecture.md#topology)，纯 Dart 选型查证见[纯 Dart 架构演进研究](research/2026-11-22-pure-dart-pivot.md#overview)。
+本页是“用户要什么”的唯一正本。需求状态只分三种：**已实现**、**本阶段**、**待实现**（已退役条目保留编号并标注 `DEC-*`）。治理、产品与纯 Dart 技术栈决定见[有效决定](decisions.md#governance)（含 `DEC-022`～`DEC-041`），系统分层与边界见[系统架构](design/architecture.md#topology)，纯 Dart 选型查证见[纯 Dart 架构演进研究](research/2026-11-22-pure-dart-pivot.md#overview)。
 
 表内“已实现”仅表示代码或治理门禁及对应自动化验证已完成，不代表产品人工验收通过（人工复核与待确认决策见 [`needs-user` issue](https://github.com/chialecode/blink/issues?q=is%3Aissue+label%3Aneeds-user)）。
 
@@ -119,6 +119,7 @@ BLINK（`B·L·I·N·K`）是面向长期个人思考、深度伴读与自我认
 | FR-FILE-007 | **【已退役，见 [DEC-040](decisions.md#dec-040)】** 原旧版数据库正本（Format 1）→ 文件即正本（Format 2）一次性迁移、旧格式补推、`.blink/legacy/` 归档与 30 天回滚流程；现统一以 Format 2 为全端唯一存储格式，打开或登记 `format_version < 2` 目录时按不支持的旧格式零改动诚实拒绝（[唯一格式与旧格式拒绝策略](design/file-vault.md#migration)） | 已退役（[DEC-040](decisions.md#dec-040)） |
 | FR-FILE-008 | 可配置忽略规则、单文件同步保护上限与工作区元文档分层：在数据文件夹根目录以声明式原子写入的 `.blink-rules.json`（零凭据、随库迁移与同步）提供两层规则——① 第 1 层完全忽略规则（路径/目录前缀、通配符、扩展名，不入树、不扫描、不哈希、不入全文索引、不同步；变更只增量收敛且绝不删移磁盘原文件或向对端发删）与可调单文件同步大小保护上限（默认 `100 MiB`，超限跳过同步、本地保留并诚实汇报，不阻塞其他文件）；② 第 2 层工作区元文档 / AI 规则（`AGENTS.md`、`CLAUDE.md`、可选 `README.md` 及自定义规则目录，留在磁盘供外部 AI 读取，不进入笔记与待办，默认排除常规搜索与双链短名竞争，提供轻量快速打开入口）与按目录作用域选项（排除待办、默认排除搜索与双链且搜索框可一键包含、可选非阻断只读防误改提示条），严格保持 `#private` 四层硬隔离（[规则与分层设计](design/file-vault.md#rules)） | 已实现 |
 | FR-FILE-009 | 多数据文件夹登记、物理与同步隔离及快捷切换：支持在同一通道的桌面端（文件模式资源栏顶部下拉切库器、全局快捷键 `Ctrl/Cmd + Shift + O` 与 `设置 → 存储与备份`）与移动端（文件页顶栏切库入口与 `设置 → 存储与备份`）登记、新建、重命名、设为默认、快捷切换与从列表移除多个数据文件夹（移除仅解除客户端登记，绝不删除磁盘上的任何文件，`INV-01`）；各数据文件夹保持 `vault.json`、`.blink/` 数据库与索引、双链命名空间、全文检索域、规则及多端同步配置（按 `vault_id` 独立存储）与 OS 原生安全密钥库分域键名的完全物理隔离（`INV-08`），新建或后登记库绝不继承首个库的同步凭据；Android 副库统一存于同级应用私有目录 `<AppFilesDir>/<channel>-vaults/` 并隔离对向通道目录，切换时应用本地态目录稳定不漂移；登记、新建与切换前强制执行符号链接规范化、祖先与后代双向嵌套重叠校验及 `blink` / `blink-dev` 双通道锁守卫（`INV-06`、`INV-12`）；切换按先刷盘草稿、探测打开目标库无误后再解绑旧库并执行 `wal_checkpoint(TRUNCATE)` 的顺序执行，异常中止时不破坏当前可用库（[多库与全局待办设计](design/file-vault.md#multi-vault)） | 已实现 |
+| FR-FILE-010 | 独立本地 Markdown 编辑与 Windows 按用户文件关联：支持经 `--open-markdown` 独立进程模式直接打开并原子保存磁盘任意 `.md` / `.markdown` 文件，复用共享编辑器内核 `BlinkMarkdownEditorCore`（类 Typora 所见即所得 / 源代码双模式、五条 CJK IME 保护铁律、外部修改对比与关闭前未保存修改确认），呈现沉浸式 `44px` 无标题栏顶栏与 `40px` 底置工具栏，与主工作区单实例互斥量、控制管道、系统托盘及数据文件夹完全隔离；Windows 安装器在 `HKCU` 零管理员注册按四身份完全隔离的“打开方式”与“默认应用”能力，绝不写入 `.md` / `.markdown` 默认值、不劫持用户现有默认编辑器，完整卸载干净清理自身条目且无孤儿空键残留（[DEC-041](decisions.md#dec-041)、[独立编辑器界面](ui.md#standalone-editor)） | 已实现 |
 
 <a id="nfr"></a>
 ## 3. 非功能需求
