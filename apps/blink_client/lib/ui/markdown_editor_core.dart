@@ -947,7 +947,7 @@ class _BlinkMarkdownEditorCoreState extends State<BlinkMarkdownEditorCore>
           _isDirty = false;
           widget.adapter.onDirtyStateChanged(docId, false);
         }
-        if (showFeedback) {
+        if (showFeedback && !result.feedbackAlreadyShown) {
           widget.adapter.showBanner('文件已保存。');
         }
       }

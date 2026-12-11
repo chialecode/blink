@@ -157,19 +157,33 @@ class _StubFilePicker implements BlinkFilePicker {
   String? nextOpenPath;
   String? nextSavePath;
   String? lastSuggestedSaveName;
+  int openCallCount = 0;
+  int saveCallCount = 0;
+  Completer<String?>? pendingOpenCompleter;
+  Completer<String?>? pendingSaveCompleter;
 
   @override
   Future<String?> pickDirectory({String? title}) async => null;
 
   @override
-  Future<String?> pickFileToOpen({String? title}) async => nextOpenPath;
+  Future<String?> pickFileToOpen({String? title}) async {
+    openCallCount++;
+    if (pendingOpenCompleter != null) {
+      return pendingOpenCompleter!.future;
+    }
+    return nextOpenPath;
+  }
 
   @override
   Future<String?> pickFileToSave({
     String? title,
     String? suggestedFileName,
   }) async {
+    saveCallCount++;
     lastSuggestedSaveName = suggestedFileName;
+    if (pendingSaveCompleter != null) {
+      return pendingSaveCompleter!.future;
+    }
     return nextSavePath;
   }
 }
@@ -1003,5 +1017,318 @@ void main() {
         await tester.pump();
       },
     );
+
+    testWidgets(
+      'autoSave on untitled document stays dirty without spawning Save As; Ctrl+S on clean untitled opens Save As and preserves editor state',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final env = _createIsolatedPaths();
+        addTearDown(() {
+          if (env.root.existsSync()) {
+            env.root.deleteSync(recursive: true);
+          }
+        });
+
+        final picker = _StubFilePicker();
+        final controller = StandaloneEditorController(
+          buildInfo: _testBuildInfo(),
+          paths: env.paths,
+          isQuiet: false,
+          windowAdapter: _FakeStandaloneWindowAdapter(),
+          filePicker: picker,
+          enableQuitPolling: false,
+        );
+        addTearDown(controller.dispose);
+
+        await tester.runAsync(() => controller.initialize());
+        controller.setAutoSave(true);
+        controller.setEditorMode(NoteEditorMode.source);
+        await controller.createNewDocument();
+        controller.dismissBanner();
+
+        await tester.pumpWidget(StandaloneEditorApp(controller: controller));
+        await tester.pumpAndSettle();
+
+        // 1. Clean untitled doc + focus inside editor -> Ctrl+S opens Save As
+        //    and preserves Save As banner (not overwritten by generic saved banner).
+        await tester.tap(find.byKey(const Key('note_source_input')));
+        await tester.pump();
+        final cleanSaveTarget =
+            '${env.root.path}${Platform.pathSeparator}clean_untitled.md';
+        picker.nextSavePath = cleanSaveTarget;
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.keyS);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.keyS);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await drainRealIo(
+          tester,
+          until: () => File(cleanSaveTarget).existsSync(),
+        );
+
+        expect(picker.saveCallCount, 1);
+        expect(controller.filePath, File(cleanSaveTarget).absolute.path);
+        expect(controller.bannerMessage, '已另存为 clean_untitled.md。');
+
+        // 2. New untitled doc with autoSave = true: typing must NOT trigger OS
+        //    Save As dialog after debounce; document stays dirty until explicit Save.
+        await controller.createNewDocument();
+        await tester.pumpAndSettle();
+        final saveCallsBeforeEdit = picker.saveCallCount;
+        await tester.enterText(
+          find.byKey(const Key('note_source_input')),
+          'hello world',
+        );
+        await tester.pump(const Duration(seconds: 2));
+        expect(picker.saveCallCount, saveCallsBeforeEdit);
+        expect(controller.isDirty, isTrue);
+
+        // Place caret at interior offset 5 and invoke Save As -> documentId stays
+        // stable and caret offset is preserved (not reset to EOF).
+        final sourceField = tester.widget<TextField>(
+          find.byKey(const Key('note_source_input')),
+        );
+        sourceField.controller!.selection = const TextSelection.collapsed(
+          offset: 5,
+        );
+        await tester.pump();
+
+        final docIdBeforeSaveAs = controller.currentDocumentId;
+        final interiorTarget =
+            '${env.root.path}${Platform.pathSeparator}preserved_caret.md';
+        picker.nextSavePath = interiorTarget;
+        final saved = await tester.runAsync(() => controller.saveAs());
+        await tester.pumpAndSettle();
+
+        expect(saved, isTrue);
+        expect(controller.currentDocumentId, docIdBeforeSaveAs);
+        expect(controller.isDirty, isFalse);
+        expect(File(interiorTarget).readAsStringSync(), 'hello world');
+        final sourceAfter = tester.widget<TextField>(
+          find.byKey(const Key('note_source_input')),
+        );
+        expect(sourceAfter.controller!.selection.baseOffset, 5);
+        controller.dismissBanner();
+        await tester.pump();
+      },
+    );
+
+    testWidgets('title bar long filename expands beyond 50% at 560px min width', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(560, 420);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final env = _createIsolatedPaths();
+      addTearDown(() {
+        if (env.root.existsSync()) {
+          env.root.deleteSync(recursive: true);
+        }
+      });
+
+      final longFile = File(
+        '${env.root.path}${Platform.pathSeparator}very_long_standalone_markdown_document_name_for_title_bar_test.md',
+      )..writeAsStringSync('# Long Title');
+
+      final controller = StandaloneEditorController(
+        buildInfo: _testBuildInfo(),
+        paths: env.paths,
+        isQuiet: false,
+        windowAdapter: _FakeStandaloneWindowAdapter(),
+        enableQuitPolling: false,
+      );
+      addTearDown(controller.dispose);
+      await tester.runAsync(
+        () => controller.initialize(initialFilePath: longFile.path),
+      );
+
+      await tester.pumpWidget(StandaloneEditorApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      final nameWidth = tester
+          .getSize(find.byKey(const Key('standalone_title_filename')))
+          .width;
+      expect(nameWidth, greaterThan(200.0));
+    });
+  });
+
+  group('Standalone review regression guards (stale quit, re-entrancy, paths & raw bytes)', () {
+    test('ignores stale quit-request.json left from before startup', () async {
+      final env = _createIsolatedPaths();
+      addTearDown(() {
+        if (env.root.existsSync()) {
+          env.root.deleteSync(recursive: true);
+        }
+      });
+
+      final now = DateTime.utc(2026, 12, 11, 12, 0, 0);
+      final staleTime = now.subtract(const Duration(minutes: 2));
+
+      env.paths.standaloneRuntimeDir.createSync(recursive: true);
+      env.paths.standaloneQuitRequestFile.writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'id': 'stale-req-1',
+          'reason': 'aborted_update',
+          'requestedAt': staleTime.toIso8601String(),
+        }),
+      );
+
+      int? exitCode;
+      final runtime = StandaloneRuntimeCoordinator(
+        paths: env.paths,
+        identity: 'blink-dev-test',
+        processId: 61616,
+        nowUtc: () => now,
+      );
+      final controller = StandaloneEditorController(
+        buildInfo: _testBuildInfo(),
+        paths: env.paths,
+        isQuiet: true,
+        windowAdapter: _FakeStandaloneWindowAdapter(),
+        runtimeCoordinator: runtime,
+        enableQuitPolling: false,
+        nowUtc: () => now,
+        exitProcess: (code) => exitCode = code,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await controller.pollQuitRequestOnce();
+
+      // Stale request is ignored: no ack, no exit, marker stays ready.
+      expect(exitCode, isNull);
+      expect(env.paths.standaloneQuitAckFile(61616).existsSync(), isFalse);
+      expect(env.paths.standaloneInstanceFile(61616).existsSync(), isTrue);
+
+      // Fresh request after startup is honored cleanly.
+      env.paths.standaloneQuitRequestFile.writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'id': 'fresh-req-2',
+          'reason': 'update',
+          'requestedAt': now.toIso8601String(),
+        }),
+      );
+      await controller.pollQuitRequestOnce();
+      expect(exitCode, 0);
+      expect(env.paths.standaloneInstanceFile(61616).existsSync(), isFalse);
+      final ack = jsonDecode(
+        env.paths.standaloneQuitAckFile(61616).readAsStringSync(),
+      ) as Map<String, Object?>;
+      expect(ack['id'], 'fresh-req-2');
+      expect(ack['status'], 'leaving');
+    });
+
+    test('blocks overlapping file dialogs/prompts and refuses quit while in flight', () async {
+      final env = _createIsolatedPaths();
+      addTearDown(() {
+        if (env.root.existsSync()) {
+          env.root.deleteSync(recursive: true);
+        }
+      });
+
+      final picker = _StubFilePicker();
+      final pendingSave = Completer<String?>();
+      picker.pendingSaveCompleter = pendingSave;
+
+      int? exitCode;
+      final runtime = StandaloneRuntimeCoordinator(
+        paths: env.paths,
+        identity: 'blink-dev-test',
+        processId: 71717,
+      );
+      final controller = StandaloneEditorController(
+        buildInfo: _testBuildInfo(),
+        paths: env.paths,
+        isQuiet: true,
+        windowAdapter: _FakeStandaloneWindowAdapter(),
+        filePicker: picker,
+        runtimeCoordinator: runtime,
+        enableQuitPolling: false,
+        exitProcess: (code) => exitCode = code,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await controller.createNewDocument();
+
+      // Start Save As -> in-flight dialog blocks duplicate Save As and refuses quit.
+      final firstSave = controller.saveAs();
+      final secondSave = await controller.saveAs();
+      expect(secondSave, isFalse);
+      expect(picker.saveCallCount, 1);
+
+      env.paths.standaloneQuitRequestFile.writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'id': 'quit-during-dialog',
+          'requestedAt': DateTime.now().toUtc().toIso8601String(),
+        }),
+      );
+      await controller.pollQuitRequestOnce();
+      expect(exitCode, isNull);
+      final ack = jsonDecode(
+        env.paths.standaloneQuitAckFile(71717).readAsStringSync(),
+      ) as Map<String, Object?>;
+      expect(ack['status'], 'refused');
+      expect(ack['reason'], 'unsaved_changes');
+
+      pendingSave.complete(null);
+      expect(await firstSave, isFalse);
+    });
+
+    test('normalizes .. path segments and preserves raw non-UTF-8 bytes in conflict copy', () async {
+      final env = _createIsolatedPaths();
+      addTearDown(() {
+        if (env.root.existsSync()) {
+          env.root.deleteSync(recursive: true);
+        }
+      });
+
+      final subDir = Directory('${env.root.path}${Platform.pathSeparator}sub')
+        ..createSync(recursive: true);
+      final mdFile = File('${env.root.path}${Platform.pathSeparator}note.md')
+        ..writeAsStringSync('initial text');
+      final dotDotPath =
+          '${subDir.path}${Platform.pathSeparator}..${Platform.pathSeparator}note.md';
+
+      final controller = StandaloneEditorController(
+        buildInfo: _testBuildInfo(),
+        paths: env.paths,
+        isQuiet: true,
+        windowAdapter: _FakeStandaloneWindowAdapter(),
+        enableQuitPolling: false,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize(initialFilePath: dotDotPath);
+      expect(controller.documentState, StandaloneDocumentState.ready);
+      expect(controller.filePath, isNotNull);
+      expect(controller.filePath!.contains('..'), isFalse);
+
+      // Externally replace file with raw non-UTF-8 bytes and resolve Keep Mine.
+      final rawExternalBytes = <int>[0x80, 0xFF, 0xFE, 0x41, 0x42];
+      mdFile.writeAsBytesSync(rawExternalBytes);
+
+      final resolved = await controller.adapter.resolveConflictKeepMine(
+        documentId: controller.currentDocumentId,
+        localContent: 'my local edits',
+        externalDiskText: '',
+      );
+      expect(resolved.resolved, isTrue);
+      expect(mdFile.readAsStringSync(), 'my local edits');
+
+      final conflictCopies = env.root
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.contains('冲突副本'))
+          .toList();
+      expect(conflictCopies, hasLength(1));
+      expect(conflictCopies.first.readAsBytesSync(), rawExternalBytes);
+    });
   });
 }

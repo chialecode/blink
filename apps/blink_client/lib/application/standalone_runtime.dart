@@ -665,6 +665,23 @@ class StandaloneRuntimeCoordinator {
       if (_handledQuitRequestIds.contains(requestId)) {
         return;
       }
+      final rawRequestedAt = decoded['requestedAt'];
+      if (rawRequestedAt is String && rawRequestedAt.trim().isNotEmpty) {
+        final requestedAtUtc = DateTime.tryParse(rawRequestedAt.trim())
+            ?.toUtc();
+        if (requestedAtUtc != null) {
+          final now = _nowUtc().toUtc();
+          final startedCutoff = (_startedAtUtc ?? now).subtract(
+            const Duration(seconds: 5),
+          );
+          final ttlCutoff = now.subtract(const Duration(seconds: 60));
+          if (requestedAtUtc.isBefore(startedCutoff) ||
+              requestedAtUtc.isBefore(ttlCutoff)) {
+            _handledQuitRequestIds.add(requestId);
+            return;
+          }
+        }
+      }
       _handledQuitRequestIds.add(requestId);
       final rawReason = decoded['reason'];
       final reason = rawReason is String ? rawReason.trim() : null;

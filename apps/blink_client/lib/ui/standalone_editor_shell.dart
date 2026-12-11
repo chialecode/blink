@@ -212,43 +212,46 @@ class _StandaloneEditorShellState extends State<StandaloneEditorShell> {
                   children: <Widget>[
                     const IgnorePointer(child: BlinkBrandMark(size: 20)),
                     const SizedBox(width: 8),
-                    Flexible(
-                      child: Tooltip(
-                        message: tooltipPath,
-                        waitDuration: const Duration(milliseconds: 400),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Flexible(
-                              child: IgnorePointer(
-                                child: Text(
-                                  controller.displayFileName,
-                                  key: const Key('standalone_title_filename'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: BlinkTypography.controlLabel(tokens)
-                                      .copyWith(fontWeight: FontWeight.w600),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Tooltip(
+                          message: tooltipPath,
+                          waitDuration: const Duration(milliseconds: 400),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Flexible(
+                                child: IgnorePointer(
+                                  child: Text(
+                                    controller.displayFileName,
+                                    key: const Key('standalone_title_filename'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: BlinkTypography.controlLabel(tokens)
+                                        .copyWith(fontWeight: FontWeight.w600),
+                                  ),
                                 ),
                               ),
-                            ),
-                            if (controller.isDirty) ...<Widget>[
-                              const SizedBox(width: 6),
-                              IgnorePointer(
-                                child: Text(
-                                  '●',
-                                  key: const Key('standalone_dirty_dot'),
-                                  style: BlinkTypography.metaLabel(
-                                    tokens,
-                                    color: tokens.statusWarn,
-                                  ).copyWith(fontSize: 10),
+                              if (controller.isDirty) ...<Widget>[
+                                const SizedBox(width: 6),
+                                IgnorePointer(
+                                  child: Text(
+                                    '●',
+                                    key: const Key('standalone_dirty_dot'),
+                                    style: BlinkTypography.metaLabel(
+                                      tokens,
+                                      color: tokens.statusWarn,
+                                    ).copyWith(fontSize: 10),
+                                  ),
                                 ),
-                              ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
                       ),
                     ),
-                    const Expanded(child: IgnorePointer(child: SizedBox())),
+                    const SizedBox(width: 8),
                     if (hasDocument)
                       Tooltip(
                         message: '保存 (Ctrl+S)',

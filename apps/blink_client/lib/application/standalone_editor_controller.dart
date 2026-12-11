@@ -125,6 +125,7 @@ class StandaloneEditorController extends ChangeNotifier {
   bool _isExiting = false;
   bool _disposed = false;
   bool _promptInFlight = false;
+  bool _fileDialogInFlight = false;
   String? _bannerMessage;
   bool _bannerIsError = false;
   Timer? _bannerTimer;
@@ -176,7 +177,7 @@ class StandaloneEditorController extends ChangeNotifier {
   }
 
   String get currentDocumentId =>
-      'standalone:${identityHashCode(this)}:$_documentVersion:${_filePath ?? 'untitled'}';
+      'standalone:${identityHashCode(this)}:$_documentVersion';
 
   String get currentContent => editorCoreController.isAttached
       ? editorCoreController.currentMarkdown
@@ -293,7 +294,7 @@ class StandaloneEditorController extends ChangeNotifier {
     if (trimmed.isEmpty) {
       return false;
     }
-    final resolvedPath = File(trimmed).absolute.path;
+    final resolvedPath = _normalizeAbsolutePath(trimmed);
     final gen = ++_openGeneration;
 
     final entityType = FileSystemEntity.typeSync(
@@ -312,6 +313,14 @@ class StandaloneEditorController extends ChangeNotifier {
       _applyErrorState(
         path: resolvedPath,
         message: '所选路径是一个文件夹，无法作为 Markdown 文件打开。',
+        generation: gen,
+      );
+      return false;
+    }
+    if (entityType != FileSystemEntityType.file) {
+      _applyErrorState(
+        path: resolvedPath,
+        message: '所选路径不是普通文本文件，无法作为 Markdown 文件打开。',
         generation: gen,
       );
       return false;
@@ -404,12 +413,21 @@ class StandaloneEditorController extends ChangeNotifier {
 
   /// Prompts the user to pick a file via [BlinkFilePicker] and opens it.
   Future<bool> pickAndOpenFile() async {
+    if (_isExiting || _promptInFlight || _fileDialogInFlight) {
+      return false;
+    }
     if (!await _confirmProceedWhenDirty(
       StandaloneUnsavedPromptKind.openAnotherFile,
     )) {
       return false;
     }
-    final picked = await filePicker.pickFileToOpen(title: '打开 Markdown 文件');
+    _fileDialogInFlight = true;
+    final String? picked;
+    try {
+      picked = await filePicker.pickFileToOpen(title: '打开 Markdown 文件');
+    } finally {
+      _fileDialogInFlight = false;
+    }
     if (picked == null || picked.trim().isEmpty || _disposed) {
       return false;
     }
@@ -468,20 +486,28 @@ class StandaloneEditorController extends ChangeNotifier {
   /// Prompts for a target path via [BlinkFilePicker] and atomically saves the
   /// current document there (`Ctrl+Shift+S` / `Save As…`).
   Future<bool> saveAs() async {
-    if (_documentState != StandaloneDocumentState.ready) {
+    if (_documentState != StandaloneDocumentState.ready ||
+        _isExiting ||
+        _fileDialogInFlight) {
       return false;
     }
     final suggested = _filePath != null
         ? pathBasename(_filePath!)
         : 'untitled.md';
-    final picked = await filePicker.pickFileToSave(
-      title: '另存为',
-      suggestedFileName: suggested,
-    );
+    _fileDialogInFlight = true;
+    final String? picked;
+    try {
+      picked = await filePicker.pickFileToSave(
+        title: '另存为',
+        suggestedFileName: suggested,
+      );
+    } finally {
+      _fileDialogInFlight = false;
+    }
     if (picked == null || picked.trim().isEmpty || _disposed) {
       return false;
     }
-    final targetPath = File(picked.trim()).absolute.path;
+    final targetPath = _normalizeAbsolutePath(picked.trim());
     final content = currentContent;
     try {
       final targetFile = File(targetPath);
@@ -716,6 +742,9 @@ class StandaloneEditorController extends ChangeNotifier {
     if (_isExiting) {
       return const StandaloneQuitDecision.leaving();
     }
+    if (_promptInFlight || _fileDialogInFlight) {
+      return const StandaloneQuitDecision.refused(reason: 'unsaved_changes');
+    }
     if (_isDirty) {
       if (autoSave && _filePath != null) {
         final flushed = await save(showFeedback: false);
@@ -766,6 +795,9 @@ class StandaloneEditorController extends ChangeNotifier {
   Future<bool> _confirmProceedWhenDirty(
     StandaloneUnsavedPromptKind kind,
   ) async {
+    if (_isExiting || _promptInFlight || _fileDialogInFlight) {
+      return false;
+    }
     if (!_isDirty) {
       return true;
     }
@@ -862,6 +894,7 @@ class StandaloneEditorController extends ChangeNotifier {
         saved: saved,
         contentSha256: _baseSha256,
         mtimeMs: _mtimeMs,
+        feedbackAlreadyShown: saved,
       );
     }
 
@@ -977,16 +1010,14 @@ class StandaloneEditorController extends ChangeNotifier {
     }
     try {
       final file = File(path);
-      final latestExternal = file.existsSync()
-          ? _stripLeadingBom(
-              utf8.decode(file.readAsBytesSync(), allowMalformed: true),
-            )
-          : externalDiskText;
+      final rawExternalBytes = file.existsSync()
+          ? file.readAsBytesSync()
+          : Uint8List.fromList(utf8.encode(externalDiskText));
 
-      // Save external version to a deduplicated sibling conflict copy first
-      // so zero external edits are ever lost.
+      // Save exact external bytes to a deduplicated sibling conflict copy first
+      // so zero external edits (including non-UTF-8 bytes) are ever lost.
       final conflictFile = _buildSiblingConflictFile(file);
-      writeStringAtomicallySync(conflictFile, latestExternal);
+      writeBytesAtomicallySync(conflictFile, rawExternalBytes);
 
       // Atomically write local edits back to the original file.
       final encoded = Uint8List.fromList(utf8.encode(localContent));
@@ -1072,6 +1103,18 @@ class StandaloneEditorController extends ChangeNotifier {
     return false;
   }
 
+  static String _normalizeAbsolutePath(String rawPath) {
+    final abs = File(rawPath).absolute.path;
+    try {
+      return Uri.file(
+        abs,
+        windows: Platform.isWindows,
+      ).normalizePath().toFilePath(windows: Platform.isWindows);
+    } catch (_) {
+      return abs;
+    }
+  }
+
   static String _stripLeadingBom(String input) {
     if (input.isNotEmpty && input.codeUnitAt(0) == 0xFEFF) {
       return input.substring(1);
@@ -1121,10 +1164,14 @@ class _StandaloneMarkdownDocumentAdapter extends MarkdownDocumentAdapter {
   Listenable get stateListenable => controller;
 
   @override
-  bool get autoSaveEnabled => controller.autoSave;
+  bool get autoSaveEnabled =>
+      controller.autoSave && controller.filePath != null;
 
   @override
   bool get draftsEnabled => false;
+
+  @override
+  bool get hasPendingMetadataChanges => controller.filePath == null;
 
   @override
   Stream<bool> get externalChangeSignals =>

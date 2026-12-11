@@ -35,6 +35,7 @@ class MarkdownDocumentSaveResult {
     this.externalConflictDiskText,
     this.externalConflictDiskSha256,
     this.handledWithConflictCopy = false,
+    this.feedbackAlreadyShown = false,
   });
 
   final bool saved;
@@ -43,6 +44,7 @@ class MarkdownDocumentSaveResult {
   final String? externalConflictDiskText;
   final String? externalConflictDiskSha256;
   final bool handledWithConflictCopy;
+  final bool feedbackAlreadyShown;
 }
 
 /// Classification returned by [MarkdownDocumentAdapter.checkExternalModification].
