@@ -2008,22 +2008,26 @@ def snapshot_identity_file_associations(identity: str) -> dict[str, Any]:
 def snapshot_extension_defaults(
     extensions: tuple[str, ...] = STANDALONE_MARKDOWN_EXTENSIONS,
 ) -> dict[str, dict[str, Any]]:
-    """Hash HKCU\\Software\\Classes\\<ext> default values & key existence to prove zero hijacking."""
+    """Hash HKCU\\Software\\Classes\\<ext> semantic state (default & values) to prove zero hijacking.
+
+    An absent key and an existing completely bare key (0 values, no default) normalize to the same
+    empty value map `{}` so uninstall `DeleteBareKey` pruning a pre-existing empty key does not fail
+    `snapshot_match`, while any default value or named-value mutation strictly produces a diff.
+    """
     result: dict[str, dict[str, Any]] = {}
     for ext in extensions:
         ext_snap = _snapshot_reg_key(rf"Software\Classes\{ext}")
         owp_snap = _snapshot_reg_key(rf"Software\Classes\{ext}\OpenWithProgids")
-        has_default = "" in ext_snap["values"]
-        default_val = ext_snap["values"][""] if has_default else None
+        ext_values = ext_snap["values"] if ext_snap["exists"] else {}
+        owp_values = owp_snap["values"] if owp_snap["exists"] else {}
+        has_default = "" in ext_values
+        default_val = ext_values[""] if has_default else None
         result[ext] = {
-            "keyExists": bool(ext_snap["exists"]),
             "defaultSet": has_default,
             "defaultSha256": _sha256_str(default_val) if default_val is not None else None,
-            "openWithProgidsKeyExists": bool(owp_snap["exists"]),
-            "openWithProgidsSha256": (
-                _sha256_str(json.dumps(owp_snap["values"], sort_keys=True, ensure_ascii=False))
-                if owp_snap["exists"]
-                else None
+            "valuesSha256": _sha256_str(json.dumps(ext_values, sort_keys=True, ensure_ascii=False)),
+            "openWithProgidsSha256": _sha256_str(
+                json.dumps(owp_values, sort_keys=True, ensure_ascii=False)
             ),
         }
     return result
@@ -2616,6 +2620,33 @@ def _unlink_with_retry(path: Path, *, timeout_s: float = 5.0) -> None:
             time.sleep(0.1)
 
 
+def _validate_standalone_quit_ack(
+    runtime_dir: Path,
+    *,
+    expected_id: str,
+    expected_pid: int,
+) -> dict[str, Any]:
+    """Require `quit-ack-<pid>.json` to exist with matching `id`, `pid`, and `status == 'leaving'`."""
+    ack_path = runtime_dir / f"quit-ack-{expected_pid}.json"
+    if not ack_path.is_file():
+        raise PackageError(f"Expected standalone quit-ack marker not found: {ack_path.name}")
+    try:
+        ack_payload = json.loads(ack_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PackageError(f"Unreadable standalone quit-ack marker {ack_path.name}: {exc}") from exc
+    if not isinstance(ack_payload, dict):
+        raise PackageError("Standalone quit-ack marker is not a JSON object")
+    if ack_payload.get("id") != expected_id or ack_payload.get("pid") != expected_pid:
+        raise PackageError(
+            f"Standalone quit-ack marker id/pid mismatch: expected ({expected_id!r}, {expected_pid}), "
+            f"got ({ack_payload.get('id')!r}, {ack_payload.get('pid')!r})"
+        )
+    ack_status = ack_payload.get("status")
+    if ack_status != "leaving":
+        raise PackageError(f"Expected standalone quit-ack status='leaving', got {ack_status!r}")
+    return ack_payload
+
+
 def _withdraw_standalone_quit_request(quit_req_path: Path, expected_id: str) -> None:
     """Remove quit-request.json only if its `id` still matches `expected_id`."""
     try:
@@ -2755,17 +2786,10 @@ def _run_rehearsal_standalone_smoke(
     if ready_marker.exists():
         raise PackageError(f"Standalone editor did not remove ready marker {ready_marker.name} on exit")
 
-    ack_status: str | None = None
-    ack_path = runtime_dir / f"quit-ack-{proc.pid}.json"
-    if ack_path.is_file():
-        ack_payload = json.loads(ack_path.read_text(encoding="utf-8"))
-        if not isinstance(ack_payload, dict):
-            raise PackageError("Standalone quit-ack marker is not a JSON object")
-        if ack_payload.get("id") != quit_id or ack_payload.get("pid") != proc.pid:
-            raise PackageError("Standalone quit-ack marker id/pid mismatch")
-        ack_status = str(ack_payload.get("status", ""))
-        if ack_status != "leaving":
-            raise PackageError(f"Expected standalone quit-ack status='leaving', got {ack_status!r}")
+    ack_payload = _validate_standalone_quit_ack(
+        runtime_dir, expected_id=quit_id, expected_pid=proc.pid
+    )
+    ack_status = str(ack_payload["status"])
 
     if is_instance_running(identity):
         raise PackageError(f"Main mutex {identity}-instance unexpectedly held after standalone exit")

@@ -1936,6 +1936,63 @@ class FileAssociationAndStandaloneTests(unittest.TestCase):
             self.assertIsNotNone(reg2.key_info(r"Software\blink"))
             package.verify_file_associations_installed("blink-dev", Path("mock_programs") / "blink-dev")
 
+    def test_snapshot_extension_defaults_normalizes_preexisting_bare_keys_but_catches_value_changes(self) -> None:
+        reg = FakeHkcuRegistry()
+        # Simulate a Windows host where .md and .md\OpenWithProgids pre-exist as completely bare empty keys.
+        reg.create_key(r"Software\Classes\.md\OpenWithProgids")
+
+        with mock.patch.object(package, "_snapshot_reg_key", side_effect=reg.snapshot_reg_key):
+            before = package.snapshot_extension_defaults()
+            self.assertFalse(before[".md"]["defaultSet"])
+            self.assertIsNone(before[".md"]["defaultSha256"])
+
+            # Install test identity then uninstall via DeleteBareKey logic (pruning the pre-existing empty keys).
+            test_assoc = package.file_association_spec_for_identity("blink-dev-test")
+            reg.apply_entries(test_assoc.expected_registry_entries(Path("mock_tmp") / "install"))
+            package.cleanup_test_file_associations("blink-dev-test", reg_ops=reg, notify_shell=False)
+            self.assertIsNone(reg.key_info(r"Software\Classes\.md"))
+
+            after_pruned = package.snapshot_extension_defaults()
+            self.assertEqual(package.diff_snapshots(before, after_pruned), {})
+
+            # Any non-empty mutation (explicit empty default "", named value, or OpenWithProgids entry) MUST diff.
+            reg.set_value(r"Software\Classes\.md", "", "")
+            self.assertIn(".md", package.diff_snapshots(before, package.snapshot_extension_defaults()))
+
+            reg.delete_value(r"Software\Classes\.md", "")
+            reg.set_value(r"Software\Classes\.md", "Content Type", "text/markdown")
+            self.assertIn(".md", package.diff_snapshots(before, package.snapshot_extension_defaults()))
+
+            reg.delete_value(r"Software\Classes\.md", "Content Type")
+            reg.set_value(r"Software\Classes\.md\OpenWithProgids", "Leaked.ProgId", "")
+            self.assertIn(".md", package.diff_snapshots(before, package.snapshot_extension_defaults()))
+
+    def test_standalone_quit_ack_validation_requires_leaving_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp) / "standalone" / "runtime"
+            runtime_dir.mkdir(parents=True)
+
+            # Missing quit-ack file must fail strictly.
+            with self.assertRaisesRegex(package.PackageError, "not found"):
+                package._validate_standalone_quit_ack(runtime_dir, expected_id="req-1", expected_pid=4242)
+
+            ack_path = runtime_dir / "quit-ack-4242.json"
+
+            # Refused status must fail.
+            package.atomic_write_json(ack_path, {"id": "req-1", "pid": 4242, "status": "refused"})
+            with self.assertRaisesRegex(package.PackageError, "leaving"):
+                package._validate_standalone_quit_ack(runtime_dir, expected_id="req-1", expected_pid=4242)
+
+            # Mismatched id or pid must fail.
+            package.atomic_write_json(ack_path, {"id": "other-req", "pid": 4242, "status": "leaving"})
+            with self.assertRaisesRegex(package.PackageError, "mismatch"):
+                package._validate_standalone_quit_ack(runtime_dir, expected_id="req-1", expected_pid=4242)
+
+            # Matching leaving ack succeeds.
+            package.atomic_write_json(ack_path, {"id": "req-1", "pid": 4242, "status": "leaving"})
+            parsed = package._validate_standalone_quit_ack(runtime_dir, expected_id="req-1", expected_pid=4242)
+            self.assertEqual(parsed["status"], "leaving")
+
 
 if __name__ == "__main__":
     unittest.main()
