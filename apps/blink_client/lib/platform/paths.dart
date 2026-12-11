@@ -611,6 +611,54 @@ class BlinkPaths {
     _joinPath(_appLocalStateBaseDir.path, 'share_inbox', _effectiveSep),
   );
 
+  /// Standalone Markdown editor root directory (`<appRoot>/standalone`).
+  ///
+  /// Strictly isolated from full BLINK workspace settings, vault directories,
+  /// single-instance locks, and lifecycle receipts (`#112`).
+  Directory get standaloneDir => Directory(
+    _joinPath(_appLocalStateBaseDir.path, 'standalone', _effectiveSep),
+  );
+
+  /// Standalone-local editor preferences (`<appRoot>/standalone/settings.json`).
+  File get standaloneSettingsFile =>
+      File(_joinPath(standaloneDir.path, 'settings.json', _effectiveSep));
+
+  /// Standalone window geometry persistence (`<appRoot>/standalone/window.json`).
+  File get standaloneWindowFile =>
+      File(_joinPath(standaloneDir.path, 'window.json', _effectiveSep));
+
+  /// Standalone runtime coordination directory (`<appRoot>/standalone/runtime`).
+  Directory get standaloneRuntimeDir =>
+      Directory(_joinPath(standaloneDir.path, 'runtime', _effectiveSep));
+
+  /// Active standalone process marker directory
+  /// (`<appRoot>/standalone/runtime/instances`).
+  Directory get standaloneInstancesDir => Directory(
+    _joinPath(standaloneRuntimeDir.path, 'instances', _effectiveSep),
+  );
+
+  /// Graceful quit handshake request file
+  /// (`<appRoot>/standalone/runtime/quit-request.json`).
+  File get standaloneQuitRequestFile => File(
+    _joinPath(standaloneRuntimeDir.path, 'quit-request.json', _effectiveSep),
+  );
+
+  /// Ready/dirty marker file for standalone process [processId]
+  /// (`<appRoot>/standalone/runtime/instances/<pid>.json`).
+  File standaloneInstanceFile(int processId) => File(
+    _joinPath(standaloneInstancesDir.path, '$processId.json', _effectiveSep),
+  );
+
+  /// Graceful quit acknowledgement file for standalone process [processId]
+  /// (`<appRoot>/standalone/runtime/quit-ack-<pid>.json`).
+  File standaloneQuitAckFile(int processId) => File(
+    _joinPath(
+      standaloneRuntimeDir.path,
+      'quit-ack-$processId.json',
+      _effectiveSep,
+    ),
+  );
+
   static Directory _resolveSourceSandboxBase({
     required String sep,
     required String? fallbackTempPath,
