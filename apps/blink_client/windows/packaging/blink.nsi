@@ -106,31 +106,37 @@ VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "Copyright (c) 2026 C
 ; installs, then the folders it made when they are empty.
 !include "${BLINK_FILES_NSH}"
 
-; Deletes HKCU\${KEY} only when it is completely bare (default value unset,
-; zero named values, zero subkeys). Used on uninstall so cleaning up our
-; OpenWithProgids entry leaves no empty orphan keys while never touching any
-; other application's entries or a user's existing default value.
+; Deletes HKCU\${KEY} strictly when it is completely bare (cSubKeys == 0 and
+; cValues == 0, including any default value of any registry type). Uses
+; RegOpenKeyExW + RegQueryInfoKeyW (exact parity with Python winreg.QueryInfoKey)
+; so cleaning up our OpenWithProgids entry leaves no empty orphan keys while
+; never touching any other application's entries or a user's default value.
 !macro DeleteBareKey KEY
+  Push $R5
+  Push $R6
   Push $R7
   Push $R8
-  Push $R9
-  ClearErrors
-  ReadRegStr $R7 HKCU "${KEY}" ""
-  ${If} ${Errors}
-    ClearErrors
-    EnumRegValue $R8 HKCU "${KEY}" 0
-    ${If} $R8 == ""
-      ClearErrors
-      EnumRegKey $R9 HKCU "${KEY}" 0
-      ${If} $R9 == ""
-        DeleteRegKey /ifempty HKCU "${KEY}"
-      ${EndIf}
+  StrCpy $R5 1
+  StrCpy $R6 0
+  StrCpy $R7 1
+  StrCpy $R8 1
+  ; HKEY_CURRENT_USER = 0x80000001, KEY_QUERY_VALUE = 0x0001
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${KEY}", i 0, i 0x0001, *p .R6) i.R5'
+  ${If} $R5 = 0
+    StrCpy $R5 1
+    System::Call 'advapi32::RegQueryInfoKeyW(p R6, p 0, p 0, p 0, *i .R7, p 0, p 0, *i .R8, p 0, p 0, p 0, p 0) i.R5'
+    System::Call 'advapi32::RegCloseKey(p R6)'
+    ${If} $R5 = 0
+    ${AndIf} $R7 = 0
+    ${AndIf} $R8 = 0
+      DeleteRegKey /ifempty HKCU "${KEY}"
     ${EndIf}
   ${EndIf}
   ClearErrors
-  Pop $R9
   Pop $R8
   Pop $R7
+  Pop $R6
+  Pop $R5
 !macroend
 
 ; Registers one Markdown extension under HKCU Open With + Capabilities without
@@ -495,7 +501,7 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\Applications\${BLINK_EXE}"
     DeleteRegValue HKCU "Software\RegisteredApplications" "${BLINK_REGISTERED_APP_NAME}"
     DeleteRegKey HKCU "${BLINK_CAPABILITIES_ROOT}"
-    DeleteRegKey /ifempty HKCU "Software\blink"
+    !insertmacro DeleteBareKey "Software\blink"
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
     DeleteRegKey HKCU "${BLINK_UNINSTALL_KEY}"
     Delete "$INSTDIR\Uninstall.exe"

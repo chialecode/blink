@@ -1740,22 +1740,33 @@ class FileAssociationAndStandaloneTests(unittest.TestCase):
             'DeleteRegValue HKCU "Software\\Classes\\${EXT}\\OpenWithProgids" "${BLINK_PROG_ID}"',
             '!insertmacro DeleteBareKey "Software\\Classes\\${EXT}\\OpenWithProgids"',
             '!insertmacro DeleteBareKey "Software\\Classes\\${EXT}"',
-            'DeleteRegKey /ifempty HKCU "Software\\blink"',
+            '!insertmacro DeleteBareKey "Software\\blink"',
         ):
             self.assertIn(needle, text)
 
-        # DeleteBareKey must check default value unset + 0 named values + 0 subkeys before DeleteRegKey.
+        # DeleteBareKey must query exact (cSubKeys, cValues) via RegOpenKeyExW + RegQueryInfoKeyW,
+        # close the key handle first, and delete strictly when cSubKeys == 0 and cValues == 0.
         bare_macro = text[text.index("!macro DeleteBareKey KEY") : text.index("!macroend", text.index("!macro DeleteBareKey KEY"))]
-        self.assertIn('ReadRegStr $R7 HKCU "${KEY}" ""', bare_macro)
-        self.assertIn("${If} ${Errors}", bare_macro)
-        self.assertIn('EnumRegValue $R8 HKCU "${KEY}" 0', bare_macro)
-        self.assertIn('EnumRegKey $R9 HKCU "${KEY}" 0', bare_macro)
+        self.assertIn('advapi32::RegOpenKeyExW(p 0x80000001, w "${KEY}", i 0, i 0x0001, *p .R6) i.R5', bare_macro)
+        self.assertIn(
+            "advapi32::RegQueryInfoKeyW(p R6, p 0, p 0, p 0, *i .R7, p 0, p 0, *i .R8, p 0, p 0, p 0, p 0) i.R5",
+            bare_macro,
+        )
+        self.assertIn("advapi32::RegCloseKey(p R6)", bare_macro)
+        self.assertIn("${If} $R5 = 0", bare_macro)
+        self.assertIn("${AndIf} $R7 = 0", bare_macro)
+        self.assertIn("${AndIf} $R8 = 0", bare_macro)
         self.assertIn('DeleteRegKey /ifempty HKCU "${KEY}"', bare_macro)
+        self.assertLess(
+            bare_macro.index("advapi32::RegCloseKey(p R6)"),
+            bare_macro.index('DeleteRegKey /ifempty HKCU "${KEY}"'),
+            "RegCloseKey must close the handle before DeleteRegKey",
+        )
 
-        # No raw DeleteRegKey directly on .md, .markdown, OpenWithProgids, or RegisteredApplications.
+        # No raw DeleteRegKey directly on .md, .markdown, OpenWithProgids, RegisteredApplications, or Software\blink.
         self.assertNotRegex(
             text,
-            r'(?im)^\s*DeleteRegKey\b.*(?:\\\.(?:md|markdown)|OpenWithProgids|RegisteredApplications)',
+            r'(?im)^\s*DeleteRegKey\b.*(?:\\\.(?:md|markdown)|OpenWithProgids|RegisteredApplications|"Software\\blink")',
         )
 
         # All install-time file association writes & SHChangeNotify must come AFTER WriteUninstaller.
@@ -1782,7 +1793,7 @@ class FileAssociationAndStandaloneTests(unittest.TestCase):
             'DeleteRegKey HKCU "Software\\Classes\\Applications\\${BLINK_EXE}"',
             'DeleteRegValue HKCU "Software\\RegisteredApplications" "${BLINK_REGISTERED_APP_NAME}"',
             'DeleteRegKey HKCU "${BLINK_CAPABILITIES_ROOT}"',
-            'DeleteRegKey /ifempty HKCU "Software\\blink"',
+            '!insertmacro DeleteBareKey "Software\\blink"',
             sh_notify,
         ):
             self.assertIn(marker, uninst_sec)
