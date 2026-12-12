@@ -1,6 +1,6 @@
 # BLINK 界面规范
 
-本页定义 `Windows + Android + Linux + macOS + iOS` 五端自适应布局（桌面端沉浸式无系统标题栏飞书式三栏资源管理器、多标签页工作台与精简移动端）、中文阅读与笔记视觉排版令牌、**所见即所得 + 源代码双模式 Markdown 编辑器（含五条 CJK IME 组合态保护铁律）**、**双表面高表现力 HTML（Surface 1 原生组件树 + Surface 2 离线沙盒整页）**，以及核心视图和同步/AI 状态的交互契约。功能范围见[需求](requirements.md#scope)，产品交互决定见 [DEC-033](decisions.md#dec-033)、[DEC-034](decisions.md#dec-034)、[DEC-035](decisions.md#dec-035)、[DEC-037](decisions.md#dec-037) 与 [DEC-040](decisions.md#dec-040)，客户端分层与状态管理见[系统架构](design/architecture.md#topology)，内容模型与底层格式契约见[数据与同步设计](design/data-and-sync.md#bfm)。
+本页定义 `Windows + Android + Linux + macOS + iOS` 五端自适应布局（桌面端沉浸式无系统标题栏飞书式三栏资源管理器、多标签页工作台、独立 Markdown 编辑器窗口与精简移动端）、中文阅读与笔记视觉排版令牌、**所见即所得 + 源代码双模式 Markdown 编辑器（含五条 CJK IME 组合态保护铁律）**、**双表面高表现力 HTML（Surface 1 原生组件树 + Surface 2 离线沙盒整页）**，以及核心视图和同步/AI 状态的交互契约。功能范围见[需求](requirements.md#scope)，产品交互决定见 [DEC-033](decisions.md#dec-033)、[DEC-034](decisions.md#dec-034)、[DEC-035](decisions.md#dec-035)、[DEC-037](decisions.md#dec-037)、[DEC-040](decisions.md#dec-040) 与 [DEC-041](decisions.md#dec-041)，客户端分层与状态管理见[系统架构](design/architecture.md#topology)，内容模型与底层格式契约见[数据与同步设计](design/data-and-sync.md#bfm)。
 
 设计总则：
 
@@ -173,6 +173,15 @@
   - 文件模式侧栏底部提供轻量 **`工作区元文档`** 入口（带数量角标），点开即可直接浏览并打开编辑 `AGENTS.md` 等元文档，无需它们挤占“笔记”或“待办”视图。
   - 打开配置了“只读防误改提示条”目录中的文件时，桌面端标签工作台与移动端全屏打开页在顶部渲染柔和琥珀非阻断提示条（支持自定义文案与“本次隐藏”），提醒可能由脚本生成或已归档且仍允许直接编辑。
   - 存在超过单文件同步上限的文件时，同步状态条与 `设置 → 多端同步` 如实列出被跳过的文件名、体积与调整上限入口（`INV-11`），不隐藏跳过状态。
+
+<a id="standalone-editor"></a>
+### 4.5.1 独立 Markdown 编辑器窗口（`--open-markdown`，已实现）
+
+通过 Windows 资源管理器“打开方式”/“默认应用”或命令行 `--open-markdown <文件路径>` 打开磁盘任意 `.md` / `.markdown` 文件时，启动精简的独立编辑器窗口外壳（[DEC-041](decisions.md#dec-041)）：
+
+- **共享编辑器内核、零工作区壳层**：直接复用与主工作区一致的 `BlinkMarkdownEditorCore`（类 Typora 所见即所得与源代码双模式、格式快捷转换、外部改动对比/重载/保留我的版本以及 `SPK-02` 五条 CJK IME 组合态保护铁律），完全剥离左侧图标栏、资源侧栏、多标签栏、数据文件夹切库器、同步状态点、私密锁与系统托盘，不对磁盘任何数据文件夹产生读写。
+- **沉浸式 `44px` 顶栏与 `40px` 底置工具栏**：顶部沿用 `44px` 无系统原生标题栏（[DEC-034](decisions.md#dec-034)），展示通道图标、当前文件名与未保存状态圆点、紧凑菜单（打开文件、保存 / 另存为、在资源管理器中显示、日/纸/夜主题切换等）、空白窗口拖拽与双击最大化/还原热区及右上角最小化/最大化/关闭按钮；底部沿用安静的 `40px` 工具栏（[DEC-035](decisions.md#dec-035)），承载格式快捷按钮、保存状态与**所见即所得 / 源代码**切换（`Ctrl/Cmd + /`）。
+- **关闭未保存保护与空态引导**：窗口关闭前若存在未保存修改，弹出明确确认（`保存` / `不保存` / `取消`），绝不静默丢稿，也不隐藏到托盘（确认后直接退出独立进程）；无文件路径启动时展示简洁的打开文件与 `.md`/`.markdown` 引导界面。
 
 ### 4.6 后续阶段伴读与回顾视图契约（M6～M7）
 

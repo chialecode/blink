@@ -40,6 +40,10 @@
 !define BLINK_EXE "${BLINK_IDENTITY}.exe"
 !define BLINK_MUTEX "${BLINK_IDENTITY}-instance"
 !define BLINK_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${BLINK_APP_ID}"
+!define BLINK_PROG_ID "${BLINK_APP_ID}.markdown"
+!define BLINK_CAPABILITIES_ROOT "Software\blink\${BLINK_IDENTITY}"
+!define BLINK_CAPABILITIES_KEY "${BLINK_CAPABILITIES_ROOT}\Capabilities"
+!define BLINK_REGISTERED_APP_NAME "${BLINK_PRODUCT_NAME}"
 ; 120 x 250 ms = 30 s, the wait scripts/package.py allows for a quit-for-update.
 !define BLINK_QUIT_WAIT_TICKS 120
 
@@ -101,6 +105,55 @@ VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "Copyright (c) 2026 C
 ; BLINK_REMOVE_INSTALLED_FILES: deletes exactly the files this version
 ; installs, then the folders it made when they are empty.
 !include "${BLINK_FILES_NSH}"
+
+; Deletes HKCU\${KEY} strictly when it is completely bare (cSubKeys == 0 and
+; cValues == 0, including any default value of any registry type). Uses
+; RegOpenKeyExW + RegQueryInfoKeyW (exact parity with Python winreg.QueryInfoKey)
+; so cleaning up our OpenWithProgids entry leaves no empty orphan keys while
+; never touching any other application's entries or a user's default value.
+!macro DeleteBareKey KEY
+  Push $R5
+  Push $R6
+  Push $R7
+  Push $R8
+  StrCpy $R5 1
+  StrCpy $R6 0
+  StrCpy $R7 1
+  StrCpy $R8 1
+  ; HKEY_CURRENT_USER = 0x80000001, KEY_QUERY_VALUE = 0x0001
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${KEY}", i 0, i 0x0001, *p .R6) i.R5'
+  ${If} $R5 = 0
+    StrCpy $R5 1
+    System::Call 'advapi32::RegQueryInfoKeyW(p R6, p 0, p 0, p 0, *i .R7, p 0, p 0, *i .R8, p 0, p 0, p 0, p 0) i.R5'
+    System::Call 'advapi32::RegCloseKey(p R6)'
+    ${If} $R5 = 0
+    ${AndIf} $R7 = 0
+    ${AndIf} $R8 = 0
+      DeleteRegKey /ifempty HKCU "${KEY}"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  Pop $R8
+  Pop $R7
+  Pop $R6
+  Pop $R5
+!macroend
+
+; Registers one Markdown extension under HKCU Open With + Capabilities without
+; ever writing the extension's default value (never hijacks the default editor).
+!macro BLINK_REGISTER_MARKDOWN_EXT EXT
+  WriteRegStr HKCU "Software\Classes\${EXT}\OpenWithProgids" "${BLINK_PROG_ID}" ""
+  WriteRegStr HKCU "Software\Classes\Applications\${BLINK_EXE}\SupportedTypes" "${EXT}" ""
+  WriteRegStr HKCU "${BLINK_CAPABILITIES_KEY}\FileAssociations" "${EXT}" "${BLINK_PROG_ID}"
+!macroend
+
+; Removes only this identity's OpenWithProgids value for one Markdown extension,
+; then prunes the parent keys only if completely bare.
+!macro BLINK_UNREGISTER_MARKDOWN_EXT EXT
+  DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "${BLINK_PROG_ID}"
+  !insertmacro DeleteBareKey "Software\Classes\${EXT}\OpenWithProgids"
+  !insertmacro DeleteBareKey "Software\Classes\${EXT}"
+!macroend
 
 Var FirstInstall
 
@@ -374,6 +427,22 @@ Section "Install"
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${BLINK_UNINSTALL_KEY}" "EstimatedSize" "$0"
 
+  ; Per-user Markdown (.md / .markdown) Open With + Default Apps registration
+  ; (DEC-041). Written after WriteUninstaller so exit-8 file write failures leave
+  ; file associations untouched; never sets the extension default value.
+  WriteRegStr HKCU "Software\Classes\${BLINK_PROG_ID}" "" "${BLINK_PRODUCT_NAME} Markdown 文档"
+  WriteRegStr HKCU "Software\Classes\${BLINK_PROG_ID}\DefaultIcon" "" '"$INSTDIR\${BLINK_EXE}",0'
+  WriteRegStr HKCU "Software\Classes\${BLINK_PROG_ID}\shell\open\command" "" '"$INSTDIR\${BLINK_EXE}" --open-markdown "%1"'
+  WriteRegStr HKCU "Software\Classes\Applications\${BLINK_EXE}" "FriendlyAppName" "${BLINK_PRODUCT_NAME}"
+  WriteRegStr HKCU "Software\Classes\Applications\${BLINK_EXE}\DefaultIcon" "" '"$INSTDIR\${BLINK_EXE}",0'
+  WriteRegStr HKCU "Software\Classes\Applications\${BLINK_EXE}\shell\open\command" "" '"$INSTDIR\${BLINK_EXE}" --open-markdown "%1"'
+  WriteRegStr HKCU "${BLINK_CAPABILITIES_KEY}" "ApplicationName" "${BLINK_PRODUCT_NAME}"
+  WriteRegStr HKCU "${BLINK_CAPABILITIES_KEY}" "ApplicationDescription" "${BLINK_PRODUCT_NAME} 独立 Markdown 编辑器"
+  !insertmacro BLINK_REGISTER_MARKDOWN_EXT ".md"
+  !insertmacro BLINK_REGISTER_MARKDOWN_EXT ".markdown"
+  WriteRegStr HKCU "Software\RegisteredApplications" "${BLINK_REGISTERED_APP_NAME}" "${BLINK_CAPABILITIES_KEY}"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+
   ${If} ${Silent}
     ${GetParameters} $0
     ClearErrors
@@ -426,6 +495,14 @@ Section "Uninstall"
     Call un.BlinkDeleteShortcut
     Push "$DESKTOP\${BLINK_PRODUCT_NAME}.lnk"
     Call un.BlinkDeleteShortcut
+    DeleteRegKey HKCU "Software\Classes\${BLINK_PROG_ID}"
+    !insertmacro BLINK_UNREGISTER_MARKDOWN_EXT ".md"
+    !insertmacro BLINK_UNREGISTER_MARKDOWN_EXT ".markdown"
+    DeleteRegKey HKCU "Software\Classes\Applications\${BLINK_EXE}"
+    DeleteRegValue HKCU "Software\RegisteredApplications" "${BLINK_REGISTERED_APP_NAME}"
+    DeleteRegKey HKCU "${BLINK_CAPABILITIES_ROOT}"
+    !insertmacro DeleteBareKey "Software\blink"
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
     DeleteRegKey HKCU "${BLINK_UNINSTALL_KEY}"
     Delete "$INSTDIR\Uninstall.exe"
     ; Only when empty: anything the user put there stays.

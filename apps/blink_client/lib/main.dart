@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_app.dart';
+import 'package:blink_client/app/standalone_editor_app.dart';
+import 'package:blink_client/application/standalone_editor_controller.dart';
 import 'package:blink_client/application/sync_controller.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/android/android_platform.dart';
@@ -30,6 +32,13 @@ const MethodChannel _kDesktopShellChannel = MethodChannel(
 Future<void> main(List<String> args) async {
   final options = parseLaunchOptions(args);
   final buildInfo = BlinkBuildInfo.fromEnvironment();
+
+  // Standalone local-file Markdown editor (`#112`): branch BEFORE single-
+  // instance mutex, control pipe, tray, FileVault, SQLite, sync, or mDNS.
+  if (options.standaloneMarkdownMode) {
+    await _runStandaloneMarkdownEditor(options: options, buildInfo: buildInfo);
+    return;
+  }
 
   SingleInstanceLock? singleInstanceLock;
 
@@ -179,6 +188,30 @@ Future<void> main(List<String> args) async {
   runApp(
     BlinkApp(controller: controller, workspaceController: workspaceController),
   );
+}
+
+Future<void> _runStandaloneMarkdownEditor({
+  required LaunchOptions options,
+  required BlinkBuildInfo buildInfo,
+}) async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  // Resolves pure directory paths without creating <vaultDir> or touching
+  // <Documents>; standalone mode only writes inside <appRoot>/standalone/.
+  final paths = BlinkPaths.resolve(buildInfo);
+  final windowAdapter = NativeDesktopWindowAdapter();
+  final controller = StandaloneEditorController(
+    buildInfo: buildInfo,
+    paths: paths,
+    isQuiet: options.quiet,
+    windowAdapter: windowAdapter,
+    filePicker: createDefaultBlinkFilePicker(quietOverride: options.quiet),
+    shellLauncher: createDefaultOsShellLauncher(quietOverride: options.quiet),
+    exitProcess: exit,
+  );
+  await controller.initialize(initialFilePath: options.standaloneMarkdownPath);
+
+  runApp(StandaloneEditorApp(controller: controller));
 }
 
 void _writeStdoutBestEffort(String? line) {

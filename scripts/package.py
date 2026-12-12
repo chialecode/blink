@@ -50,8 +50,14 @@ NSIS_CACHE_DIR = REPO_ROOT / ".tools" / f"nsis-{NSIS_VERSION}"
 NSIS_DOWNLOAD_TIMEOUT_SECONDS = 120.0
 
 UNINSTALL_REG_ROOT = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+REGISTERED_APPLICATIONS_SUBKEY = r"Software\RegisteredApplications"
+STANDALONE_MARKDOWN_EXTENSIONS: tuple[str, ...] = (".md", ".markdown")
+OPEN_MARKDOWN_FLAG = "--open-markdown"
+TEST_IDENTITIES = frozenset({"blink-test", "blink-dev-test"})
 QUIT_WAIT_TIMEOUT_SECONDS = 30.0
 QUIT_POLL_INTERVAL_SECONDS = 0.25
+STANDALONE_READY_TIMEOUT_SECONDS = 15.0
+STANDALONE_QUIT_TIMEOUT_SECONDS = 10.0
 # While the BLINK Dev window is open the install waits for it to close (or hide
 # to the tray), at most this long, then skips and says so (#20).
 WINDOW_DEFER_TIMEOUT_SECONDS = 600.0
@@ -158,6 +164,104 @@ IDENTITY_SPECS: dict[str, IdentitySpec] = {
         desktop_on_update=True,
     ),
 }
+
+
+@dataclass(frozen=True)
+class FileAssociationSpec:
+    """Expected per-user HKCU Open With + Capabilities registration for one BLINK identity."""
+
+    identity: str
+    prog_id: str
+    prog_id_friendly_name: str
+    exe_name: str
+    friendly_app_name: str
+    capabilities_root_subkey: str
+    capabilities_subkey: str
+    application_description: str
+    registered_app_name: str
+    extensions: tuple[str, ...] = STANDALONE_MARKDOWN_EXTENSIONS
+
+    @property
+    def prog_id_subkey(self) -> str:
+        return rf"Software\Classes\{self.prog_id}"
+
+    @property
+    def prog_id_default_icon_subkey(self) -> str:
+        return rf"{self.prog_id_subkey}\DefaultIcon"
+
+    @property
+    def prog_id_command_subkey(self) -> str:
+        return rf"{self.prog_id_subkey}\shell\open\command"
+
+    @property
+    def app_subkey(self) -> str:
+        return rf"Software\Classes\Applications\{self.exe_name}"
+
+    @property
+    def app_default_icon_subkey(self) -> str:
+        return rf"{self.app_subkey}\DefaultIcon"
+
+    @property
+    def app_command_subkey(self) -> str:
+        return rf"{self.app_subkey}\shell\open\command"
+
+    @property
+    def app_supported_types_subkey(self) -> str:
+        return rf"{self.app_subkey}\SupportedTypes"
+
+    @property
+    def capabilities_file_associations_subkey(self) -> str:
+        return rf"{self.capabilities_subkey}\FileAssociations"
+
+    def open_with_progids_subkey(self, ext: str) -> str:
+        return rf"Software\Classes\{ext}\OpenWithProgids"
+
+    def expected_default_icon(self, install_dir: Path) -> str:
+        return f'"{install_dir / self.exe_name}",0'
+
+    def expected_open_command(self, install_dir: Path) -> str:
+        return f'"{install_dir / self.exe_name}" {OPEN_MARKDOWN_FLAG} "%1"'
+
+    def expected_registry_entries(self, install_dir: Path) -> dict[str, dict[str, str]]:
+        """Return `{hkcu_subkey: {value_name: expected_value}}` written by blink.nsi."""
+        default_icon = self.expected_default_icon(install_dir)
+        open_cmd = self.expected_open_command(install_dir)
+        entries: dict[str, dict[str, str]] = {
+            self.prog_id_subkey: {"": self.prog_id_friendly_name},
+            self.prog_id_default_icon_subkey: {"": default_icon},
+            self.prog_id_command_subkey: {"": open_cmd},
+            self.app_subkey: {"FriendlyAppName": self.friendly_app_name},
+            self.app_default_icon_subkey: {"": default_icon},
+            self.app_command_subkey: {"": open_cmd},
+            self.app_supported_types_subkey: {ext: "" for ext in self.extensions},
+            self.capabilities_subkey: {
+                "ApplicationName": self.friendly_app_name,
+                "ApplicationDescription": self.application_description,
+            },
+            self.capabilities_file_associations_subkey: {ext: self.prog_id for ext in self.extensions},
+            REGISTERED_APPLICATIONS_SUBKEY: {self.registered_app_name: self.capabilities_subkey},
+        }
+        for ext in self.extensions:
+            entries[self.open_with_progids_subkey(ext)] = {self.prog_id: ""}
+        return entries
+
+
+def file_association_spec_for_identity(identity: str) -> FileAssociationSpec:
+    """Return the expected HKCU Markdown file association contract for `identity`."""
+    if identity not in IDENTITY_SPECS:
+        raise PackageError(f"Unknown BLINK identity: {identity!r}")
+    spec = IDENTITY_SPECS[identity]
+    return FileAssociationSpec(
+        identity=spec.identity,
+        prog_id=f"{spec.app_id}.markdown",
+        prog_id_friendly_name=f"{spec.product_name} Markdown 文档",
+        exe_name=spec.exe_name,
+        friendly_app_name=spec.product_name,
+        capabilities_root_subkey=rf"Software\blink\{spec.identity}",
+        capabilities_subkey=rf"Software\blink\{spec.identity}\Capabilities",
+        application_description=f"{spec.product_name} 独立 Markdown 编辑器",
+        registered_app_name=spec.product_name,
+    )
 
 
 @dataclass(frozen=True)
@@ -1708,15 +1812,17 @@ def run_dev_auto_install(
     receipt["installLocation"] = str(install_dir)
     installed_exe = install_dir / "blink-dev.exe"
 
-    # Step 2: an open window means the user is working in BLINK Dev: wait for it to close or hide
-    # to the tray (bounded), then ask the tray instance to save and quit (max 30 s, never force-killed).
+    # Step 2: an open window (main workspace or standalone Markdown editor) means the user is
+    # working in BLINK Dev: wait for it to close or hide to the tray (bounded), then ask any
+    # running tray instance to save and quit (max 30 s, never force-killed).
     still_running = deps.is_running("blink-dev")
     receipt["wasRunning"] = still_running
-    if still_running and deps.is_window_open(installed_exe):
+    any_process_running = still_running or deps.is_exe_running(installed_exe)
+    if any_process_running and deps.is_window_open(installed_exe):
         receipt["windowOpen"] = True
         receipt["deferred"] = True
         defer_start = deps.clock.monotonic()
-        while still_running and deps.is_window_open(installed_exe):
+        while any_process_running and deps.is_window_open(installed_exe):
             waited = deps.clock.monotonic() - defer_start
             if waited >= defer_timeout_s:
                 receipt["deferMs"] = elapsed_ms(defer_start)
@@ -1730,6 +1836,7 @@ def run_dev_auto_install(
                 )
             deps.clock.sleep(min(defer_poll_interval_s, defer_timeout_s - waited))
             still_running = deps.is_running("blink-dev")
+            any_process_running = still_running or deps.is_exe_running(installed_exe)
         receipt["deferMs"] = elapsed_ms(defer_start)
 
     quit_start = deps.clock.monotonic()
@@ -1836,6 +1943,8 @@ def run_dev_auto_install(
 
 
 def _snapshot_reg_key(subkey: str) -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"exists": False, "values": {}}
     import winreg
 
     try:
@@ -1852,6 +1961,334 @@ def _snapshot_reg_key(subkey: str) -> dict[str, Any]:
             return {"exists": True, "values": dict(sorted(values.items()))}
     except FileNotFoundError:
         return {"exists": False, "values": {}}
+
+
+def _sha256_str(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _snapshot_reg_key_hashed(subkey: str) -> dict[str, Any]:
+    """Snapshot an HKCU key with SHA-256 hashed value data so raw host paths never enter artifacts."""
+    raw = _snapshot_reg_key(subkey)
+    hashed_values = {name: _sha256_str(val) for name, val in raw["values"].items()}
+    return {"exists": bool(raw["exists"]), "valueHashes": hashed_values}
+
+
+def _snapshot_reg_value_hashed(subkey: str, value_name: str) -> dict[str, Any]:
+    """Snapshot one named HKCU value with its SHA-256 hash (ignoring unrelated sibling values)."""
+    raw = _snapshot_reg_key(subkey)
+    if value_name in raw["values"]:
+        return {"exists": True, "sha256": _sha256_str(raw["values"][value_name])}
+    return {"exists": False, "sha256": None}
+
+
+def snapshot_identity_file_associations(identity: str) -> dict[str, Any]:
+    """Capture hashed HKCU Open With + Capabilities state for one BLINK identity."""
+    assoc = file_association_spec_for_identity(identity)
+    return {
+        "progId": _snapshot_reg_key_hashed(assoc.prog_id_subkey),
+        "progIdDefaultIcon": _snapshot_reg_key_hashed(assoc.prog_id_default_icon_subkey),
+        "progIdCommand": _snapshot_reg_key_hashed(assoc.prog_id_command_subkey),
+        "application": _snapshot_reg_key_hashed(assoc.app_subkey),
+        "applicationDefaultIcon": _snapshot_reg_key_hashed(assoc.app_default_icon_subkey),
+        "applicationCommand": _snapshot_reg_key_hashed(assoc.app_command_subkey),
+        "applicationSupportedTypes": _snapshot_reg_key_hashed(assoc.app_supported_types_subkey),
+        "capabilities": _snapshot_reg_key_hashed(assoc.capabilities_subkey),
+        "capabilitiesFileAssociations": _snapshot_reg_key_hashed(assoc.capabilities_file_associations_subkey),
+        "registeredApplication": _snapshot_reg_value_hashed(
+            REGISTERED_APPLICATIONS_SUBKEY, assoc.registered_app_name
+        ),
+        "openWithProgids": {
+            ext: _snapshot_reg_value_hashed(assoc.open_with_progids_subkey(ext), assoc.prog_id)
+            for ext in assoc.extensions
+        },
+    }
+
+
+def snapshot_extension_defaults(
+    extensions: tuple[str, ...] = STANDALONE_MARKDOWN_EXTENSIONS,
+) -> dict[str, dict[str, Any]]:
+    """Hash HKCU\\Software\\Classes\\<ext> semantic state (default & values) to prove zero hijacking.
+
+    An absent key and an existing completely bare key (0 values, no default) normalize to the same
+    empty value map `{}` so uninstall `DeleteBareKey` pruning a pre-existing empty key does not fail
+    `snapshot_match`, while any default value or named-value mutation strictly produces a diff.
+    """
+    result: dict[str, dict[str, Any]] = {}
+    for ext in extensions:
+        ext_snap = _snapshot_reg_key(rf"Software\Classes\{ext}")
+        owp_snap = _snapshot_reg_key(rf"Software\Classes\{ext}\OpenWithProgids")
+        ext_values = ext_snap["values"] if ext_snap["exists"] else {}
+        owp_values = owp_snap["values"] if owp_snap["exists"] else {}
+        has_default = "" in ext_values
+        default_val = ext_values[""] if has_default else None
+        result[ext] = {
+            "defaultSet": has_default,
+            "defaultSha256": _sha256_str(default_val) if default_val is not None else None,
+            "valuesSha256": _sha256_str(json.dumps(ext_values, sort_keys=True, ensure_ascii=False)),
+            "openWithProgidsSha256": _sha256_str(
+                json.dumps(owp_values, sort_keys=True, ensure_ascii=False)
+            ),
+        }
+    return result
+
+
+def parse_explorer_open_command(command_template: str, file_path: Path) -> list[str]:
+    """Parse a Windows HKCU shell\\open\\command string like Explorer and substitute %1/%L."""
+    raw = command_template.strip()
+    if not raw:
+        raise PackageError("Empty shell\\open\\command template")
+    tokens: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    for ch in raw:
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch.isspace() and not in_quotes:
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(ch)
+    if in_quotes:
+        raise PackageError("Unclosed quote in registered shell\\open\\command template")
+    if current:
+        tokens.append("".join(current))
+    if not tokens:
+        raise PackageError("No tokens parsed from registered shell\\open\\command template")
+
+    target_str = str(file_path)
+    substituted: list[str] = []
+    replaced = False
+    for token in tokens:
+        new_token = token
+        for placeholder in ("%1", "%L", "%l"):
+            if placeholder in new_token:
+                new_token = new_token.replace(placeholder, target_str)
+                replaced = True
+        substituted.append(new_token)
+    if not replaced:
+        raise PackageError("Registered shell\\open\\command template is missing %1/%L placeholder")
+    return substituted
+
+
+def verify_file_associations_installed(
+    identity: str,
+    install_dir: Path,
+    *,
+    before_extension_defaults: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify every expected HKCU Open With + Capabilities entry exists and extension defaults stayed untouched."""
+    assoc = file_association_spec_for_identity(identity)
+    expected = assoc.expected_registry_entries(install_dir)
+    for subkey, expected_values in expected.items():
+        snap = _snapshot_reg_key(subkey)
+        if not snap["exists"]:
+            raise PackageError(f"Expected HKCU file association key missing: {subkey}")
+        for value_name, expected_val in expected_values.items():
+            if value_name not in snap["values"]:
+                label = "(Default)" if value_name == "" else value_name
+                raise PackageError(f"Expected HKCU value missing: {subkey} -> {label}")
+            actual_val = snap["values"][value_name]
+            if actual_val != expected_val:
+                label = "(Default)" if value_name == "" else value_name
+                raise PackageError(
+                    f"HKCU file association value mismatch at {subkey} -> {label} "
+                    f"(expected sha256={_sha256_str(expected_val)[:12]}, got sha256={_sha256_str(actual_val)[:12]})"
+                )
+
+    current_defaults = snapshot_extension_defaults(assoc.extensions)
+    if before_extension_defaults is not None:
+        for ext in assoc.extensions:
+            prev = before_extension_defaults.get(ext, {})
+            curr = current_defaults[ext]
+            if (
+                prev.get("defaultSet") != curr["defaultSet"]
+                or prev.get("defaultSha256") != curr["defaultSha256"]
+            ):
+                raise PackageError(
+                    f"Installer modified HKCU\\Software\\Classes\\{ext} default value (default hijacking forbidden)"
+                )
+
+    return {
+        "progId": assoc.prog_id,
+        "extensions": list(assoc.extensions),
+        "keysVerified": len(expected),
+        "extensionDefaultsUntouched": True,
+    }
+
+
+def find_file_association_residue(identity: str) -> list[str]:
+    """Return any remaining HKCU Open With / Capabilities / RegisteredApplications entries for `identity`."""
+    assoc = file_association_spec_for_identity(identity)
+    leftovers: list[str] = []
+    for subkey in (assoc.prog_id_subkey, assoc.app_subkey, assoc.capabilities_root_subkey):
+        if _snapshot_reg_key(subkey)["exists"]:
+            leftovers.append(f"HKCU\\{subkey}")
+    reg_apps = _snapshot_reg_key(REGISTERED_APPLICATIONS_SUBKEY)
+    if assoc.registered_app_name in reg_apps["values"]:
+        leftovers.append(f"HKCU\\{REGISTERED_APPLICATIONS_SUBKEY}::{assoc.registered_app_name}")
+    for ext in assoc.extensions:
+        owp_subkey = assoc.open_with_progids_subkey(ext)
+        if assoc.prog_id in _snapshot_reg_key(owp_subkey)["values"]:
+            leftovers.append(f"HKCU\\{owp_subkey}::{assoc.prog_id}")
+    return leftovers
+
+
+class HkcuRegistryOps(Protocol):
+    """Minimal HKCU registry operations interface for idempotent test-identity cleanup & unit tests."""
+
+    def key_info(self, subkey: str) -> tuple[int, int] | None: ...
+    def enum_subkeys(self, subkey: str) -> list[str]: ...
+    def delete_key(self, subkey: str) -> bool: ...
+    def delete_value(self, subkey: str, value_name: str) -> bool: ...
+
+
+class _WinregHkcuOps:
+    """Standard-library winreg implementation (zero shell, HKCU only)."""
+
+    def key_info(self, subkey: str) -> tuple[int, int] | None:
+        if sys.platform != "win32":
+            return None
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
+                subkeys, values, _ = winreg.QueryInfoKey(key)
+                return int(subkeys), int(values)
+        except FileNotFoundError:
+            return None
+
+    def enum_subkeys(self, subkey: str) -> list[str]:
+        if sys.platform != "win32":
+            return []
+        import winreg
+
+        names: list[str] = []
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
+                idx = 0
+                while True:
+                    try:
+                        names.append(winreg.EnumKey(key, idx))
+                        idx += 1
+                    except OSError:
+                        break
+        except FileNotFoundError:
+            return []
+        return names
+
+    def delete_key(self, subkey: str) -> bool:
+        if sys.platform != "win32":
+            return False
+        import winreg
+
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def delete_value(self, subkey: str, value_name: str) -> bool:
+        if sys.platform != "win32":
+            return False
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, value_name)
+            return True
+        except FileNotFoundError:
+            return False
+
+
+def _delete_reg_tree_hkcu(ops: HkcuRegistryOps, subkey: str) -> bool:
+    if ops.key_info(subkey) is None:
+        return False
+    for child in list(ops.enum_subkeys(subkey)):
+        _delete_reg_tree_hkcu(ops, rf"{subkey}\{child}")
+    return ops.delete_key(subkey)
+
+
+def _delete_bare_key_hkcu(ops: HkcuRegistryOps, subkey: str) -> bool:
+    """Delete HKCU\\<subkey> strictly when it has 0 subkeys and 0 values (including default value)."""
+    info = ops.key_info(subkey)
+    if info is None:
+        return False
+    subkey_count, value_count = info
+    if subkey_count == 0 and value_count == 0:
+        return ops.delete_key(subkey)
+    return False
+
+
+def _notify_shell_assoc_changed() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        sh_change_notify = shell32.SHChangeNotify
+        sh_change_notify.argtypes = [wintypes.LONG, wintypes.UINT, wintypes.LPCVOID, wintypes.LPCVOID]
+        sh_change_notify.restype = None
+        sh_change_notify(0x08000000, 0, None, None)
+    except OSError:
+        pass
+
+
+def cleanup_test_file_associations(
+    identity: str,
+    *,
+    reg_ops: HkcuRegistryOps | None = None,
+    notify_shell: bool = True,
+) -> dict[str, Any]:
+    """Idempotent emergency HKCU file-association cleanup for test identities ONLY (`blink-test`, `blink-dev-test`).
+
+    Uses the exact bare-key invariant (0 subkeys and 0 values including default value) before pruning
+    shared `.md`/`.markdown`/`OpenWithProgids` or `Software\\blink` keys, and refuses real channels.
+    """
+    if identity not in TEST_IDENTITIES:
+        raise PackageError(
+            f"Refusing to clean file associations for non-test identity {identity!r}; "
+            f"allowed test identities: {sorted(TEST_IDENTITIES)}"
+        )
+
+    ops = reg_ops if reg_ops is not None else _WinregHkcuOps()
+    assoc = file_association_spec_for_identity(identity)
+    removed_trees: list[str] = []
+    removed_values: list[str] = []
+    pruned_bare_keys: list[str] = []
+
+    for tree in (assoc.prog_id_subkey, assoc.app_subkey, assoc.capabilities_root_subkey):
+        if _delete_reg_tree_hkcu(ops, tree):
+            removed_trees.append(tree)
+
+    if ops.delete_value(REGISTERED_APPLICATIONS_SUBKEY, assoc.registered_app_name):
+        removed_values.append(f"{REGISTERED_APPLICATIONS_SUBKEY}::{assoc.registered_app_name}")
+
+    for ext in assoc.extensions:
+        owp = assoc.open_with_progids_subkey(ext)
+        if ops.delete_value(owp, assoc.prog_id):
+            removed_values.append(f"{owp}::{assoc.prog_id}")
+        if _delete_bare_key_hkcu(ops, owp):
+            pruned_bare_keys.append(owp)
+        ext_key = rf"Software\Classes\{ext}"
+        if _delete_bare_key_hkcu(ops, ext_key):
+            pruned_bare_keys.append(ext_key)
+
+    if _delete_bare_key_hkcu(ops, r"Software\blink"):
+        pruned_bare_keys.append(r"Software\blink")
+
+    if notify_shell and (removed_trees or removed_values or pruned_bare_keys):
+        _notify_shell_assoc_changed()
+
+    return {
+        "identity": identity,
+        "removedTrees": removed_trees,
+        "removedValues": removed_values,
+        "prunedBareKeys": pruned_bare_keys,
+    }
 
 
 def _scan_matching_entries(base_dir: Path, prefix_or_contains: str, *, recursive: bool, contains: bool) -> list[str]:
@@ -1967,12 +2404,18 @@ def capture_host_snapshot(
     exclude_dir: Path | None = None,
     documents_dir_resolver: Callable[[Mapping[str, str]], Path | None] | None = None,
 ) -> dict[str, Any]:
-    """Capture real host state (blink & blink-dev Uninstall keys, Start Menu, %LOCALAPPDATA%\\blink*, <Documents>\\blink*)."""
+    """Capture real host state (Uninstall keys, hashed file associations & extension defaults, Start Menu, LocalAppData, Documents)."""
     effective_env = env if env is not None else os.environ
+    identities = ("blink", "blink-dev", "blink-test", "blink-dev-test")
     uninstall_snapshot = {
         ident: _snapshot_reg_key(IDENTITY_SPECS[ident].uninstall_subkey)
-        for ident in ("blink", "blink-dev", "blink-test", "blink-dev-test")
+        for ident in identities
     }
+    file_associations_snapshot = {
+        ident: snapshot_identity_file_associations(ident)
+        for ident in identities
+    }
+    extension_defaults_snapshot = snapshot_extension_defaults(STANDALONE_MARKDOWN_EXTENSIONS)
 
     start_menu_entries: dict[str, list[str]] = {}
     appdata = effective_env.get("APPDATA", "").strip()
@@ -2029,6 +2472,8 @@ def capture_host_snapshot(
 
     return {
         "uninstall_keys": uninstall_snapshot,
+        "file_associations": file_associations_snapshot,
+        "extensionDefaults": extension_defaults_snapshot,
         "start_menu": start_menu_entries,
         "localappdata": local_entries,
         "documents": documents_entries,
@@ -2175,6 +2620,194 @@ def _unlink_with_retry(path: Path, *, timeout_s: float = 5.0) -> None:
             time.sleep(0.1)
 
 
+def _validate_standalone_quit_ack(
+    runtime_dir: Path,
+    *,
+    expected_id: str,
+    expected_pid: int,
+) -> dict[str, Any]:
+    """Require `quit-ack-<pid>.json` to exist with matching `id`, `pid`, and `status == 'leaving'`."""
+    ack_path = runtime_dir / f"quit-ack-{expected_pid}.json"
+    if not ack_path.is_file():
+        raise PackageError(f"Expected standalone quit-ack marker not found: {ack_path.name}")
+    try:
+        ack_payload = json.loads(ack_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PackageError(f"Unreadable standalone quit-ack marker {ack_path.name}: {exc}") from exc
+    if not isinstance(ack_payload, dict):
+        raise PackageError("Standalone quit-ack marker is not a JSON object")
+    if ack_payload.get("id") != expected_id or ack_payload.get("pid") != expected_pid:
+        raise PackageError(
+            f"Standalone quit-ack marker id/pid mismatch: expected ({expected_id!r}, {expected_pid}), "
+            f"got ({ack_payload.get('id')!r}, {ack_payload.get('pid')!r})"
+        )
+    ack_status = ack_payload.get("status")
+    if ack_status != "leaving":
+        raise PackageError(f"Expected standalone quit-ack status='leaving', got {ack_status!r}")
+    return ack_payload
+
+
+def _withdraw_standalone_quit_request(quit_req_path: Path, expected_id: str) -> None:
+    """Remove quit-request.json only if its `id` still matches `expected_id`."""
+    try:
+        if not quit_req_path.is_file():
+            return
+        payload = json.loads(quit_req_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and payload.get("id") == expected_id:
+            quit_req_path.unlink(missing_ok=True)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def _run_rehearsal_standalone_smoke(
+    *,
+    identity: str,
+    install_dir: Path,
+    exe_path: Path,
+    tmp_root: Path,
+    effective_env: Mapping[str, str],
+    spawned_standalone: list[tuple[subprocess.Popen[str], Path]],
+) -> dict[str, Any]:
+    """Read HKCU registered shell\\open\\command, parse like Explorer, launch quiet standalone editor, and verify graceful quit."""
+    assoc = file_association_spec_for_identity(identity)
+    cmd_snap = _snapshot_reg_key(assoc.prog_id_command_subkey)
+    raw_cmd = cmd_snap["values"].get("", "") if cmd_snap["exists"] else ""
+    if not raw_cmd:
+        raise PackageError(f"Registered HKCU open command missing at {assoc.prog_id_command_subkey}")
+
+    sample_dir = tmp_root / "standalone-sample"
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    sample_md = sample_dir / "rehearsal note.md"
+    atomic_write_text(sample_md, "# Rehearsal Standalone\n\nQuiet round-trip smoke check.\n")
+
+    argv = parse_explorer_open_command(raw_cmd, sample_md)
+    if Path(argv[0]).resolve() != exe_path.resolve():
+        raise PackageError("Registered open command executable does not match installed test executable")
+    if OPEN_MARKDOWN_FLAG not in argv or argv[-1] != str(sample_md):
+        raise PackageError("Parsed Explorer open command did not preserve --open-markdown and target file")
+
+    standalone_data_dir = tmp_root / "standalone-data"
+    standalone_docs_dir = tmp_root / "standalone-documents"
+    standalone_env = dict(effective_env)
+    standalone_env["BLINK_DATA_DIR"] = str(standalone_data_dir)
+    standalone_env["BLINK_DOCUMENTS_DIR"] = str(standalone_docs_dir)
+    standalone_env["BLINK_QUIET"] = "1"
+
+    runtime_dir = standalone_data_dir / "standalone" / "runtime"
+    launch_start = time.monotonic()
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(install_dir),
+        env=standalone_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_subprocess_flags(),
+    )
+    spawned_standalone.append((proc, standalone_data_dir))
+
+    ready_marker = runtime_dir / "instances" / f"{proc.pid}.json"
+    ready_deadline = time.monotonic() + STANDALONE_READY_TIMEOUT_SECONDS
+    ready_payload: dict[str, Any] | None = None
+    while time.monotonic() < ready_deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2.0)
+            detail = f"{out}\n{err}".strip()
+            raise PackageError(
+                f"Standalone editor exited before ready marker (rc={proc.returncode}): {detail}"
+            )
+        if ready_marker.is_file():
+            try:
+                parsed = json.loads(ready_marker.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("ready") is True:
+                    ready_payload = parsed
+                    break
+            except (OSError, json.JSONDecodeError):
+                pass
+        time.sleep(0.15)
+
+    if ready_payload is None:
+        raise PackageError(
+            f"Standalone ready marker {ready_marker.name} did not report ready=true within "
+            f"{int(STANDALONE_READY_TIMEOUT_SECONDS)}s"
+        )
+    ready_elapsed = round(time.monotonic() - launch_start, 3)
+
+    if ready_payload.get("pid") != proc.pid:
+        raise PackageError(
+            f"Standalone ready marker pid mismatch: expected {proc.pid}, got {ready_payload.get('pid')!r}"
+        )
+    if ready_payload.get("identity") != identity:
+        raise PackageError(
+            f"Standalone ready marker identity mismatch: expected {identity!r}, got {ready_payload.get('identity')!r}"
+        )
+    if not isinstance(ready_payload.get("dirty"), bool):
+        raise PackageError(f"Standalone ready marker dirty must be bool, got {ready_payload.get('dirty')!r}")
+
+    if is_instance_running(identity):
+        raise PackageError(f"Standalone editor unexpectedly acquired main mutex {identity}-instance")
+    if (standalone_data_dir / "vault").exists():
+        raise PackageError("Standalone editor unexpectedly created a vault directory")
+    if standalone_docs_dir.exists():
+        raise PackageError("Standalone editor unexpectedly created a Documents directory")
+
+    quit_id = f"rehearsal-{uuid.uuid4().hex[:12]}"
+    quit_req_path = runtime_dir / "quit-request.json"
+    quit_start = time.monotonic()
+    atomic_write_json(
+        quit_req_path,
+        {
+            "id": quit_id,
+            "reason": "rehearsal",
+            "requestedAt": utc_iso(),
+        },
+    )
+    try:
+        try:
+            proc.wait(timeout=STANDALONE_QUIT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            raise PackageError(
+                f"Standalone editor did not exit within {int(STANDALONE_QUIT_TIMEOUT_SECONDS)}s after quit-request.json"
+            ) from exc
+    finally:
+        _withdraw_standalone_quit_request(quit_req_path, quit_id)
+
+    quit_elapsed = round(time.monotonic() - quit_start, 3)
+    if proc.returncode != 0:
+        out, err = proc.communicate(timeout=2.0)
+        detail = f"{out}\n{err}".strip()
+        raise PackageError(f"Standalone editor exited with non-zero code {proc.returncode}: {detail}")
+
+    cleanup_deadline = time.monotonic() + 2.0
+    while ready_marker.exists() and time.monotonic() < cleanup_deadline:
+        time.sleep(0.1)
+    if ready_marker.exists():
+        raise PackageError(f"Standalone editor did not remove ready marker {ready_marker.name} on exit")
+
+    ack_payload = _validate_standalone_quit_ack(
+        runtime_dir, expected_id=quit_id, expected_pid=proc.pid
+    )
+    ack_status = str(ack_payload["status"])
+
+    if is_instance_running(identity):
+        raise PackageError(f"Main mutex {identity}-instance unexpectedly held after standalone exit")
+    if (standalone_data_dir / "vault").exists() or standalone_docs_dir.exists():
+        raise PackageError("Standalone editor created vault or Documents directory during shutdown")
+
+    return {
+        "status": "passed",
+        "extension": sample_md.suffix,
+        "readyElapsedSeconds": ready_elapsed,
+        "quitElapsedSeconds": quit_elapsed,
+        "ackStatus": ack_status,
+        "readyMarkerCleaned": True,
+        "mainMutexHeld": False,
+        "vaultCreated": False,
+    }
+
+
 def run_rehearsal(
     *,
     receipt_path: Path = ARTIFACTS_PACKAGE_DIR / "rehearsal.json",
@@ -2208,9 +2841,11 @@ def run_rehearsal(
     pkg_b_dir = tmp_root / "pkg-b"
 
     before_snapshot = capture_host_snapshot(effective_env, exclude_dir=tmp_root)
+    before_extension_defaults = before_snapshot["extensionDefaults"]
     steps: dict[str, Any] = {}
     residue: list[str] = []
     spawned_procs: list[subprocess.Popen[str]] = []
+    spawned_standalone: list[tuple[subprocess.Popen[str], Path]] = []
     installed_for_cleanup = False
     version_a: str | None = None
     version_b: str | None = None
@@ -2273,12 +2908,16 @@ def run_rehearsal(
             sm_mtime_a = sm_lnk.stat().st_mtime_ns
         if desktop_lnk is not None and desktop_lnk.exists():
             raise PackageError(f"First install with /NODESKTOP unexpectedly created Desktop shortcut: {desktop_lnk.name}")
+        assoc_a = verify_file_associations_installed(
+            identity, entry_a.install_location, before_extension_defaults=before_extension_defaults
+        )
         steps["install_a"] = {
             "status": "passed",
             "registryVersion": entry_a.display_version,
             "exeVersion": pv_a,
             "startMenuCreated": sm_mtime_a is not None,
             "desktopSkipped": desktop_lnk is not None and not desktop_lnk.exists(),
+            "fileAssociations": assoc_a,
         }
 
         # Step R2: Verify --quit-for-update with no running instance exits 0 immediately (M2-K05).
@@ -2382,6 +3021,9 @@ def run_rehearsal(
             raise PackageError(
                 f"Silent over-install with /NODESKTOP unexpectedly created Desktop shortcut: {desktop_lnk.name}"
             )
+        assoc_b = verify_file_associations_installed(
+            identity, entry_b.install_location, before_extension_defaults=before_extension_defaults
+        )
         steps["upgrade_a_to_b"] = {
             "status": "passed",
             "quitAElapsedSeconds": quit_a_elapsed,
@@ -2390,6 +3032,7 @@ def run_rehearsal(
             "exeVersionB": pv_b,
             "startMenuUntouched": sm_mtime_a is not None,
             "desktopSkipped": desktop_lnk is not None and not desktop_lnk.exists(),
+            "fileAssociations": assoc_b,
         }
 
         # Step R6: Launch B --background quiet, ping, then --quit-for-update.
@@ -2432,6 +3075,16 @@ def run_rehearsal(
             "lifecycleB": lifecycle_b,
         }
 
+        # Step R6a: Explorer open command round-trip quiet smoke test for standalone Markdown editor.
+        steps["standalone_file_assoc_smoke"] = _run_rehearsal_standalone_smoke(
+            identity=identity,
+            install_dir=install_dir,
+            exe_path=exe_path,
+            tmp_root=tmp_root,
+            effective_env=effective_env,
+            spawned_standalone=spawned_standalone,
+        )
+
         # Step R6b: Delete ONLY the test-identity Start Menu shortcut, reinstall silently with /NODESKTOP,
         # and confirm Start Menu stays absent (never recreated) while /NODESKTOP still keeps Desktop clean.
         if sm_lnk is not None:
@@ -2470,12 +3123,13 @@ def run_rehearsal(
         installed_for_cleanup = False
 
         # The NSIS uninstaller re-runs itself from a temp copy and returns at once: wait for that
-        # copy to remove the install dir and the uninstall entry.
+        # copy to remove the install dir, file associations, and the uninstall entry.
         wait_deadline = time.monotonic() + 8.0
         while time.monotonic() < wait_deadline:
             reg_still = read_uninstall_entry_for_identity(identity) is not None
             dir_still = install_dir.exists()
-            if not reg_still and not dir_still:
+            assoc_still = bool(find_file_association_residue(identity))
+            if not reg_still and not dir_still and not assoc_still:
                 break
             time.sleep(0.2)
 
@@ -2485,6 +3139,7 @@ def run_rehearsal(
 
         if read_uninstall_entry_for_identity(identity) is not None:
             residue.append(f"HKCU\\{spec.uninstall_subkey}")
+        residue.extend(find_file_association_residue(identity))
         if install_dir.exists():
             leftovers = [p.relative_to(install_dir).as_posix() for p in install_dir.rglob("*")]
             residue.append(f"install_dir still exists (entries: {leftovers})")
@@ -2519,7 +3174,28 @@ def run_rehearsal(
                     except Exception:
                         pass
 
-        # If failure happened mid-rehearsal while test-identity was installed, attempt its own uninstaller.
+        # Clean up ONLY test-identity rehearsal standalone processes we spawned.
+        for s_proc, s_data_dir in spawned_standalone:
+            if s_proc.poll() is None:
+                quit_id = f"cleanup-{uuid.uuid4().hex[:8]}"
+                quit_req = s_data_dir / "standalone" / "runtime" / "quit-request.json"
+                try:
+                    atomic_write_json(
+                        quit_req,
+                        {"id": quit_id, "reason": "rehearsal_cleanup", "requestedAt": utc_iso()},
+                    )
+                    s_proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        s_proc.terminate()
+                        s_proc.wait(timeout=3.0)
+                    except Exception:
+                        pass
+                finally:
+                    _withdraw_standalone_quit_request(quit_req, quit_id)
+
+        # If failure happened mid-rehearsal while test-identity was installed, attempt its own uninstaller
+        # plus idempotent test-identity HKCU file-association cleanup.
         if installed_for_cleanup:
             try:
                 cur_entry = read_uninstall_entry_for_identity(identity)
@@ -2533,6 +3209,10 @@ def run_rehearsal(
                     timeout=30.0,
                     creationflags=_subprocess_flags(),
                 )
+            except Exception:
+                pass
+            try:
+                cleanup_test_file_associations(identity)
             except Exception:
                 pass
 
