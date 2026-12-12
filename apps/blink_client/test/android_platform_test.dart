@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:blink_client/app/blink_app.dart';
 import 'package:blink_client/application/editor_controller.dart';
+import 'package:blink_client/application/file_opener_registry.dart';
 import 'package:blink_client/application/workspace_controller.dart';
 import 'package:blink_client/platform/android/android_platform.dart';
 import 'package:blink_client/platform/build_info.dart';
@@ -15,7 +16,10 @@ import 'package:blink_client/platform/desktop_settings.dart';
 import 'package:blink_client/platform/file_picker.dart';
 import 'package:blink_client/platform/lifecycle.dart';
 import 'package:blink_client/platform/paths.dart';
+import 'package:blink_client/ui/markdown_editor.dart';
 import 'package:blink_client/ui/settings_page.dart';
+
+import 'test_helpers.dart';
 
 class _NoopWindowAdapter implements DesktopWindowAdapter {
   @override
@@ -310,43 +314,21 @@ void main() {
               return null;
             });
 
-        final paths = BlinkPaths(dataRoot: tempDir);
-        final lifecycle = DesktopLifecycleController(
-          buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
-          paths: paths,
-          settingsStore: DesktopSettingsStore(file: paths.desktopSettingsFile),
-          windowAdapter: _NoopWindowAdapter(),
-          trayAdapter: _NoopTrayAdapter(),
+        const picker = AndroidBlinkFilePicker();
+        final expected = Uint8List.fromList('Android SAF 附件内容'.codeUnits);
+        final uri = await picker.pickFileToSave(
+          title: '导出附件副本',
+          suggestedFileName: 'sample.txt',
         );
-        await lifecycle.initializeStartup(
-          const LaunchOptions(mode: LaunchMode.normal, quiet: true),
-        );
-        final workspace = BlinkWorkspaceController(
-          lifecycle: lifecycle,
-          filePicker: const AndroidBlinkFilePicker(),
-          enableMirrorExporter: false,
-          preferLegacyFormat1ForNewVault: true,
-        );
-        await workspace.initialize();
-        try {
-          final expected = Uint8List.fromList('Android SAF 附件内容'.codeUnits);
-          final blob = await workspace.vault!.blobs.putBytes(
-            expected,
-            mimeType: 'text/plain',
-          );
-          final result = await workspace.exportBlobToPicker(blob);
-          expect(result, isNotNull);
-          expect(exportedBytes, expected);
-          expect(workspace.bannerIsError, isFalse);
-        } finally {
-          await workspace.flushAndCloseForShutdown();
-          workspace.dispose();
-        }
+        expect(uri, 'content://com.android.providers.downloads/document/42');
+        final wrote = await picker.writeBytesToUri(uri!, expected);
+        expect(wrote, isTrue);
+        expect(exportedBytes, expected);
       },
     );
   });
 
-  group('Mobile < 600px Memo composer & Settings mobile guards', () {
+  group('Mobile < 600px Memo composer, Editor autocomplete & Settings mobile guards', () {
     late Directory tempDir;
 
     setUp(() {
@@ -362,7 +344,7 @@ void main() {
     Future<
       ({
         DesktopLifecycleController lifecycle,
-        VaultManager vault,
+        FileVault vault,
         BlinkWorkspaceController workspace,
       })
     >
@@ -384,38 +366,38 @@ void main() {
         trayAdapter: _NoopTrayAdapter(),
       );
       await lifecycle.initializeStartup(
-        const LaunchOptions(mode: LaunchMode.normal, quiet: false),
+        const LaunchOptions(mode: LaunchMode.normal, quiet: true),
       );
       final vault = (await tester.runAsync(
-        () => VaultManager.open(
-          VaultConfig(
+        () => FileVault.create(
+          FileVaultConfig(
             vaultDir: paths.vaultDir,
             expectedChannel: BlinkChannel.blinkDev,
-            enableMirrorExporter: false,
           ),
         ),
       ))!;
       final workspace = BlinkWorkspaceController(
         lifecycle: lifecycle,
         filePicker: const NoopBlinkFilePicker(),
-        initialVault: vault,
+        initialFileVault: vault,
         initialDestination: initialDestination,
-        enableMirrorExporter: false,
+        isMobilePlatformOverride: true,
       );
       await tester.runAsync(() => workspace.initialize());
       addTearDown(() async {
-        workspace.dispose();
         await tester.runAsync(() async {
+          await workspace.flushAndCloseForShutdown();
           if (vault.isOpen) {
-            await vault.checkpointAndClose();
+            await vault.close();
           }
         });
+        workspace.dispose();
       });
       return (lifecycle: lifecycle, vault: vault, workspace: workspace);
     }
 
     testWidgets(
-      'anchors single-row mobile memo composer, shows >=44dp keyboard autocomplete bar for #, @, /, [[, enforces SPK-02 composing guard, and submits cleanly on <600px',
+      'anchors mobile memo composer on <600px, yields bottom nav on keyboard, enforces SPK-02 composing guard, and saves offline Format 2 blink',
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
         tester.view.devicePixelRatio = 1.0;
@@ -423,7 +405,9 @@ void main() {
 
         final fixture = await createMobileFixture(tester);
         await tester.runAsync(
-          () => fixture.workspace.createMemo(bodyMd: '知识图谱基线小记 #研究'),
+          () => fixture.workspace.fileWorkspace.createBlink(
+            bodyMd: '知识图谱基线小记 #研究',
+          ),
         );
 
         await tester.pumpWidget(
@@ -436,15 +420,19 @@ void main() {
 
         expect(tester.takeException(), isNull);
         expect(find.byKey(const Key('mobile_bottom_nav')), findsOneWidget);
-        expect(find.byKey(const Key('mobile_bottom_composer')), findsOneWidget);
+        expect(find.byKey(const Key('file_memos_page')), findsOneWidget);
+        expect(
+          find.byKey(const Key('file_memo_composer_input')),
+          findsOneWidget,
+        );
         // Legacy cluttered Edit/Preview tabs and BFM badge are gone.
         expect(find.byKey(const Key('mobile_tab_preview')), findsNothing);
         expect(find.byKey(const Key('mobile_tab_edit')), findsNothing);
         expect(find.textContaining('BFM'), findsNothing);
 
-        // Composer must be anchored cleanly below the chat-timeline list.
+        // Composer must sit cleanly above the bottom nav bar.
         final composerRect = tester.getRect(
-          find.byKey(const Key('mobile_bottom_composer')),
+          find.byKey(const Key('file_memo_composer_input')),
         );
         final bottomNavRect = tester.getRect(
           find.byKey(const Key('mobile_bottom_nav')),
@@ -458,115 +446,216 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byKey(const Key('mobile_bottom_nav')), findsNothing);
         final raisedComposerRect = tester.getRect(
-          find.byKey(const Key('mobile_bottom_composer')),
+          find.byKey(const Key('file_memo_composer_input')),
         );
         expect(raisedComposerRect.bottom, lessThanOrEqualTo(844 - 300 + 0.5));
 
-        // 1. Trigger `#` autocomplete -> horizontal bar (NOT OverlayPortal popup), >=44dp target.
-        final inputFinder = find.byKey(const Key('editor_text_field'));
+        final inputFinder = find.byKey(const Key('file_memo_composer_input'));
+        final textField = tester.widget<TextField>(inputFinder);
+        final syntaxController =
+            textField.controller! as BlinkSyntaxTextController;
+
+        // While CJK IME composition is active, submit is blocked (SPK-02 Rule 1).
+        await tester.tap(inputFinder);
+        await tester.pump();
+        const composingDraft = '手机拼音中 #拼音';
+        syntaxController.value = const TextEditingValue(
+          text: composingDraft,
+          selection: TextSelection.collapsed(offset: composingDraft.length),
+          composing: TextRange(start: 7, end: composingDraft.length),
+        );
+        await tester.pumpAndSettle();
+        expect(syntaxController.isComposing, isTrue);
+
+        // Clear composing, close keyboard, and submit offline Format 2 blink.
+        tester.view.viewInsets = FakeViewPadding.zero;
+        const finalMemo = '# 手机离线小记\n==移动端亮点== #mobile #private\n- [ ] 验证离线保存';
+        syntaxController.value = const TextEditingValue(
+          text: finalMemo,
+          selection: TextSelection.collapsed(offset: finalMemo.length),
+          composing: TextRange.empty,
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('file_memo_submit_button')));
+        await drainRealIo(
+          tester,
+          until: () => fixture.workspace.fileWorkspace.allBlinks.any(
+            (b) => b.bodyMd == finalMemo,
+          ),
+        );
+
+        final saved = fixture.workspace.fileWorkspace.allBlinks.firstWhere(
+          (b) => b.bodyMd == finalMemo,
+        );
+        expect(saved.isPrivate, isTrue);
+        expect(find.textContaining('手机离线小记'), findsWidgets);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'mobile <600px Markdown editor shows >=44dp keyboard autocomplete bar for #, @, /, [[ and enforces SPK-02 composing guard',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final fixture = await createMobileFixture(tester);
+        fixture.workspace.setNoteEditorMode(NoteEditorMode.source);
+        late VaultFileRecord activeNote;
+        await tester.runAsync(() async {
+          final target = await fixture.vault.writer.writeString(
+            '笔记/知识图谱.md',
+            '# 知识图谱\n\n基线研究 #研究\n',
+          );
+          await fixture.vault.derivations.deriveFile(target.fileId!);
+          final current = await fixture.vault.writer.writeString(
+            '笔记/移动端编辑.md',
+            '',
+          );
+          await fixture.vault.derivations.deriveFile(current.fileId!);
+          await fixture.workspace.fileWorkspace.refreshAll();
+          activeNote = fixture.vault.index.byId(current.fileId!)!;
+        });
+
+        final ctx = FileOpenerContext(
+          file: activeNote,
+          diskFile: fixture.vault.layout.fileOf(activeNote.osRelPath),
+          vault: fixture.vault,
+          isPrivate: false,
+          activeOpenerId: FileOpenerIds.markdownEditor,
+          availableOpeners: const <FileOpener>[],
+          shellLauncher: fixture.workspace.shellLauncher,
+          siblingFiles: const <VaultFileRecord>[],
+          onSwitchOpener: (_) {},
+          onOpenWithDefaultApp: (_) async {},
+          onRevealInTree: (_) {},
+          onRevealInSystemExplorer: (_) async {},
+          onCopyPath: (_) async {},
+          onMoveToTrash: (_) async {},
+          onOpenFile: (_) {},
+          onNotifyBanner: (msg, {bool isError = false}) =>
+              fixture.workspace.showBanner(msg, isError: isError),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.light(),
+            home: Scaffold(
+              body: BlinkMarkdownEditor(
+                workspace: fixture.workspace,
+                fileOpenerContext: ctx,
+                isMobile: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final inputFinder = find.byKey(const Key('note_source_input'));
         final textField = tester.widget<TextField>(inputFinder);
         final syntaxController =
             textField.controller! as BlinkSyntaxTextController;
 
         await tester.tap(inputFinder);
         await tester.pump();
+
+        // 1. Trigger `#` autocomplete -> horizontal bar (NOT OverlayPortal popup), >=44dp target.
         syntaxController.value = const TextEditingValue(
-          text: '移动闪念 #pri',
+          text: '移动笔记 #pri',
           selection: TextSelection.collapsed(offset: 9),
         );
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 40)),
-        );
-        await tester.pumpAndSettle();
-
-        expect(
-          find.byKey(const Key('mobile_autocomplete_bar')),
-          findsOneWidget,
+        await drainRealIo(
+          tester,
+          until: () => find
+              .byKey(const Key('mobile_note_autocomplete_bar'))
+              .evaluate()
+              .isNotEmpty,
         );
         expect(
-          find.byKey(const Key('memo_autocomplete_overlay')),
+          find.byKey(const Key('note_autocomplete_overlay')),
           findsNothing,
         );
-
         final firstCandidate = find.byKey(
-          const Key('mobile_autocomplete_candidate_0'),
+          const Key('mobile_note_autocomplete_candidate_0'),
         );
         expect(firstCandidate, findsOneWidget);
         final candidateSize = tester.getSize(firstCandidate);
         expect(candidateSize.height, greaterThanOrEqualTo(44.0));
         expect(candidateSize.width, greaterThanOrEqualTo(44.0));
 
-        // Selecting `#private` atomically replaces trigger and clears composing.
         await tester.tap(firstCandidate);
         await tester.pumpAndSettle();
-        expect(syntaxController.text, '移动闪念 #private ');
+        expect(syntaxController.text, '移动笔记 #private ');
         expect(syntaxController.value.composing, TextRange.empty);
-        expect(find.byKey(const Key('mobile_autocomplete_bar')), findsNothing);
+        expect(
+          find.byKey(const Key('mobile_note_autocomplete_bar')),
+          findsNothing,
+        );
 
-        // 2. Trigger `@` autocomplete -> suggests `@t[00:00]` / `@book:`.
+        // 2. Trigger `@` autocomplete -> suggests `@t[00:00]`.
         syntaxController.value = TextEditingValue(
           text: '${syntaxController.text}@t',
           selection: TextSelection.collapsed(
             offset: syntaxController.text.length + 2,
           ),
         );
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 40)),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const Key('mobile_autocomplete_bar')),
-          findsOneWidget,
+        await drainRealIo(
+          tester,
+          until: () => find
+              .byKey(const Key('mobile_note_autocomplete_bar'))
+              .evaluate()
+              .isNotEmpty,
         );
         expect(find.text('@t[00:00]'), findsOneWidget);
         await tester.tap(
-          find.byKey(const Key('mobile_autocomplete_candidate_0')),
+          find.byKey(const Key('mobile_note_autocomplete_candidate_0')),
         );
         await tester.pumpAndSettle();
         expect(syntaxController.text, contains('@t[00:00]'));
 
-        // 3. Trigger `/` autocomplete -> suggests Markdown block snippets.
+        // 3. Trigger `/` autocomplete -> suggests `/task`.
         syntaxController.value = TextEditingValue(
           text: '${syntaxController.text}/task',
           selection: TextSelection.collapsed(
             offset: syntaxController.text.length + 5,
           ),
         );
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 40)),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const Key('mobile_autocomplete_bar')),
-          findsOneWidget,
+        await drainRealIo(
+          tester,
+          until: () => find
+              .byKey(const Key('mobile_note_autocomplete_bar'))
+              .evaluate()
+              .isNotEmpty,
         );
         expect(find.text('/task'), findsOneWidget);
         await tester.tap(
-          find.byKey(const Key('mobile_autocomplete_candidate_0')),
+          find.byKey(const Key('mobile_note_autocomplete_candidate_0')),
         );
         await tester.pumpAndSettle();
         expect(syntaxController.text, contains('- [ ] '));
 
-        // 4. Trigger `[[` wikilink autocomplete -> finds existing CJK entry.
+        // 4. Trigger `[[` wikilink autocomplete -> finds Format 2 CJK file.
         syntaxController.value = TextEditingValue(
           text: '${syntaxController.text}[[知识',
           selection: TextSelection.collapsed(
             offset: syntaxController.text.length + 4,
           ),
         );
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 60)),
-        );
-        await tester.pumpAndSettle();
-        expect(
-          find.byKey(const Key('mobile_autocomplete_bar')),
-          findsOneWidget,
+        await drainRealIo(
+          tester,
+          until: () => find
+              .byKey(const Key('mobile_note_autocomplete_bar'))
+              .evaluate()
+              .isNotEmpty,
         );
         await tester.tap(
-          find.byKey(const Key('mobile_autocomplete_candidate_0')),
+          find.byKey(const Key('mobile_note_autocomplete_candidate_0')),
         );
         await tester.pumpAndSettle();
-        expect(syntaxController.text, contains('[[entry:'));
+        expect(syntaxController.text, contains('[[知识图谱]]'));
 
         // 5. While CJK IME composition is active, autocomplete bar stays hidden (SPK-02 Rule 1).
         final beforeComposing = '${syntaxController.text} #拼音';
@@ -579,36 +668,18 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const Key('mobile_autocomplete_bar')), findsNothing);
-
-        // Clear composing, close keyboard, and submit offline memo.
-        tester.view.viewInsets = FakeViewPadding.zero;
-        const finalMemo = '# 手机离线小记\n==移动端亮点== #mobile #private\n- [ ] 验证离线保存';
-        syntaxController.value = const TextEditingValue(
-          text: finalMemo,
-          selection: TextSelection.collapsed(offset: finalMemo.length),
-          composing: TextRange.empty,
+        expect(
+          find.byKey(const Key('mobile_note_autocomplete_bar')),
+          findsNothing,
         );
-        await tester.pump(const Duration(milliseconds: 200));
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(const Key('editor_submit_button')));
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 60)),
-        );
-        await tester.pumpAndSettle();
-
-        final entries = await tester.runAsync(
-          () => fixture.vault.raw.listEntries(),
-        );
-        expect(entries!.any((e) => e.bodyMd == finalMemo), isTrue);
-        expect(find.textContaining('手机离线小记'), findsWidgets);
-        expect(tester.takeException(), isNull);
+        // Unmount editor and drain pending auto-save I/O before Windows tempDir teardown.
+        await tester.pumpWidget(const SizedBox.shrink());
+        await drainRealIo(tester);
       },
     );
 
     testWidgets(
-      'settings hides desktop-only tray, folder switcher, and mirror controls across mobile 2-level categories',
+      'settings hides desktop-only tray, folder switcher, and legacy controls across mobile 2-level categories',
       (tester) async {
         tester.view.physicalSize = const Size(360, 740);
         tester.view.devicePixelRatio = 1.0;
@@ -643,7 +714,7 @@ void main() {
           findsOneWidget,
         );
         expect(find.byKey(const Key('mobile_settings_sync')), findsOneWidget);
-        expect(find.byKey(const Key('mobile_settings_files')), findsOneWidget);
+        expect(find.byKey(const Key('mobile_settings_files')), findsNothing);
         expect(find.byKey(const Key('mobile_settings_about')), findsOneWidget);
 
         // 1. General category: theme toggle shown, desktop close behavior hidden.

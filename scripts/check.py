@@ -80,7 +80,8 @@ FULL_ESCALATION_PREFIXES = (".github/workflows/",)
 P0_SENTINEL_PACKAGES = frozenset({"blink_sanitizer"})
 P0_CORE_SENTINEL_TESTS: tuple[str, ...] = (
     "test/files/file_privacy_isolation_test.dart",
-    "test/vault_and_isolation_test.dart",
+    "test/files/file_vault_open_test.dart",
+    "test/sync/file_sync_relay_and_mobile_test.dart",
 )
 
 # Reverse-dependency closure within this Dart workspace:

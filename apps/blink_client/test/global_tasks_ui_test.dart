@@ -153,7 +153,6 @@ class _GlobalTasksUiFixture {
       shellLauncher: RecordingOsShellLauncher(),
       syncController: sync,
       initialDestination: initialDestination,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: isMobile,
     );
     await workspace.initialize();
@@ -873,7 +872,6 @@ void main() {
             shellLauncher: RecordingOsShellLauncher(),
             syncController: sync,
             initialDestination: BlinkNavDestination.tasks,
-            enableMirrorExporter: false,
             isMobilePlatformOverride: false,
           );
           await workspace.initialize();

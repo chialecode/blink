@@ -101,7 +101,7 @@ class _ExplorerTestFixture {
   static Future<_ExplorerTestFixture> create({
     BlinkNavDestination? initialDestination,
     SettingsCategory initialSettingsCategory = SettingsCategory.general,
-    bool createLegacyFormat1 = false,
+    bool seedRawLegacyFormat1VaultJson = false,
   }) async {
     final tempRoot = Directory.systemTemp.createTempSync('blink_explorer_73_');
     final dataRoot = Directory('${tempRoot.path}${Platform.pathSeparator}data')
@@ -109,12 +109,14 @@ class _ExplorerTestFixture {
     final paths = BlinkPaths(dataRoot: dataRoot);
     final vaultDir = paths.defaultVaultDir..createSync(recursive: true);
 
-    if (createLegacyFormat1) {
-      final legacyVault = await VaultManager.open(
-        VaultConfig(vaultDir: vaultDir, expectedChannel: BlinkChannel.blinkDev),
+    if (seedRawLegacyFormat1VaultJson) {
+      File(
+        '${vaultDir.path}${Platform.pathSeparator}${FileVaultLayout.vaultJsonFileName}',
+      ).writeAsStringSync(
+        '{"format_version":1,"schema_version":2,'
+        '"vault_id":"01950000-0000-7000-8000-000000000011",'
+        '"channel":"blink-dev","created_at_utc":"2026-11-22T00:00:00Z"}\n',
       );
-      await legacyVault.raw.createEntry(bodyMd: '旧版格式小记内容');
-      await legacyVault.close();
     }
     final lifecycle = DesktopLifecycleController(
       buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
@@ -134,7 +136,6 @@ class _ExplorerTestFixture {
       shellLauncher: shellLauncher,
       initialDestination: initialDestination,
       initialSettingsCategory: initialSettingsCategory,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();
@@ -193,7 +194,7 @@ void main() {
 
   group('M5 #73 Desktop Explorer Home, File Ops & Quick Capture', () {
     testWidgets(
-      'fresh vault opens format 2 on Explorer home with rail order 文件→小记→笔记→待办→媒体→设置; format 1 stays readable with requiresMigration',
+      'fresh vault opens format 2 on Explorer home with rail order 文件→小记→笔记→待办→媒体→设置; format 1 vault.json is refused with zero writes',
       (WidgetTester tester) async {
         tester.view.devicePixelRatio = 1.0;
         tester.view.physicalSize = const Size(1280, 800);
@@ -204,12 +205,8 @@ void main() {
           await tester.runAsync(fixture!.dispose);
         });
 
-        expect(
-          fixture!.workspace.storageFormat,
-          VaultStorageFormat.format2FileNative,
-        );
-        expect(fixture.workspace.isFileNativeMode, isTrue);
-        expect(fixture.workspace.requiresMigration, isFalse);
+        expect(fixture!.workspace.hasOpenVault, isTrue);
+        expect(fixture.workspace.fileVault, isNotNull);
         expect(fixture.workspace.destination, BlinkNavDestination.explorer);
 
         await tester.pumpWidget(
@@ -242,20 +239,32 @@ void main() {
 
         expectNoForbiddenJargon(tester, 'explorer');
 
-        // Format 1 compatibility: existing format 1 vault stays usable & flags requiresMigration.
+        // DEC-040: raw format_version 1 vault.json is refused honestly with ZERO disk writes.
         final legacyFixture = await tester.runAsync(
-          () => _ExplorerTestFixture.create(createLegacyFormat1: true),
+          () =>
+              _ExplorerTestFixture.create(seedRawLegacyFormat1VaultJson: true),
         );
         addTearDown(() async {
           await tester.runAsync(legacyFixture!.dispose);
         });
+        expect(legacyFixture!.workspace.hasOpenVault, isFalse);
         expect(
-          legacyFixture!.workspace.storageFormat,
-          VaultStorageFormat.legacyFormat1,
+          legacyFixture.workspace.vaultErrorCode,
+          BlinkErrorCode.protocolMismatch,
         );
-        expect(legacyFixture.workspace.isLegacyFormat1, isTrue);
-        expect(legacyFixture.workspace.requiresMigration, isTrue);
-        expect(legacyFixture.workspace.totalMemoCount, 1);
+        expect(
+          legacyFixture.workspace.vaultErrorMessage,
+          contains('当前数据文件夹为不再支持的旧版格式，未做任何改动'),
+        );
+        final legacyEntries = legacyFixture.paths.defaultVaultDir
+            .listSync(recursive: true, followLinks: false)
+            .map((e) => e.path)
+            .toList();
+        expect(legacyEntries, hasLength(1));
+        expect(
+          legacyEntries.single,
+          endsWith(FileVaultLayout.vaultJsonFileName),
+        );
       },
     );
 

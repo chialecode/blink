@@ -222,9 +222,9 @@ class _BlinkVaultRulesSettingsSectionState
         widget.workspace.sync,
       ]),
       builder: (context, _) {
-        final isFileNative =
-            widget.workspace.isFileNativeMode && fileWorkspace.hasOpenVault;
-        if (!isFileNative) {
+        final hasVault =
+            widget.workspace.hasOpenVault && fileWorkspace.hasOpenVault;
+        if (!hasVault) {
           return Column(
             key: const Key('settings_vault_rules_unavailable'),
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -235,7 +235,7 @@ class _BlinkVaultRulesSettingsSectionState
               ),
               const SizedBox(height: 4),
               Text(
-                '升级或打开文件即正本数据文件夹后，可在此配置忽略规则、单文件同步大小上限、工作区元文档与目录作用域（保存于根目录 ${FileVaultLayout.rulesFileName}）。',
+                '打开数据文件夹后，可在此配置忽略规则、单文件同步大小上限、工作区元文档与目录作用域（保存于根目录 ${FileVaultLayout.rulesFileName}）。',
                 style: BlinkTypography.metaLabel(
                   tokens,
                   color: tokens.textMuted,

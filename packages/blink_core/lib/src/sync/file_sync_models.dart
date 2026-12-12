@@ -346,12 +346,3 @@ final class FileSyncRunResult {
   final int blobsDownloaded;
   final DateTime completedAtUtc;
 }
-
-/// Result of looking up a migrated file by its format 1 `legacy_entry_id` (`SPK-FV-05` §6.6).
-@immutable
-final class LegacyEntryFileMatch {
-  const LegacyEntryFileMatch({required this.file, this.migrationBaseSha256});
-
-  final VaultFileRecord file;
-  final String? migrationBaseSha256;
-}

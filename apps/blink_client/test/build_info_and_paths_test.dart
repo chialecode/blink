@@ -991,6 +991,20 @@ void main() {
         androidNoBackupFilesDir: appNoBackupDir,
       );
       expect(devPaths.isAndroidCoRooted, isTrue);
+      expect(devPaths.routesAppLocalIntoBlinkInternal, isTrue);
+      // DEC-040: Fresh Android co-rooted install routes app-local files into
+      // `<channelRoot>/.blink/` unconditionally even before `vault.json` exists.
+      expect(
+        devPaths.settingsDir.path,
+        '$appFilesDir/blink-dev/.blink/settings',
+      );
+      expect(devPaths.runDir.path, '$appFilesDir/blink-dev/.blink/run');
+      expect(devPaths.logsDir.path, '$appFilesDir/blink-dev/.blink/logs');
+      expect(
+        devPaths.shareInboxDir.path,
+        '$appFilesDir/blink-dev/.blink/share_inbox',
+      );
+      expect(Directory('$appFilesDir/blink-dev').existsSync(), isFalse);
       expect(devPaths.defaultVaultDir.path, '$appFilesDir/blink-dev');
       expect(
         devPaths.managedVaultsRootDir.path,

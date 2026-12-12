@@ -86,8 +86,12 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
       return;
     }
     _loadedConflictId = conflict.id;
-    _mergeController.text =
-        '${conflict.localBodyMd}\n\n---\n\n${conflict.remoteBodyMd}';
+    if (widget.sync.isTextualConflict(conflict)) {
+      _mergeController.text =
+          '${conflict.localBodyMd}\n\n---\n\n${conflict.remoteBodyMd}';
+    } else {
+      _mergeController.clear();
+    }
   }
 
   Future<void> _resolve(Future<SyncConflict?> Function() action) async {
@@ -105,7 +109,9 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
       }
       _loadedConflictId = null;
       if (widget.sync.openConflicts.isEmpty) {
-        Navigator.of(context).pop();
+        if (Navigator.of(context).canPop()) {
+          Navigator.of(context).pop();
+        }
       } else {
         setState(() {
           if (_selectedIndex >= widget.sync.openConflicts.length) {
@@ -181,7 +187,11 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
                     Align(
                       alignment: Alignment.centerRight,
                       child: FilledButton(
-                        onPressed: () => Navigator.of(context).pop(),
+                        onPressed: () {
+                          if (Navigator.of(context).canPop()) {
+                            Navigator.of(context).pop();
+                          }
+                        },
                         child: const Text('关闭'),
                       ),
                     ),
@@ -192,6 +202,8 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
 
             final safeIndex = _selectedIndex.clamp(0, conflicts.length - 1);
             final conflict = conflicts[safeIndex];
+            final displayPath = widget.sync.conflictDisplayPath(conflict);
+            final isTextual = widget.sync.isTextualConflict(conflict);
 
             return Column(
               mainAxisSize: MainAxisSize.min,
@@ -217,7 +229,9 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '来源设备：${conflict.remoteDeviceName} · 处理前双方全文均完整保留，不会丢失内容',
+                              displayPath != null
+                                  ? '文件：$displayPath · 来源设备：${conflict.remoteDeviceName} · 处理前双方内容均完整保留，不会丢失'
+                                  : '来源设备：${conflict.remoteDeviceName} · 处理前双方内容均完整保留，不会丢失',
                               style: BlinkTypography.metaLabel(tokens),
                             ),
                           ],
@@ -253,7 +267,11 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
                         tooltip: '暂不处理',
                         onPressed: _resolving
                             ? null
-                            : () => Navigator.of(context).pop(),
+                            : () {
+                                if (Navigator.of(context).canPop()) {
+                                  Navigator.of(context).pop();
+                                }
+                              },
                         icon: const Icon(Icons.close_rounded),
                       ),
                     ],
@@ -304,26 +322,35 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
                                   remoteCard,
                                 ],
                               ),
-                            const SizedBox(height: 14),
-                            Text(
-                              '手动合并内容（点击“合并保存后确认”后将保存为最新内容）',
-                              style: BlinkTypography.controlLabel(tokens),
-                            ),
-                            const SizedBox(height: 8),
-                            TextField(
-                              key: const Key('conflict_merge_editor'),
-                              controller: _mergeController,
-                              enabled: !_resolving,
-                              minLines: 4,
-                              maxLines: 8,
-                              style: BlinkTypography.editorBody(tokens),
-                              decoration: InputDecoration(
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                contentPadding: const EdgeInsets.all(12),
+                            if (isTextual) ...<Widget>[
+                              const SizedBox(height: 14),
+                              Text(
+                                '手动合并内容（点击“合并保存后确认”后将保存为最新内容）',
+                                style: BlinkTypography.controlLabel(tokens),
                               ),
-                            ),
+                              const SizedBox(height: 8),
+                              TextField(
+                                key: const Key('conflict_merge_editor'),
+                                controller: _mergeController,
+                                enabled: !_resolving,
+                                minLines: 4,
+                                maxLines: 8,
+                                style: BlinkTypography.editorBody(tokens),
+                                decoration: InputDecoration(
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  contentPadding: const EdgeInsets.all(12),
+                                ),
+                              ),
+                            ] else ...<Widget>[
+                              const SizedBox(height: 14),
+                              Text(
+                                '该冲突文件为非文本文件，不支持文本合并；请选择“保留本机”或“采用远端”以保留完整原始文件。',
+                                key: const Key('conflict_binary_notice'),
+                                style: BlinkTypography.metaLabel(tokens),
+                              ),
+                            ],
                             if (_errorText != null) ...<Widget>[
                               const SizedBox(height: 10),
                               Text(
@@ -370,18 +397,19 @@ class _BlinkSyncConflictDialogState extends State<BlinkSyncConflictDialog> {
                               ),
                         child: const Text('采用远端'),
                       ),
-                      FilledButton(
-                        key: const Key('conflict_merge_save_button'),
-                        onPressed: _resolving
-                            ? null
-                            : () => _resolve(
-                                () => widget.sync.resolveConflictCustomMerge(
-                                  conflict,
-                                  _mergeController.text,
+                      if (isTextual)
+                        FilledButton(
+                          key: const Key('conflict_merge_save_button'),
+                          onPressed: _resolving
+                              ? null
+                              : () => _resolve(
+                                  () => widget.sync.resolveConflictCustomMerge(
+                                    conflict,
+                                    _mergeController.text,
+                                  ),
                                 ),
-                              ),
-                        child: const Text('合并保存后确认'),
-                      ),
+                          child: const Text('合并保存后确认'),
+                        ),
                     ],
                   ),
                 ),

@@ -113,7 +113,6 @@ class _DragTestFixture {
       lifecycle: lifecycle,
       filePicker: _NoopFilePicker(),
       shellLauncher: RecordingOsShellLauncher(),
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();

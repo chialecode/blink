@@ -6,8 +6,8 @@ import 'package:cryptography/cryptography.dart' as cg;
 
 import '../bfm/bfm_engine.dart';
 import '../errors/blink_error.dart';
+import '../files/file_vault_layout.dart';
 import '../models/blink_models.dart';
-import '../storage/blob_store.dart';
 import '../utils/uuid_v7.dart';
 import 'sync_crypto.dart';
 import 'sync_models.dart';
@@ -43,10 +43,7 @@ abstract interface class RelayObjectStore {
 ///
 /// Storage layout (NEVER uploads live `blink.db`):
 /// - `vault.meta.enc`: encrypted vault metadata (`vault_id`, `channel`, `protocol_version`)
-/// - Protocol v2 (format 1):
-///   - `oplogs/<device_id>/<batch_uuidv7>.enc`: append-only immutable encrypted OpLog segments
-///   - `blobs/<hmac_id>.enc`: blinded content-addressed encrypted attachments
-/// - Protocol v3 (format 2 file-level sync, `SPK-FV-05` R3):
+/// - Protocol v3 (format 2 file-level sync, `DEC-040`):
 ///   - `v3/oplogs/<device_id>/<batch_uuidv7>.enc`: isolated append-only encrypted OpLog segments
 ///   - `v3/blobs/<hmac_id>.enc`: blinded encrypted single-segment object or segmented manifest
 ///   - `v3/blobs/<hmac_id>.seg.<000000>.enc`: E2EE segments for large files
@@ -61,8 +58,7 @@ final class EncryptedRelayTransport implements SyncTransport {
     required this.expectedChannel,
     required this.localDeviceId,
     this.excludePrivateFromRelay = true,
-    this.protocolVersion = currentSyncProtocolVersion,
-    this.allowUpgradeVaultMeta = false,
+    this.protocolVersion = currentFileSyncProtocolVersion,
     this.maxSegmentBytes = 1024 * 1024,
     SyncCrypto? cryptoEngine,
     SyncStateStore? stateStore,
@@ -73,7 +69,7 @@ final class EncryptedRelayTransport implements SyncTransport {
        _stateStore = stateStore ?? _InMemorySyncStateStore(),
        transportId = transportId ?? 'relay:${store.storeId}';
 
-  /// Creates an E2EE async relay transport configured for M5 format 2 file-level sync (`v3`).
+  /// Creates an E2EE async relay transport configured for format 2 file-level sync (`v3`).
   factory EncryptedRelayTransport.forFileSync({
     required RelayObjectStore store,
     required SyncMasterKey masterKey,
@@ -81,7 +77,6 @@ final class EncryptedRelayTransport implements SyncTransport {
     required BlinkChannel expectedChannel,
     required String localDeviceId,
     bool excludePrivateFromRelay = true,
-    bool allowUpgradeVaultMeta = false,
     int maxSegmentBytes = 1024 * 1024,
     SyncCrypto? cryptoEngine,
     SyncStateStore? stateStore,
@@ -94,7 +89,6 @@ final class EncryptedRelayTransport implements SyncTransport {
     localDeviceId: localDeviceId,
     excludePrivateFromRelay: excludePrivateFromRelay,
     protocolVersion: currentFileSyncProtocolVersion,
-    allowUpgradeVaultMeta: allowUpgradeVaultMeta,
     maxSegmentBytes: maxSegmentBytes,
     cryptoEngine: cryptoEngine,
     stateStore: stateStore,
@@ -110,15 +104,10 @@ final class EncryptedRelayTransport implements SyncTransport {
   /// Physical `#private` relay exclusion switch (`INV-03`, `AC-05`, default `true`).
   final bool excludePrivateFromRelay;
 
-  /// Sync wire protocol version (`2` for M4 format 1, `3` for M5 format 2).
+  /// Sync wire protocol version (`3` for format 2 file-level sync).
   final int protocolVersion;
 
-  /// When `true` and an existing `vault.meta.enc` carries an older protocol
-  /// version (`proto < protocolVersion`), [checkHealth] atomically upgrades
-  /// `vault.meta.enc` first before any `v3/` objects are written (`SPK-FV-05` R3).
-  final bool allowUpgradeVaultMeta;
-
-  /// Maximum plaintext bytes per E2EE blob segment for protocol v3+.
+  /// Maximum plaintext bytes per E2EE blob segment.
   final int maxSegmentBytes;
 
   final SyncCrypto _crypto;
@@ -130,13 +119,9 @@ final class EncryptedRelayTransport implements SyncTransport {
   static const String _vaultMetaKey = 'vault.meta.enc';
   static const int _segmentedManifestSentinel = 0xFFFF;
 
-  String get _oplogPrefix => protocolVersion >= currentFileSyncProtocolVersion
-      ? 'v$protocolVersion/oplogs'
-      : 'oplogs';
+  String get _oplogPrefix => 'v$protocolVersion/oplogs';
 
-  String get _blobPrefix => protocolVersion >= currentFileSyncProtocolVersion
-      ? 'v$protocolVersion/blobs'
-      : 'blobs';
+  String get _blobPrefix => 'v$protocolVersion/blobs';
 
   @override
   final String transportId;
@@ -184,30 +169,6 @@ final class EncryptedRelayTransport implements SyncTransport {
         );
       }
       if (proto != protocolVersion) {
-        if (allowUpgradeVaultMeta && proto < protocolVersion) {
-          final upgradedMeta = <String, Object?>{
-            ...decoded,
-            'vault_id': relayVaultId,
-            'channel': channel.wireValue,
-            'protocol_version': protocolVersion,
-            'upgraded_at': DateTime.now().toUtc().toIso8601String(),
-          };
-          final upgradedBytes = await _crypto.encryptJsonObject(
-            payload: upgradedMeta,
-            key: metaKey,
-            aadContext: _vaultMetaKey,
-          );
-          await store.putBytes(_vaultMetaKey, upgradedBytes);
-          _canonicalRelayVaultId = relayVaultId;
-          return SyncPeerHealth(
-            channel: channel,
-            protocolVersion: protocolVersion,
-            vaultId: relayVaultId,
-            deviceId: transportId,
-            deviceName: 'Encrypted Relay (${store.storeId})',
-            latestSeqId: 0,
-          );
-        }
         throw BlinkException(
           code: BlinkErrorCode.protocolMismatch,
           message:
@@ -459,7 +420,7 @@ final class EncryptedRelayTransport implements SyncTransport {
 
   @override
   Future<bool> hasBlob(String sha256) async {
-    if (!isValidBlobSha256(sha256)) {
+    if (!isLowerHexSha256(sha256)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Invalid blob SHA-256 digest',
@@ -478,7 +439,7 @@ final class EncryptedRelayTransport implements SyncTransport {
     required Uint8List bytes,
     required String mimeType,
   }) async {
-    if (!isValidBlobSha256(sha256)) {
+    if (!isLowerHexSha256(sha256)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Invalid blob SHA-256 digest',
@@ -506,8 +467,7 @@ final class EncryptedRelayTransport implements SyncTransport {
       vaultId: vaultId,
     );
 
-    if (protocolVersion >= currentFileSyncProtocolVersion &&
-        bytes.length > maxSegmentBytes) {
+    if (bytes.length > maxSegmentBytes) {
       final segmentHashes = <String>[];
       var segIndex = 0;
       for (var offset = 0; offset < bytes.length; offset += maxSegmentBytes) {
@@ -555,7 +515,7 @@ final class EncryptedRelayTransport implements SyncTransport {
     int startOffset = 0,
     int? endOffsetInclusive,
   }) async {
-    if (!isValidBlobSha256(sha256)) {
+    if (!isLowerHexSha256(sha256)) {
       throw BlinkException(
         code: BlinkErrorCode.invalidArgument,
         message: 'Invalid blob SHA-256 digest',
@@ -769,9 +729,7 @@ final class EncryptedRelayTransport implements SyncTransport {
       '$_blobPrefix/$blinded.seg.${index.toString().padLeft(6, '0')}.enc';
 
   String _deviceWatermarkKey(String remoteDeviceId) =>
-      protocolVersion >= currentFileSyncProtocolVersion
-      ? 'relay_wm_v$protocolVersion:$transportId:$remoteDeviceId'
-      : 'relay_wm:$transportId:$remoteDeviceId';
+      'relay_wm_v$protocolVersion:$transportId:$remoteDeviceId';
 
   static const BfmEngine _bfm = BfmEngine();
 

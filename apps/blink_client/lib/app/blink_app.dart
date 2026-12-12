@@ -17,7 +17,6 @@ class BlinkApp extends StatefulWidget {
   const BlinkApp({
     required this.controller,
     this.workspaceController,
-    this.initialVault,
     this.initialFileVault,
     this.filePicker,
     this.shellLauncher,
@@ -25,14 +24,12 @@ class BlinkApp extends StatefulWidget {
     this.initialDestination,
     this.initialSettingsCategory = SettingsCategory.general,
     this.initialNoteEditorMode,
-    this.enableMirrorExporter = true,
     this.themeMode = ThemeMode.system,
     super.key,
   });
 
   final DesktopLifecycleController controller;
   final BlinkWorkspaceController? workspaceController;
-  final VaultManager? initialVault;
   final FileVault? initialFileVault;
   final BlinkFilePicker? filePicker;
   final OsShellLauncher? shellLauncher;
@@ -40,7 +37,6 @@ class BlinkApp extends StatefulWidget {
   final BlinkNavDestination? initialDestination;
   final SettingsCategory initialSettingsCategory;
   final NoteEditorMode? initialNoteEditorMode;
-  final bool enableMirrorExporter;
   final ThemeMode themeMode;
 
   @override
@@ -63,14 +59,12 @@ class _BlinkAppState extends State<BlinkApp> {
         filePicker: widget.filePicker,
         shellLauncher: widget.shellLauncher,
         openerRegistry: widget.openerRegistry,
-        initialVault: widget.initialVault,
         initialFileVault: widget.initialFileVault,
         initialDestination: widget.initialDestination,
         initialSettingsCategory: widget.initialSettingsCategory,
         initialNoteEditorMode:
             widget.initialNoteEditorMode ??
             widget.controller.settings.defaultNoteEditorMode,
-        enableMirrorExporter: widget.enableMirrorExporter,
       );
       _ownsWorkspace = true;
       unawaited(_workspace.initialize());

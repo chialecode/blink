@@ -101,7 +101,6 @@ class _MultiVaultUiFixture {
     SettingsCategory initialSettingsCategory = SettingsCategory.general,
     bool isMobilePlatform = false,
     bool lockWithEnvOverride = false,
-    bool createLegacyFormat1 = false,
   }) async {
     final tempRoot = Directory.systemTemp.createTempSync('blink_mv_ui_');
     final dataRoot = Directory('${tempRoot.path}${Platform.pathSeparator}data')
@@ -115,18 +114,6 @@ class _MultiVaultUiFixture {
       vaultDirOverride: lockedVaultDir,
     );
     paths.defaultVaultDir.createSync(recursive: true);
-
-    if (createLegacyFormat1) {
-      final legacy = await VaultManager.open(
-        VaultConfig(
-          vaultDir: paths.defaultVaultDir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      await legacy.raw.createEntry(bodyMd: '旧版库小记内容');
-      await legacy.checkpointAndClose();
-    }
 
     final lifecycle = DesktopLifecycleController(
       buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
@@ -156,7 +143,6 @@ class _MultiVaultUiFixture {
       syncController: syncController,
       initialDestination: initialDestination,
       initialSettingsCategory: initialSettingsCategory,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: isMobilePlatform,
     );
     await workspace.initialize();
@@ -901,74 +887,6 @@ void main() {
         tester.view.physicalSize = const Size(360, 800);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'legacy Format 1 explorer sidebar also surfaces vault switcher header and switches cleanly to Format 2 vault',
-      (WidgetTester tester) async {
-        tester.view.devicePixelRatio = 1.0;
-        tester.view.physicalSize = const Size(1280, 800);
-        addTearDown(tester.view.reset);
-
-        final fixture = await tester.runAsync(
-          () => _MultiVaultUiFixture.create(
-            initialDestination: BlinkNavDestination.explorer,
-            createLegacyFormat1: true,
-          ),
-        );
-        addTearDown(() async => tester.runAsync(fixture!.dispose));
-
-        late RegisteredVaultEntry format2Entry;
-        await tester.runAsync(() async {
-          final f2Dir = fixture!.createSiblingFormat2VaultSync(
-            'modern_f2_vault',
-            files: const <String, String>{'新版笔记.md': '# 新版笔记'},
-          );
-          format2Entry = (await fixture.workspace.registerExistingVault(
-            path: f2Dir.path,
-            displayName: '新版文件库',
-            switchImmediately: false,
-          ))!;
-        });
-
-        await tester.pumpWidget(
-          BlinkApp(
-            controller: fixture!.lifecycle,
-            workspaceController: fixture.workspace,
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        expect(fixture.workspace.isLegacyFormat1, isTrue);
-        expect(
-          find.byKey(const Key('legacy_explorer_sidebar')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const Key('explorer_vault_switcher')),
-          findsOneWidget,
-        );
-
-        await tester.tap(find.byKey(const Key('explorer_vault_switcher')));
-        await tester.pumpAndSettle();
-        final epochBeforeF2Switch = fixture.workspace.vaultSwitchEpoch;
-        await tester.tap(
-          find.byKey(Key('explorer_vault_menu_item_${format2Entry.id}')),
-        );
-        await drainRealIo(
-          tester,
-          until: () =>
-              fixture.workspace.vaultSwitchEpoch > epochBeforeF2Switch &&
-              find
-                  .byKey(const Key('file_tree_row_新版笔记.md'))
-                  .evaluate()
-                  .isNotEmpty,
-        );
-
-        expect(fixture.workspace.isFileNativeMode, isTrue);
-        expect(find.byKey(const Key('file_explorer_sidebar')), findsOneWidget);
-        expect(find.byKey(const Key('file_tree_row_新版笔记.md')), findsOneWidget);
       },
     );
   });

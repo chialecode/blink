@@ -690,8 +690,10 @@ class ChangeScopeAndTieringTests(unittest.TestCase):
             (pkg_dir / "lib" / f"{pkg}.dart").write_text("int ok() => 1;\n", encoding="utf-8", newline="\n")
         core_test = self.root / "packages" / "blink_core" / "test"
         (core_test / "files").mkdir(parents=True)
+        (core_test / "sync").mkdir(parents=True)
         (core_test / "files" / "file_privacy_isolation_test.dart").write_text("// p0\n", encoding="utf-8", newline="\n")
-        (core_test / "vault_and_isolation_test.dart").write_text("// p0\n", encoding="utf-8", newline="\n")
+        (core_test / "files" / "file_vault_open_test.dart").write_text("// p0\n", encoding="utf-8", newline="\n")
+        (core_test / "sync" / "file_sync_relay_and_mobile_test.dart").write_text("// p0\n", encoding="utf-8", newline="\n")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -819,7 +821,7 @@ class ChangeScopeAndTieringTests(unittest.TestCase):
         self.assertEqual(by_name["dart-analyze"].status, "not-run")
         self.assertEqual(by_name["dart-test"].status, "passed")
         self.assertIn("blink_sanitizer", by_name["dart-test"].detail)
-        self.assertIn("blink_core(P0:2)", by_name["dart-test"].detail)
+        self.assertIn("blink_core(P0:3)", by_name["dart-test"].detail)
         self.assertNotIn("blink_cli", by_name["dart-test"].detail)
         self.assertEqual(by_name["flutter-analyze"].status, "passed")
         self.assertEqual(by_name["flutter-test"].status, "passed")

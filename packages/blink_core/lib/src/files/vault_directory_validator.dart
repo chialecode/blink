@@ -6,10 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
 import '../errors/blink_error.dart';
-import '../migration/migration_log_store.dart';
-import '../migration/migration_models.dart';
 import '../models/blink_models.dart';
-import '../vault/vault_schema.dart';
 import 'file_vault_layout.dart';
 import 'file_vault_meta.dart';
 import 'file_vault_models.dart';
@@ -60,11 +57,8 @@ enum VaultInspectionStatus {
   /// Valid format 2 file-native vault matching `expectedChannel`.
   readyFormat2,
 
-  /// Valid format 1 database vault matching `expectedChannel`.
-  readyFormat1,
-
   /// Directory exists and is readable, with no `vault.json` and no `.blink/`
-  /// or format 1 `db/blink.db` (eligible for initializing a new vault).
+  /// (eligible for initializing a new format 2 vault).
   emptyOrUnregistered,
 
   /// Directory does not exist on disk (or its drive/volume is unmounted).
@@ -82,11 +76,11 @@ enum VaultInspectionStatus {
   /// `vault.json` belongs to the opposite BLINK channel (`INV-06`).
   channelMismatch,
 
+  /// `vault.json` uses an obsolete unsupported format (`< 2`, `DEC-040`).
+  unsupportedFormat,
+
   /// `format_version` or `schema_version` exceeds what this build supports.
   requiresNewerBlink,
-
-  /// `.blink/migration.json` reports an unfinished `committing`/`rolling_back`.
-  migrationInProgress,
 
   /// Internal SQLite `vault_meta` identity disagrees with root `vault.json`.
   dbIdentityMismatch,
@@ -135,13 +129,9 @@ final class VaultInspectionResult {
   final String? errorMessage;
   final String? conflictingPath;
 
-  bool get isReady =>
-      status == VaultInspectionStatus.readyFormat2 ||
-      status == VaultInspectionStatus.readyFormat1;
+  bool get isReady => status == VaultInspectionStatus.readyFormat2;
 
   bool get isFormat2 => status == VaultInspectionStatus.readyFormat2;
-
-  bool get isFormat1 => status == VaultInspectionStatus.readyFormat1;
 }
 
 /// Complete registration validation outcome combining registry overlap checks,
@@ -412,38 +402,13 @@ abstract final class VaultDirectoryValidator {
           path_rules.toExtendedLengthPath(layout.mainDbFile.path),
         ) ==
         FileSystemEntityType.file;
-    final legacyMainDbFile = File(p.join(normalizedDir.path, 'db', 'blink.db'));
-    final hasFormat1Db =
-        _safeEntityTypeSync(
-          path_rules.toExtendedLengthPath(legacyMainDbFile.path),
-        ) ==
-        FileSystemEntityType.file;
     final hasRulesFile =
         _safeEntityTypeSync(
           path_rules.toExtendedLengthPath(layout.rulesFile.path),
         ) ==
         FileSystemEntityType.file;
 
-    // 1. Check unfinished migration/rollback commit before touching DB state.
-    final migrationPhase = MigrationLogStore.probePhaseSync(normalizedDir);
-    if (migrationPhase == MigrationPhase.committing ||
-        migrationPhase == MigrationPhase.rollingBack) {
-      return VaultInspectionResult(
-        directory: normalizedDir,
-        canonicalPath: canonical,
-        status: VaultInspectionStatus.migrationInProgress,
-        hasInternalDir: hasInternalDir,
-        hasMainDb: hasFormat2Db || hasFormat1Db,
-        hasRulesFile: hasRulesFile,
-        errorCode: BlinkErrorCode.ioError,
-        diagnosticCode: FileVaultDiagnosticCodes.vaultMigrationInProgress,
-        errorMessage:
-            'Vault has an incomplete migration (${migrationPhase!.wireValue}); '
-            'open it directly to finish recovery',
-      );
-    }
-
-    // 2. Optional bidirectional nested-vault checks (`INV-06`).
+    // 1. Optional bidirectional nested-vault checks (`INV-06`).
     if (checkAncestors) {
       final ancestor = await findAncestorVaultRoot(normalizedDir);
       if (ancestor != null) {
@@ -452,7 +417,7 @@ abstract final class VaultDirectoryValidator {
           canonicalPath: canonical,
           status: VaultInspectionStatus.nestedVaultConflict,
           hasInternalDir: hasInternalDir,
-          hasMainDb: hasFormat2Db || hasFormat1Db,
+          hasMainDb: hasFormat2Db,
           hasRulesFile: hasRulesFile,
           errorCode: BlinkErrorCode.invalidArgument,
           diagnosticCode: FileVaultDiagnosticCodes.nestedVault,
@@ -469,7 +434,7 @@ abstract final class VaultDirectoryValidator {
           canonicalPath: canonical,
           status: VaultInspectionStatus.nestedVaultConflict,
           hasInternalDir: hasInternalDir,
-          hasMainDb: hasFormat2Db || hasFormat1Db,
+          hasMainDb: hasFormat2Db,
           hasRulesFile: hasRulesFile,
           errorCode: BlinkErrorCode.invalidArgument,
           diagnosticCode: FileVaultDiagnosticCodes.vaultContainsNestedVault,
@@ -479,21 +444,21 @@ abstract final class VaultDirectoryValidator {
       }
     }
 
-    // 3. Probe root `vault.json` (read-only).
+    // 2. Probe root `vault.json` (read-only).
     final probe = await FileVaultMetaStore.probe(
       File(path_rules.toExtendedLengthPath(layout.vaultJsonFile.path)),
     );
 
     switch (probe.kind) {
       case VaultJsonKind.missing:
-        if (hasInternalDir || hasFormat1Db) {
+        if (hasInternalDir) {
           return VaultInspectionResult(
             directory: normalizedDir,
             canonicalPath: canonical,
             status: VaultInspectionStatus.vaultJsonMissing,
             probe: probe,
             hasInternalDir: hasInternalDir,
-            hasMainDb: hasFormat2Db || hasFormat1Db,
+            hasMainDb: hasFormat2Db,
             hasRulesFile: hasRulesFile,
             errorCode: BlinkErrorCode.ioError,
             diagnosticCode: FileVaultDiagnosticCodes.vaultJsonMissing,
@@ -522,12 +487,32 @@ abstract final class VaultDirectoryValidator {
           formatVersion: probe.formatVersion,
           schemaVersion: probe.schemaVersion,
           hasInternalDir: hasInternalDir,
-          hasMainDb: hasFormat2Db || hasFormat1Db,
+          hasMainDb: hasFormat2Db,
           hasRulesFile: hasRulesFile,
           errorCode: BlinkErrorCode.ioError,
           diagnosticCode: FileVaultDiagnosticCodes.vaultJsonInvalid,
           errorMessage:
               'vault.json is invalid (${probe.error}); left untouched',
+        );
+
+      case VaultJsonKind.unsupportedLegacy:
+        return VaultInspectionResult(
+          directory: normalizedDir,
+          canonicalPath: canonical,
+          status: VaultInspectionStatus.unsupportedFormat,
+          probe: probe,
+          vaultId: probe.vaultId,
+          channel: probe.channel,
+          formatVersion: probe.formatVersion,
+          schemaVersion: probe.schemaVersion,
+          hasInternalDir: hasInternalDir,
+          hasMainDb: hasFormat2Db,
+          hasRulesFile: hasRulesFile,
+          errorCode: BlinkErrorCode.protocolMismatch,
+          diagnosticCode: FileVaultDiagnosticCodes.unsupportedVaultFormat,
+          errorMessage:
+              'Vault uses unsupported legacy format_version=${probe.formatVersion}; '
+              'BLINK only supports format $fileVaultFormatVersion (left untouched)',
         );
 
       case VaultJsonKind.newer:
@@ -541,92 +526,12 @@ abstract final class VaultDirectoryValidator {
           formatVersion: probe.formatVersion,
           schemaVersion: probe.schemaVersion,
           hasInternalDir: hasInternalDir,
-          hasMainDb: hasFormat2Db || hasFormat1Db,
+          hasMainDb: hasFormat2Db,
           hasRulesFile: hasRulesFile,
           errorCode: BlinkErrorCode.protocolMismatch,
           diagnosticCode: FileVaultDiagnosticCodes.requiresNewerBlink,
           errorMessage:
               'Vault requires a newer BLINK (format=${probe.formatVersion})',
-        );
-
-      case VaultJsonKind.format1:
-        final schemaVersion = probe.schemaVersion!;
-        if (schemaVersion > currentVaultSchemaVersion) {
-          return VaultInspectionResult(
-            directory: normalizedDir,
-            canonicalPath: canonical,
-            status: VaultInspectionStatus.requiresNewerBlink,
-            probe: probe,
-            vaultId: probe.vaultId,
-            channel: probe.channel,
-            formatVersion: probe.formatVersion,
-            schemaVersion: schemaVersion,
-            hasInternalDir: hasInternalDir,
-            hasMainDb: hasFormat1Db,
-            hasRulesFile: hasRulesFile,
-            errorCode: BlinkErrorCode.protocolMismatch,
-            diagnosticCode: FileVaultDiagnosticCodes.requiresNewerBlink,
-            errorMessage:
-                'Format 1 vault requires a newer BLINK (schema=$schemaVersion)',
-          );
-        }
-        if (probe.channel != expectedChannel) {
-          return VaultInspectionResult(
-            directory: normalizedDir,
-            canonicalPath: canonical,
-            status: VaultInspectionStatus.channelMismatch,
-            probe: probe,
-            vaultId: probe.vaultId,
-            channel: probe.channel,
-            formatVersion: probe.formatVersion,
-            schemaVersion: schemaVersion,
-            hasInternalDir: hasInternalDir,
-            hasMainDb: hasFormat1Db,
-            hasRulesFile: hasRulesFile,
-            errorCode: BlinkErrorCode.channelMismatch,
-            errorMessage:
-                'Vault channel "${probe.channel?.wireValue}" does not match '
-                'expected channel "${expectedChannel.wireValue}"',
-          );
-        }
-        if (checkDbIdentity && hasFormat1Db) {
-          final dbIssue = _verifyDbIdentityReadOnly(
-            dbFile: legacyMainDbFile,
-            expectedVaultId: probe.vaultId!,
-            expectedChannel: expectedChannel,
-            maxSchemaVersion: currentVaultSchemaVersion,
-          );
-          if (dbIssue != null) {
-            return VaultInspectionResult(
-              directory: normalizedDir,
-              canonicalPath: canonical,
-              status: dbIssue.status,
-              probe: probe,
-              vaultId: probe.vaultId,
-              channel: probe.channel,
-              formatVersion: probe.formatVersion,
-              schemaVersion: schemaVersion,
-              hasInternalDir: hasInternalDir,
-              hasMainDb: true,
-              hasRulesFile: hasRulesFile,
-              errorCode: dbIssue.errorCode,
-              diagnosticCode: dbIssue.diagnosticCode,
-              errorMessage: dbIssue.message,
-            );
-          }
-        }
-        return VaultInspectionResult(
-          directory: normalizedDir,
-          canonicalPath: canonical,
-          status: VaultInspectionStatus.readyFormat1,
-          probe: probe,
-          vaultId: probe.vaultId,
-          channel: probe.channel,
-          formatVersion: probe.formatVersion,
-          schemaVersion: schemaVersion,
-          hasInternalDir: hasInternalDir,
-          hasMainDb: hasFormat1Db,
-          hasRulesFile: hasRulesFile,
         );
 
       case VaultJsonKind.format2:
@@ -742,7 +647,6 @@ abstract final class VaultDirectoryValidator {
     required Iterable<RegisteredVaultRef> existingVaults,
     required bool allowCreateNew,
     String? ignoreRegistrationId,
-    bool allowFormat1Existing = true,
     bool allowInitializePlainFolder = false,
     bool checkDbIdentity = true,
     bool? caseInsensitive,
@@ -884,7 +788,6 @@ abstract final class VaultDirectoryValidator {
             inspection: inspection,
           );
         case VaultInspectionStatus.readyFormat2:
-        case VaultInspectionStatus.readyFormat1:
         case VaultInspectionStatus.vaultJsonMissing:
           return VaultRegistrationValidation(
             isValid: false,
@@ -897,8 +800,8 @@ abstract final class VaultDirectoryValidator {
         case VaultInspectionStatus.directoryUnreadable:
         case VaultInspectionStatus.vaultJsonInvalid:
         case VaultInspectionStatus.channelMismatch:
+        case VaultInspectionStatus.unsupportedFormat:
         case VaultInspectionStatus.requiresNewerBlink:
-        case VaultInspectionStatus.migrationInProgress:
         case VaultInspectionStatus.dbIdentityMismatch:
         case VaultInspectionStatus.nestedVaultConflict:
         case VaultInspectionStatus.ioError:
@@ -920,20 +823,6 @@ abstract final class VaultDirectoryValidator {
           isValid: true,
           inspection: inspection,
         );
-      case VaultInspectionStatus.readyFormat1:
-        if (allowFormat1Existing) {
-          return VaultRegistrationValidation(
-            isValid: true,
-            inspection: inspection,
-          );
-        }
-        return VaultRegistrationValidation(
-          isValid: false,
-          inspection: inspection,
-          errorCode: BlinkErrorCode.protocolMismatch,
-          diagnosticCode: FileVaultDiagnosticCodes.format1RequiresMigration,
-          errorMessage: 'Vault is format 1 and requires migration',
-        );
       case VaultInspectionStatus.emptyOrUnregistered:
         if (allowInitializePlainFolder) {
           return VaultRegistrationValidation(
@@ -953,8 +842,8 @@ abstract final class VaultDirectoryValidator {
       case VaultInspectionStatus.vaultJsonMissing:
       case VaultInspectionStatus.vaultJsonInvalid:
       case VaultInspectionStatus.channelMismatch:
+      case VaultInspectionStatus.unsupportedFormat:
       case VaultInspectionStatus.requiresNewerBlink:
-      case VaultInspectionStatus.migrationInProgress:
       case VaultInspectionStatus.dbIdentityMismatch:
       case VaultInspectionStatus.nestedVaultConflict:
       case VaultInspectionStatus.ioError:

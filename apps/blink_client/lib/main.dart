@@ -155,8 +155,6 @@ Future<void> main(List<String> args) async {
     filePicker: createDefaultBlinkFilePicker(quietOverride: options.quiet),
     shellLauncher: createDefaultOsShellLauncher(quietOverride: options.quiet),
     syncController: syncController,
-    enableMirrorExporter:
-        !options.quiet && !Platform.isAndroid && !Platform.isIOS,
   );
   await workspaceController.initialize();
 

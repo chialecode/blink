@@ -97,54 +97,13 @@ class _TestFixture {
   static Future<_TestFixture> create({
     BlinkNavDestination? initialDestination,
     SettingsCategory initialSettingsCategory = SettingsCategory.general,
-    bool createLegacyFormat1 = false,
-    bool migrateToFormat2InRollbackWindow = false,
-    bool useVaultDirOverride = false,
     NoteEditorMode initialNoteEditorMode = NoteEditorMode.source,
   }) async {
     final tempRoot = Directory.systemTemp.createTempSync('blink_75_test_');
     final dataRoot = Directory('${tempRoot.path}${Platform.pathSeparator}data')
       ..createSync(recursive: true);
-    final overrideVaultDir = useVaultDirOverride
-        ? (Directory('${tempRoot.path}${Platform.pathSeparator}override_vault')
-            ..createSync(recursive: true))
-        : null;
-    final paths = BlinkPaths(
-      dataRoot: dataRoot,
-      vaultDirOverride: overrideVaultDir,
-    );
-    final vaultDir = (overrideVaultDir ?? paths.defaultVaultDir)
-      ..createSync(recursive: true);
-
-    if (createLegacyFormat1 || migrateToFormat2InRollbackWindow) {
-      const deviceId = '019392a0-0000-7000-8000-000000000750';
-      final legacyVault = await VaultManager.open(
-        VaultConfig(
-          vaultDir: vaultDir,
-          expectedChannel: BlinkChannel.blinkDev,
-          deviceId: deviceId,
-          deviceName: 'Test-Host-75',
-          enableMirrorExporter: false,
-        ),
-      );
-      await legacyVault.raw.createEntry(bodyMd: '旧版格式小记内容');
-      await legacyVault.raw.createEntry(
-        bodyMd: '# 旧版长笔记\n\n迁移前正文',
-        entryKind: EntryKind.diary,
-      );
-      await legacyVault.checkpointAndClose();
-
-      if (migrateToFormat2InRollbackWindow) {
-        await const VaultMigrationService().migrate(
-          MigrationConfig(
-            vaultDir: vaultDir,
-            expectedChannel: BlinkChannel.blinkDev,
-            localDeviceId: deviceId,
-            localDeviceName: 'Test-Host-75',
-          ),
-        );
-      }
-    }
+    final paths = BlinkPaths(dataRoot: dataRoot);
+    paths.defaultVaultDir.createSync(recursive: true);
 
     final lifecycle = DesktopLifecycleController(
       buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
@@ -163,7 +122,6 @@ class _TestFixture {
       initialDestination: initialDestination,
       initialSettingsCategory: initialSettingsCategory,
       initialNoteEditorMode: initialNoteEditorMode,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();
@@ -499,6 +457,107 @@ void main() {
       expect(fv.index.byId(created[2].fileId)!.isDeleted, isTrue);
       expect(fv.index.byId(created[3].fileId)!.isDeleted, isTrue);
     });
+
+    testWidgets(
+      'P1 regression (#89): mixed bulk external delete restore keeps unrecoverable binaries pending and deduplicates occupied paths without overwriting new files',
+      (WidgetTester tester) async {
+        final fixture = await tester.runAsync(_TestFixture.create);
+        addTearDown(() async => tester.runAsync(fixture!.dispose));
+
+        final controller = BlinkExternalChangesController();
+        addTearDown(controller.dispose);
+
+        final binFileIds = <String>[];
+        await tester.runAsync(() async {
+          await controller.bindVault(
+            fixture!.fileVault,
+            fileWorkspace: fixture.workspace.fileWorkspace,
+          );
+          for (var i = 0; i < 18; i++) {
+            final res = await fixture.fileVault.writer.writeString(
+              '笔记/混合批量_$i.md',
+              '# 混合批量 $i\n原始文本内容 $i\n',
+              origin: RevisionOrigin.app,
+            );
+            if (res.fileId != null) {
+              await fixture.fileVault.derivations.deriveFile(res.fileId!);
+            }
+          }
+          for (var i = 0; i < 4; i++) {
+            final binFile = fixture.fileVault.layout.fileOf('附件/媒体_$i.bin');
+            binFile.parent.createSync(recursive: true);
+            binFile.writeAsBytesSync(<int>[0x89, 0x50, 0x4E, i]);
+          }
+          await fixture.fileVault.scanAndDerive();
+          for (final rec in fixture.fileVault.index.activeUnder('附件')) {
+            if (rec.osRelPath.endsWith('.bin')) {
+              binFileIds.add(rec.fileId);
+            }
+          }
+          controller.refreshFromVault();
+
+          // Externally delete all 22 files -> triggers bulk delete batch (>20).
+          for (var i = 0; i < 18; i++) {
+            fixture.fileVault.layout.fileOf('笔记/混合批量_$i.md').deleteSync();
+          }
+          for (var i = 0; i < 4; i++) {
+            fixture.fileVault.layout.fileOf('附件/媒体_$i.bin').deleteSync();
+          }
+          await fixture.fileVault.scanAndDerive();
+          controller.refreshFromVault();
+        });
+
+        expect(binFileIds, hasLength(4));
+        expect(controller.bulkDeleteBatches, hasLength(1));
+        final batchId = controller.bulkDeleteBatches.first.batchId;
+        expect(controller.bulkDeleteBatches.first.items.length, 22);
+
+        // User creates a brand-new file at `笔记/混合批量_0.md` before restoring.
+        await tester.runAsync(() async {
+          fixture!.fileVault.layout
+              .fileOf('笔记/混合批量_0.md')
+              .writeAsStringSync('# 全新文件\n绝不能被恢复覆盖\n');
+        });
+
+        final summary = (await tester.runAsync(
+          () => controller.restoreBulkDeleteBatchFromHistory(batchId),
+        ))!;
+        expect(summary.restoredCount, 18);
+        expect(summary.unrecoverableCount, 4);
+
+        // 1. Newly created file at occupied path MUST remain untouched, and
+        //    recovered history written to a deduplicated sibling path.
+        expect(
+          fixture!.fileVault.layout.fileOf('笔记/混合批量_0.md').readAsStringSync(),
+          '# 全新文件\n绝不能被恢复覆盖\n',
+        );
+        final dedupedMatches = fixture.fileVault.layout
+            .directoryOf('笔记')
+            .listSync()
+            .whereType<File>()
+            .where((f) {
+              final name = f.uri.pathSegments.last;
+              return name.startsWith('混合批量_0') && name != '混合批量_0.md';
+            })
+            .toList();
+        expect(dedupedMatches, hasLength(1));
+        expect(dedupedMatches.first.readAsStringSync(), '# 混合批量 0\n原始文本内容 0\n');
+
+        // 2. Unrecoverable 4 binary files MUST stay in pending_external_deletes
+        //    and NOT be silently tombstoned by a subsequent scan.
+        expect(controller.bulkDeleteBatches, hasLength(1));
+        expect(controller.bulkDeleteBatches.first.items.length, 4);
+
+        await tester.runAsync(() async {
+          await fixture.fileVault.scanAndDerive();
+        });
+        for (final binId in binFileIds) {
+          final rec = fixture.fileVault.index.byId(binId);
+          expect(rec, isNotNull);
+          expect(rec!.isDeleted, isFalse);
+        }
+      },
+    );
   });
 
   group('M5 #75 Sticky Privacy Downgrade Review (取消私密 vs 保持私密并写回标记)', () {
@@ -1177,284 +1236,6 @@ void main() {
         expect(utf8.decode(restoredLocalBytes!), unsavedLocalText);
       },
     );
-  });
-
-  group('M5 #75 Vault AGENTS.md Generator (Confirmation Dialog & Zero Privacy Leak)', () {
-    testWidgets(
-      'requires privacy confirmation dialog before writing AGENTS.md and guarantees zero user content, tags, or private filenames',
-      (WidgetTester tester) async {
-        tester.view.devicePixelRatio = 1.0;
-        tester.view.physicalSize = const Size(1280, 820);
-        addTearDown(tester.view.reset);
-
-        final fixture = await tester.runAsync(
-          () => _TestFixture.create(
-            initialDestination: BlinkNavDestination.settings,
-            initialSettingsCategory: SettingsCategory.filesAndFolders,
-          ),
-        );
-        addTearDown(() async => tester.runAsync(fixture!.dispose));
-
-        const secretNoteBody = '绝密财务密码_UNIQUE_BODY_9911';
-        const secretTag = '#secret_tag_8822';
-        const secretFileName = '绝密私人日记_7733';
-
-        await tester.runAsync(() async {
-          final fv = fixture!.fileVault;
-          await fv.repository.createNote(
-            title: secretFileName,
-            bodyMd:
-                '# $secretFileName\n$secretNoteBody\n$secretTag\n#private\n',
-            privacyLocked: true,
-          );
-          await fv.privacy.setFolderPrivate('绝密文件夹_6644', isPrivate: true);
-          await fv.repository.createNote(
-            title: '普通公开笔记_5555',
-            bodyMd: '# 普通公开笔记_5555\n普通内容_XYZ #public_tag_4444\n',
-          );
-          fixture.lifecycle.updateFileFolderSettings(
-            blinksFolder: '闪念日志',
-            defaultNotesFolder: '长文笔记',
-            attachmentsFolder: '资料附件',
-            attachmentPlacement: AttachmentPlacement.noteSubfolder,
-          );
-          await fixture.workspace.fileWorkspace.refreshAll();
-        });
-
-        final agentsFile = File(
-          fixture!.fileVault.layout.absolutePathOf('AGENTS.md'),
-        );
-        expect(agentsFile.existsSync(), isFalse);
-
-        await tester.pumpWidget(
-          BlinkApp(
-            controller: fixture.lifecycle,
-            workspaceController: fixture.workspace,
-          ),
-        );
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('settings_generate_agents_md_button')),
-        );
-
-        await tester.ensureVisible(
-          find.byKey(const Key('settings_generate_agents_md_button')),
-        );
-        await tester.tap(
-          find.byKey(const Key('settings_generate_agents_md_button')),
-        );
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('generate_agents_md_dialog')),
-        );
-
-        // Confirmation dialog must appear with explicit external-AI privacy warning.
-        expect(
-          find.byKey(const Key('generate_agents_md_dialog')),
-          findsOneWidget,
-        );
-        expect(find.textContaining('私密文件均会被直接读取此目录的外部 AI 看到'), findsOneWidget);
-        expectNoForbiddenJargon(tester, 'generate_agents_md_dialog');
-
-        // Canceling must NOT create AGENTS.md.
-        await tester.tap(
-          find.byKey(const Key('generate_agents_md_cancel_button')),
-        );
-        await pumpUntilGone(
-          tester,
-          find.byKey(const Key('generate_agents_md_dialog')),
-        );
-        expect(agentsFile.existsSync(), isFalse);
-
-        // Confirming writes AGENTS.md atomically.
-        await tester.tap(
-          find.byKey(const Key('settings_generate_agents_md_button')),
-        );
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('generate_agents_md_confirm_button')),
-        );
-        await tester.tap(
-          find.byKey(const Key('generate_agents_md_confirm_button')),
-        );
-        await pumpUntil(tester, () => agentsFile.existsSync());
-
-        expect(agentsFile.existsSync(), isTrue);
-        final generated = agentsFile.readAsStringSync();
-
-        // Must reflect active folder/link settings and core rules.
-        expect(generated, contains('闪念日志'));
-        expect(generated, contains('长文笔记'));
-        expect(generated, contains('笔记所在目录下的'));
-        expect(generated, contains('[['));
-        expect(generated, contains('#private'));
-        expect(generated, contains('.blink/'));
-        expect(generated, contains('提案'));
-
-        // Hard privacy invariant: ZERO user note content, tag stats, or private filenames!
-        expect(generated, isNot(contains(secretNoteBody)));
-        expect(generated, isNot(contains(secretTag)));
-        expect(generated, isNot(contains(secretFileName)));
-        expect(generated, isNot(contains('绝密文件夹_6644')));
-        expect(generated, isNot(contains('普通公开笔记_5555')));
-        expect(generated, isNot(contains('public_tag_4444')));
-        expect(
-          generated,
-          VaultAgentsDocGenerator.renderTemplate(
-            fixture.lifecycle.settings.fileVaultFolders,
-          ),
-        );
-      },
-    );
-  });
-
-  group('M5 #75 Desktop Shell & Settings Entry for #71 Migration / 30-Day Rollback', () {
-    testWidgets(
-      'format 1 vault exposes desktop migration entry in rail, explorer, and settings and opens BlinkMigrationPage',
-      (WidgetTester tester) async {
-        tester.view.devicePixelRatio = 1.0;
-        tester.view.physicalSize = const Size(1280, 820);
-        addTearDown(tester.view.reset);
-
-        final fixture = await tester.runAsync(
-          () => _TestFixture.create(
-            createLegacyFormat1: true,
-            initialDestination: BlinkNavDestination.explorer,
-          ),
-        );
-        addTearDown(() async => tester.runAsync(fixture!.dispose));
-
-        expect(fixture!.workspace.requiresMigration, isTrue);
-
-        await tester.pumpWidget(
-          BlinkApp(
-            controller: fixture.lifecycle,
-            workspaceController: fixture.workspace,
-          ),
-        );
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('desktop_rail_migration_entry')),
-        );
-
-        expect(
-          find.byKey(const Key('desktop_rail_migration_entry')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const Key('legacy_sidebar_open_migration_button')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const Key('desktop_legacy_explorer_migration_bar')),
-          findsOneWidget,
-        );
-
-        // Open BlinkMigrationPage from desktop rail entry.
-        await tester.tap(find.byKey(const Key('desktop_rail_migration_entry')));
-        await _drainIo(
-          tester,
-          until: () => find
-              .byKey(const Key('migration_run_dry_run_btn'))
-              .evaluate()
-              .isNotEmpty,
-        );
-        expect(find.byKey(const Key('migration_page_dialog')), findsOneWidget);
-        expect(
-          find.byKey(const Key('migration_run_dry_run_btn')),
-          findsOneWidget,
-        );
-
-        // Close migration dialog and verify Settings → 存储与备份 also mounts entry.
-        await tester.tap(find.byTooltip('关闭'));
-        await pumpUntilGone(
-          tester,
-          find.byKey(const Key('migration_run_dry_run_btn')),
-        );
-
-        fixture.workspace.openSettingsCategory(SettingsCategory.storage);
-        await _drainIo(
-          tester,
-          until: () => find
-              .byKey(const Key('settings_migration_entry_card'))
-              .evaluate()
-              .isNotEmpty,
-        );
-        expect(
-          find.byKey(const Key('settings_migration_entry_card')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const Key('settings_open_migration_button')),
-          findsOneWidget,
-        );
-      },
-    );
-
-    testWidgets(
-      'format 2 vault inside 30-day rollback window exposes rollback entry in desktop rail and Settings -> 存储与备份',
-      (WidgetTester tester) async {
-        tester.view.devicePixelRatio = 1.0;
-        tester.view.physicalSize = const Size(1280, 820);
-        addTearDown(tester.view.reset);
-
-        final fixture = await tester.runAsync(
-          () => _TestFixture.create(
-            migrateToFormat2InRollbackWindow: true,
-            initialDestination: BlinkNavDestination.settings,
-            initialSettingsCategory: SettingsCategory.storage,
-          ),
-        );
-        addTearDown(() async => tester.runAsync(fixture!.dispose));
-
-        expect(fixture!.workspace.isFileNativeMode, isTrue);
-        expect(fixture.workspace.requiresMigration, isFalse);
-
-        await tester.pumpWidget(
-          BlinkApp(
-            controller: fixture.lifecycle,
-            workspaceController: fixture.workspace,
-          ),
-        );
-        await _drainIo(
-          tester,
-          until: () => find
-              .byKey(const Key('settings_migration_entry_card'))
-              .evaluate()
-              .isNotEmpty,
-        );
-
-        expect(
-          find.byKey(const Key('desktop_rail_migration_entry')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const Key('settings_migration_entry_card')),
-          findsOneWidget,
-        );
-        expect(find.text('迁移 30 天回滚窗口与旧档管理'), findsOneWidget);
-        expect(find.textContaining('约剩余'), findsOneWidget);
-
-        await tester.ensureVisible(
-          find.byKey(const Key('settings_open_migration_button')),
-        );
-        await tester.tap(
-          find.byKey(const Key('settings_open_migration_button')),
-        );
-        await _drainIo(
-          tester,
-          until: () => find
-              .byKey(const Key('migration_rollback_card'))
-              .evaluate()
-              .isNotEmpty,
-        );
-        expect(
-          find.byKey(const Key('migration_rollback_card')),
-          findsOneWidget,
-        );
-        expect(find.byKey(const Key('migration_rollback_btn')), findsOneWidget);
-      },
-    );
 
     testWidgets(
       'P0 regression (#89): switching module (dispose) or switching file (didUpdateWidget) during active external conflict preserves unsaved edits in sticky-private conflict copy',
@@ -1701,110 +1482,11 @@ void main() {
         );
       },
     );
+  });
 
+  group('M5 #75 Vault AGENTS.md Generator (Confirmation Dialog & Zero Privacy Leak)', () {
     testWidgets(
-      'P1 regression (#89): mixed bulk external delete restore keeps unrecoverable binaries pending and deduplicates occupied paths without overwriting new files',
-      (WidgetTester tester) async {
-        final fixture = await tester.runAsync(_TestFixture.create);
-        addTearDown(() async => tester.runAsync(fixture!.dispose));
-
-        final controller = BlinkExternalChangesController();
-        addTearDown(controller.dispose);
-
-        final binFileIds = <String>[];
-        await tester.runAsync(() async {
-          await controller.bindVault(
-            fixture!.fileVault,
-            fileWorkspace: fixture.workspace.fileWorkspace,
-          );
-          for (var i = 0; i < 18; i++) {
-            final res = await fixture.fileVault.writer.writeString(
-              '笔记/混合批量_$i.md',
-              '# 混合批量 $i\n原始文本内容 $i\n',
-              origin: RevisionOrigin.app,
-            );
-            if (res.fileId != null) {
-              await fixture.fileVault.derivations.deriveFile(res.fileId!);
-            }
-          }
-          for (var i = 0; i < 4; i++) {
-            final binFile = fixture.fileVault.layout.fileOf('附件/媒体_$i.bin');
-            binFile.parent.createSync(recursive: true);
-            binFile.writeAsBytesSync(<int>[0x89, 0x50, 0x4E, i]);
-          }
-          await fixture.fileVault.scanAndDerive();
-          for (final rec in fixture.fileVault.index.activeUnder('附件')) {
-            if (rec.osRelPath.endsWith('.bin')) {
-              binFileIds.add(rec.fileId);
-            }
-          }
-          controller.refreshFromVault();
-
-          // Externally delete all 22 files -> triggers bulk delete batch (>20).
-          for (var i = 0; i < 18; i++) {
-            fixture.fileVault.layout.fileOf('笔记/混合批量_$i.md').deleteSync();
-          }
-          for (var i = 0; i < 4; i++) {
-            fixture.fileVault.layout.fileOf('附件/媒体_$i.bin').deleteSync();
-          }
-          await fixture.fileVault.scanAndDerive();
-          controller.refreshFromVault();
-        });
-
-        expect(binFileIds, hasLength(4));
-        expect(controller.bulkDeleteBatches, hasLength(1));
-        final batchId = controller.bulkDeleteBatches.first.batchId;
-        expect(controller.bulkDeleteBatches.first.items.length, 22);
-
-        // User creates a brand-new file at `笔记/混合批量_0.md` before restoring.
-        await tester.runAsync(() async {
-          fixture!.fileVault.layout
-              .fileOf('笔记/混合批量_0.md')
-              .writeAsStringSync('# 全新文件\n绝不能被恢复覆盖\n');
-        });
-
-        final summary = (await tester.runAsync(
-          () => controller.restoreBulkDeleteBatchFromHistory(batchId),
-        ))!;
-        expect(summary.restoredCount, 18);
-        expect(summary.unrecoverableCount, 4);
-
-        // 1. Newly created file at occupied path MUST remain untouched, and
-        //    recovered history written to a deduplicated sibling path.
-        expect(
-          fixture!.fileVault.layout.fileOf('笔记/混合批量_0.md').readAsStringSync(),
-          '# 全新文件\n绝不能被恢复覆盖\n',
-        );
-        final dedupedMatches = fixture.fileVault.layout
-            .directoryOf('笔记')
-            .listSync()
-            .whereType<File>()
-            .where((f) {
-              final name = f.uri.pathSegments.last;
-              return name.startsWith('混合批量_0') && name != '混合批量_0.md';
-            })
-            .toList();
-        expect(dedupedMatches, hasLength(1));
-        expect(dedupedMatches.first.readAsStringSync(), '# 混合批量 0\n原始文本内容 0\n');
-
-        // 2. Unrecoverable 4 binary files MUST stay in pending_external_deletes
-        //    and NOT be silently tombstoned by a subsequent scan.
-        expect(controller.bulkDeleteBatches, hasLength(1));
-        expect(controller.bulkDeleteBatches.first.items.length, 4);
-
-        await tester.runAsync(() async {
-          await fixture.fileVault.scanAndDerive();
-        });
-        for (final binId in binFileIds) {
-          final rec = fixture.fileVault.index.byId(binId);
-          expect(rec, isNotNull);
-          expect(rec!.isDeleted, isFalse);
-        }
-      },
-    );
-
-    testWidgets(
-      'P1 regression (#89): showBlinkMigrationDialog hot-switches format 1 -> format 2 -> rollback format 1 cleanly even under BLINK_VAULT_DIR override',
+      'requires privacy confirmation dialog before writing AGENTS.md and guarantees zero user content, tags, or private filenames',
       (WidgetTester tester) async {
         tester.view.devicePixelRatio = 1.0;
         tester.view.physicalSize = const Size(1280, 820);
@@ -1812,17 +1494,42 @@ void main() {
 
         final fixture = await tester.runAsync(
           () => _TestFixture.create(
-            createLegacyFormat1: true,
-            useVaultDirOverride: true,
-            initialDestination: BlinkNavDestination.notes,
+            initialDestination: BlinkNavDestination.settings,
+            initialSettingsCategory: SettingsCategory.filesAndFolders,
           ),
         );
         addTearDown(() async => tester.runAsync(fixture!.dispose));
 
-        expect(fixture!.paths.hasVaultDirOverride, isTrue);
-        expect(fixture.workspace.hasOpenVault, isTrue);
-        expect(fixture.workspace.isLegacyFormat1, isTrue);
-        expect(fixture.workspace.requiresMigration, isTrue);
+        const secretNoteBody = '绝密财务密码_UNIQUE_BODY_9911';
+        const secretTag = '#secret_tag_8822';
+        const secretFileName = '绝密私人日记_7733';
+
+        await tester.runAsync(() async {
+          final fv = fixture!.fileVault;
+          await fv.repository.createNote(
+            title: secretFileName,
+            bodyMd:
+                '# $secretFileName\n$secretNoteBody\n$secretTag\n#private\n',
+            privacyLocked: true,
+          );
+          await fv.privacy.setFolderPrivate('绝密文件夹_6644', isPrivate: true);
+          await fv.repository.createNote(
+            title: '普通公开笔记_5555',
+            bodyMd: '# 普通公开笔记_5555\n普通内容_XYZ #public_tag_4444\n',
+          );
+          fixture.lifecycle.updateFileFolderSettings(
+            blinksFolder: '闪念日志',
+            defaultNotesFolder: '长文笔记',
+            attachmentsFolder: '资料附件',
+            attachmentPlacement: AttachmentPlacement.noteSubfolder,
+          );
+          await fixture.workspace.fileWorkspace.refreshAll();
+        });
+
+        final agentsFile = File(
+          fixture!.fileVault.layout.absolutePathOf('AGENTS.md'),
+        );
+        expect(agentsFile.existsSync(), isFalse);
 
         await tester.pumpWidget(
           BlinkApp(
@@ -1832,104 +1539,76 @@ void main() {
         );
         await pumpUntilFound(
           tester,
-          find.byKey(const Key('desktop_rail_migration_entry')),
+          find.byKey(const Key('settings_generate_agents_md_button')),
         );
 
-        // Open migration dialog from desktop left rail.
-        await tester.tap(find.byKey(const Key('desktop_rail_migration_entry')));
-        await _drainIo(
-          tester,
-          until: () => find
-              .byKey(const Key('migration_run_dry_run_btn'))
-              .evaluate()
-              .isNotEmpty,
-        );
-
-        // Step 1: Dry-run rehearsal.
-        await tester.tap(find.byKey(const Key('migration_run_dry_run_btn')));
-        await _drainIo(
-          tester,
-          until: () => find
-              .byKey(const Key('migration_start_btn'))
-              .evaluate()
-              .isNotEmpty,
-        );
-
-        // Step 2: Confirm and execute format 1 -> format 2 migration.
         await tester.ensureVisible(
-          find.byKey(const Key('migration_start_btn')),
-        );
-        await tester.tap(find.byKey(const Key('migration_start_btn')));
-        await pumpUntilFound(
-          tester,
-          find.byKey(const Key('migration_confirm_execute_dialog_btn')),
+          find.byKey(const Key('settings_generate_agents_md_button')),
         );
         await tester.tap(
-          find.byKey(const Key('migration_confirm_execute_dialog_btn')),
+          find.byKey(const Key('settings_generate_agents_md_button')),
         );
-        await _drainIo(
-          tester,
-          until: () =>
-              fixture.workspace.isFileNativeMode &&
-              find
-                  .byKey(const Key('migration_rollback_btn'))
-                  .evaluate()
-                  .isNotEmpty,
-        );
-
-        // Workspace MUST have hot-reopened in format 2 under BLINK_VAULT_DIR
-        // without touching customVaultPath!
-        expect(
-          fixture.workspace.hasOpenVault,
-          isTrue,
-          reason:
-              'vaultError=${fixture.workspace.vaultErrorMessage} banner=${fixture.workspace.bannerMessage}',
-        );
-        expect(fixture.workspace.isFileNativeMode, isTrue);
-        expect(fixture.workspace.requiresMigration, isFalse);
-        expect(fixture.lifecycle.settings.customVaultPath, isNull);
-        expect(
-          fixture.workspace.fileVault!.index
-              .activeUnder('')
-              .where((r) => r.kind == VaultFileKind.markdown)
-              .isNotEmpty,
-          isTrue,
-        );
-
-        // Step 3: Execute 30-day rollback inside the same dialog -> format 1.
-        await tester.ensureVisible(
-          find.byKey(const Key('migration_rollback_btn')),
-        );
-        await tester.tap(find.byKey(const Key('migration_rollback_btn')));
         await pumpUntilFound(
           tester,
-          find.byKey(const Key('migration_confirm_rollback_dialog_btn')),
-        );
-        await tester.tap(
-          find.byKey(const Key('migration_confirm_rollback_dialog_btn')),
-        );
-        await _drainIo(
-          tester,
-          until: () =>
-              fixture.workspace.isLegacyFormat1 &&
-              find
-                  .byKey(const Key('migration_run_dry_run_btn'))
-                  .evaluate()
-                  .isNotEmpty,
+          find.byKey(const Key('generate_agents_md_dialog')),
         );
 
-        // Workspace MUST have hot-reopened back into format 1 cleanly!
+        // Confirmation dialog must appear with explicit external-AI privacy warning.
         expect(
-          fixture.workspace.hasOpenVault,
-          isTrue,
-          reason:
-              'vaultError=${fixture.workspace.vaultErrorMessage} banner=${fixture.workspace.bannerMessage}',
+          find.byKey(const Key('generate_agents_md_dialog')),
+          findsOneWidget,
         );
-        expect(fixture.workspace.isLegacyFormat1, isTrue);
-        expect(fixture.workspace.requiresMigration, isTrue);
-        expect(fixture.lifecycle.settings.customVaultPath, isNull);
-        expect(fixture.workspace.vault, isNotNull);
-        expect(fixture.workspace.vault!.isOpen, isTrue);
+        expect(find.textContaining('私密文件均会被直接读取此目录的外部 AI 看到'), findsOneWidget);
+        expectNoForbiddenJargon(tester, 'generate_agents_md_dialog');
+
+        // Canceling must NOT create AGENTS.md.
+        await tester.tap(
+          find.byKey(const Key('generate_agents_md_cancel_button')),
+        );
+        await pumpUntilGone(
+          tester,
+          find.byKey(const Key('generate_agents_md_dialog')),
+        );
+        expect(agentsFile.existsSync(), isFalse);
+
+        // Confirming writes AGENTS.md atomically.
+        await tester.tap(
+          find.byKey(const Key('settings_generate_agents_md_button')),
+        );
+        await pumpUntilFound(
+          tester,
+          find.byKey(const Key('generate_agents_md_confirm_button')),
+        );
+        await tester.tap(
+          find.byKey(const Key('generate_agents_md_confirm_button')),
+        );
+        await pumpUntil(tester, () => agentsFile.existsSync());
+
+        expect(agentsFile.existsSync(), isTrue);
+        final generated = agentsFile.readAsStringSync();
+
+        // Must reflect active folder/link settings and core rules.
+        expect(generated, contains('闪念日志'));
+        expect(generated, contains('长文笔记'));
+        expect(generated, contains('笔记所在目录下的'));
+        expect(generated, contains('[['));
+        expect(generated, contains('#private'));
+        expect(generated, contains('.blink/'));
+        expect(generated, contains('提案'));
+
+        // Hard privacy invariant: ZERO user note content, tag stats, or private filenames!
+        expect(generated, isNot(contains(secretNoteBody)));
+        expect(generated, isNot(contains(secretTag)));
+        expect(generated, isNot(contains(secretFileName)));
+        expect(generated, isNot(contains('绝密文件夹_6644')));
+        expect(generated, isNot(contains('普通公开笔记_5555')));
+        expect(generated, isNot(contains('public_tag_4444')));
+        expect(
+          generated,
+          VaultAgentsDocGenerator.renderTemplate(
+            fixture.lifecycle.settings.fileVaultFolders,
+          ),
+        );
       },
     );
   });

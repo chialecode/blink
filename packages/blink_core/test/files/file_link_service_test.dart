@@ -59,27 +59,25 @@ void main() {
         placementOverride: AttachmentPlacement.noteSubfolder,
       );
 
-      // Prepare a migrated file carrying `legacy_entry_id`.
-      final legacyEntryUuid = generateUuidV7();
+      // Prepare a note targeted by `[[entry:<fileId>|...]]` syntax.
       final legacyBookUuid = generateUuidV7();
       final missingLegacyUuid = generateUuidV7();
       final aiCardUuid = generateUuidV7();
 
-      final migratedFile = await vault.layout
-          .fileOf('笔记/迁移旧条.md')
+      final targetFile = await vault.layout
+          .fileOf('笔记/目标条目.md')
           .create(recursive: true);
-      await migratedFile.writeAsString('# 迁移旧条\n');
-      final migratedBytes = await migratedFile.readAsBytes();
-      final migratedRec = vault.index.insert(
+      await targetFile.writeAsString('# 目标条目\n');
+      final targetBytes = await targetFile.readAsBytes();
+      final targetRec = vault.index.insert(
         NewVaultFile(
-          osRelPath: '笔记/迁移旧条.md',
-          byteSize: migratedBytes.length,
-          mtimeMs: migratedFile.statSync().modified.millisecondsSinceEpoch,
-          contentSha256: sha256OfBytes(migratedBytes),
-          legacyEntryId: legacyEntryUuid,
+          osRelPath: '笔记/目标条目.md',
+          byteSize: targetBytes.length,
+          mtimeMs: targetFile.statSync().modified.millisecondsSinceEpoch,
+          contentSha256: sha256OfBytes(targetBytes),
         ),
       );
-      await vault.derivations.deriveFile(migratedRec.fileId);
+      await vault.derivations.deriveFile(targetRec.fileId);
 
       final hub = await vault.repository.createNote(
         title: '索引',
@@ -92,7 +90,7 @@ void main() {
             '4. 相对标准链：[同级](./同级参考.md)\n'
             '5. 带括号相对图片：![图1](附件/截图 (2).png)\n'
             '6. URL编码图片：![图2](附件/%E6%88%AA%E5%9B%BE%20%282%29.png)\n'
-            '7. 旧条目解析：[[entry:$legacyEntryUuid|旧条]]\n'
+            '7. 条目ID解析：[[entry:${targetRec.fileId}|旧条]]\n'
             '8. 旧条目失效：[[entry:$missingLegacyUuid|不存在]]\n'
             '9. 旧书目失效：[[book:$legacyBookUuid#p12|旧书]]\n'
             '10. 旧 Blob 解析：![](blink-blob://${parenImg.file.contentSha256})\n'
@@ -139,10 +137,10 @@ void main() {
       expect(byLine(6).resolutionStatus, FileLinkResolutionStatus.resolved);
       expect(byLine(6).targetFileId, parenImg.file.fileId);
 
-      // Line 7: legacy entry resolved via `legacy_entry_id`.
+      // Line 7: `[[entry:<fileId>]]` resolved directly via `file_id`.
       expect(byLine(7).syntaxKind, BfmRawLinkKind.legacyEntry);
       expect(byLine(7).resolutionStatus, FileLinkResolutionStatus.resolved);
-      expect(byLine(7).targetFileId, migratedRec.fileId);
+      expect(byLine(7).targetFileId, targetRec.fileId);
 
       // Lines 8 & 9: unresolved legacy links carry legacy diagnostic.
       expect(byLine(8).resolutionStatus, FileLinkResolutionStatus.broken);

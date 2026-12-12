@@ -395,43 +395,42 @@ void main() {
           FileVaultDiagnosticCodes.dbIdentityMismatch,
         );
 
-        // 9. Format 1 ready.
-        final f1Dir = Directory(p.join(tempRoot.path, 'valid_f1'));
-        final f1 = await VaultManager.open(
-          VaultConfig(
-            vaultDir: f1Dir,
-            expectedChannel: BlinkChannel.blinkDev,
-            enableMirrorExporter: false,
-          ),
-        );
-        final f1Id = f1.metadata.vaultId;
-        await f1.checkpointAndClose();
+        // 9. Unsupported legacy format 1 vault -> rejected with zero disk diff.
+        final f1Dir = Directory(p.join(tempRoot.path, 'legacy_f1'));
+        await f1Dir.create(recursive: true);
+        final f1Id = generateUuidV7();
+        final f1VaultJson = jsonEncode(<String, Object?>{
+          'format_version': 1,
+          'schema_version': 2,
+          'vault_id': f1Id,
+          'channel': BlinkChannel.blinkDev.wireValue,
+          'created_at_utc': DateTime.utc(2026, 11, 20).toIso8601String(),
+        });
+        await File(p.join(f1Dir.path, 'vault.json')).writeAsString(f1VaultJson);
+        final f1Sentinel = File(p.join(f1Dir.path, 'db', 'sentinel.txt'));
+        await f1Sentinel.parent.create(recursive: true);
+        await f1Sentinel.writeAsString('legacy-untouched');
 
-        final f1Ok = await VaultDirectoryValidator.inspect(
+        final f1Res = await VaultDirectoryValidator.inspect(
           f1Dir,
           expectedChannel: BlinkChannel.blinkDev,
           checkDbIdentity: true,
         );
-        expect(f1Ok.status, VaultInspectionStatus.readyFormat1);
-        expect(f1Ok.isFormat1, isTrue);
-        expect(f1Ok.vaultId, f1Id);
-
-        // 10. Incomplete migration (`committing`).
-        final migDir = Directory(p.join(tempRoot.path, 'migrating_vault'));
-        final migVault = await FileVault.create(f2Config(migDir));
-        await migVault.close();
-        await File(
-          p.join(migDir.path, '.blink', 'migration.json'),
-        ).writeAsString(jsonEncode(<String, Object?>{'phase': 'committing'}));
-        final migRes = await VaultDirectoryValidator.inspect(
-          migDir,
-          expectedChannel: BlinkChannel.blinkDev,
-        );
-        expect(migRes.status, VaultInspectionStatus.migrationInProgress);
+        expect(f1Res.status, VaultInspectionStatus.unsupportedFormat);
+        expect(f1Res.isReady, isFalse);
+        expect(f1Res.errorCode, BlinkErrorCode.protocolMismatch);
         expect(
-          migRes.diagnosticCode,
-          FileVaultDiagnosticCodes.vaultMigrationInProgress,
+          f1Res.diagnosticCode,
+          FileVaultDiagnosticCodes.unsupportedVaultFormat,
         );
+        expect(f1Res.vaultId, f1Id);
+        // Zero disk writes on legacy vault directory.
+        expect(Directory(p.join(f1Dir.path, '.blink')).existsSync(), isFalse);
+        expect(
+          await File(p.join(f1Dir.path, 'vault.json')).readAsString(),
+          f1VaultJson,
+        );
+        expect(await f1Sentinel.readAsString(), 'legacy-untouched');
       },
     );
   });
@@ -572,6 +571,47 @@ void main() {
               allowInitializePlainFolder: true,
             );
         expect(addPlainOptIn.isValid, isTrue);
+
+        // Legacy format 1 vault rejected for both add-existing and create-new with zero writes.
+        final legacyDir = Directory(p.join(tempRoot.path, 'reg_legacy_f1'));
+        await legacyDir.create(recursive: true);
+        final legacyJson = jsonEncode(<String, Object?>{
+          'format_version': 1,
+          'schema_version': 2,
+          'vault_id': generateUuidV7(),
+          'channel': BlinkChannel.blinkDev.wireValue,
+          'created_at_utc': DateTime.utc(2026, 11, 20).toIso8601String(),
+        });
+        await File(p.join(legacyDir.path, 'vault.json'))
+            .writeAsString(legacyJson);
+
+        for (final allowCreate in const <bool>[false, true]) {
+          final legacyRes =
+              await VaultDirectoryValidator.validateForRegistration(
+                candidateDir: legacyDir,
+                expectedChannel: BlinkChannel.blinkDev,
+                existingVaults: existing,
+                allowCreateNew: allowCreate,
+              );
+          expect(legacyRes.isValid, isFalse);
+          expect(
+            legacyRes.inspection.status,
+            VaultInspectionStatus.unsupportedFormat,
+          );
+          expect(legacyRes.errorCode, BlinkErrorCode.protocolMismatch);
+          expect(
+            legacyRes.diagnosticCode,
+            FileVaultDiagnosticCodes.unsupportedVaultFormat,
+          );
+        }
+        expect(
+          Directory(p.join(legacyDir.path, '.blink')).existsSync(),
+          isFalse,
+        );
+        expect(
+          await File(p.join(legacyDir.path, 'vault.json')).readAsString(),
+          legacyJson,
+        );
       },
     );
 

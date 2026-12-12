@@ -305,7 +305,6 @@ class _MobileTestFixture {
       shellLauncher: shellLauncher,
       syncController: syncController,
       initialDestination: initialDestination,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: true,
     );
     await workspace.initialize();
@@ -394,7 +393,7 @@ void main() {
         final fixture = await tester.runAsync(_MobileTestFixture.create);
         addTearDown(() async => tester.runAsync(fixture!.dispose));
 
-        expect(fixture!.workspace.isFileNativeMode, isTrue);
+        expect(fixture!.workspace.hasOpenVault, isTrue);
         // Mobile home stays 小记 (`DEC-037`).
         expect(fixture.workspace.destination, BlinkNavDestination.memos);
 
@@ -1849,78 +1848,5 @@ void main() {
       expect(sync.hasOpenFileVault, isFalse);
       expect(sync.fileSyncEngine, isNull);
     });
-
-    testWidgets(
-      'legacy format 1 vault on < 600px preserves legacy 笔记 (nav_notes) mobile bottom nav tab',
-      (WidgetTester tester) async {
-        tester.view.devicePixelRatio = 1.0;
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.padding = const FakeViewPadding(top: 44, bottom: 34);
-        addTearDown(tester.view.reset);
-
-        final tempRoot = Directory.systemTemp.createTempSync(
-          'blink_legacy_m5_76_',
-        );
-        addTearDown(() {
-          if (tempRoot.existsSync()) {
-            try {
-              tempRoot.deleteSync(recursive: true);
-            } catch (_) {}
-          }
-        });
-
-        late DesktopLifecycleController lifecycle;
-        late BlinkWorkspaceController workspace;
-        await tester.runAsync(() async {
-          final dataRoot = Directory(
-            '${tempRoot.path}${Platform.pathSeparator}data',
-          )..createSync(recursive: true);
-          final paths = BlinkPaths(dataRoot: dataRoot);
-          paths.defaultVaultDir.createSync(recursive: true);
-
-          lifecycle = DesktopLifecycleController(
-            buildInfo: BlinkBuildInfo.normalized(channel: 'blink-dev'),
-            paths: paths,
-            settingsStore: DesktopSettingsStore(
-              file: paths.desktopSettingsFile,
-            ),
-            windowAdapter: _NoopWindowAdapter(),
-            trayAdapter: _NoopTrayAdapter(),
-          );
-          await lifecycle.initializeStartup(
-            const LaunchOptions(mode: LaunchMode.normal, quiet: true),
-          );
-          workspace = BlinkWorkspaceController(
-            lifecycle: lifecycle,
-            filePicker: const NoopBlinkFilePicker(),
-            enableMirrorExporter: false,
-            preferLegacyFormat1ForNewVault: true,
-            isMobilePlatformOverride: true,
-          );
-          await workspace.initialize();
-        });
-
-        addTearDown(() async {
-          await tester.runAsync(() async {
-            await workspace.flushAndCloseForShutdown();
-            workspace.dispose();
-            lifecycle.dispose();
-          });
-        });
-
-        expect(workspace.isLegacyFormat1, isTrue);
-
-        await tester.pumpWidget(
-          BlinkApp(controller: lifecycle, workspaceController: workspace),
-        );
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(const Key('mobile_bottom_nav')), findsOneWidget);
-        expect(find.byKey(const Key('nav_notes')), findsOneWidget);
-        expect(find.byKey(const Key('nav_explorer')), findsNothing);
-        expect(find.text('笔记'), findsOneWidget);
-        expect(tester.takeException(), isNull);
-      },
-    );
   });
 }

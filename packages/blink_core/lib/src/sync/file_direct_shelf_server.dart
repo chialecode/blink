@@ -27,9 +27,9 @@ final class _ActivePairingCode {
 /// Embedded pure-Dart `shelf` HTTP/SSE direct sync server for M5 format 2
 /// file-native vaults (`X-Blink-Protocol: 3`, `docs/design/file-vault.md` §9).
 ///
-/// Serves the same `/api/v1/*` direct sync contract as `DirectShelfServer`
-/// while enforcing `currentFileSyncProtocolVersion` (`3`), rejecting older v2
-/// clients with HTTP `426 protocol_mismatch` + upgrade guidance, and streaming
+/// Serves the `/api/v1/*` direct sync contract while enforcing
+/// `currentFileSyncProtocolVersion` (`3`), rejecting older v2 clients with
+/// HTTP `426 protocol_mismatch` + upgrade guidance, and streaming
 /// content-addressed file blobs with HTTP `206` `Range` support directly from
 /// vault files / history / trash / staging.
 final class FileDirectShelfServer {

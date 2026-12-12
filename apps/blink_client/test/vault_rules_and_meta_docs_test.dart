@@ -122,7 +122,6 @@ class _RulesUiFixture {
       shellLauncher: RecordingOsShellLauncher(),
       initialDestination: initialDestination,
       initialSettingsCategory: initialSettingsCategory,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();
@@ -686,7 +685,6 @@ void main() {
         // 3. Open Search modal: default search excludes AGENTS.md & Generated/report.md;
         //    one-click toggle includes both while STILL isolating `#private` (`INV-03`).
         final searchController = BlinkSearchController(
-          vaultProvider: () => null,
           fileVaultProvider: () => fixture.vault,
           debounce: Duration.zero,
         );

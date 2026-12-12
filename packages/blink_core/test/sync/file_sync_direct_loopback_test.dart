@@ -92,7 +92,7 @@ void main() {
       final legacyV2Client = DirectShelfTransport(
         baseUri: v3Server.baseUri,
         expectedChannel: BlinkChannel.blinkDev,
-        protocolVersion: currentSyncProtocolVersion, // 2
+        protocolVersion: 2,
       );
       addTearDown(legacyV2Client.close);
 
@@ -117,22 +117,31 @@ void main() {
         ),
       );
 
-      // New v3 client connecting to legacy format 1 (v2) server -> rejected cleanly!
-      final legacyF1Vault = await VaultManager.open(
-        VaultConfig(
-          vaultDir: Directory(p.join(tempRoot.path, 'legacy-f1')),
-          expectedChannel: BlinkChannel.blinkDev,
-          deviceName: 'Legacy-V2-Host',
-          enableMirrorExporter: false,
-        ),
-      );
-      addTearDown(legacyF1Vault.checkpointAndClose);
-      final legacyV2Server = DirectShelfServer(vault: legacyF1Vault);
-      await legacyV2Server.start(host: '127.0.0.1', port: 0);
-      addTearDown(legacyV2Server.stop);
+      // New v3 client connecting to a legacy v2 peer -> rejected cleanly!
+      final legacyV2Stub = await HttpServer.bind('127.0.0.1', 0);
+      legacyV2Stub.listen((req) async {
+        req.response.statusCode = 200;
+        req.response.headers.set(
+          HttpHeaders.contentTypeHeader,
+          'application/json; charset=utf-8',
+        );
+        req.response.write(
+          jsonEncode(<String, Object?>{
+            'ok': true,
+            'channel': BlinkChannel.blinkDev.wireValue,
+            'protocol_version': 2,
+            'vault_id': generateUuidV7(),
+            'device_id': generateUuidV7(),
+            'device_name': 'Legacy-V2-Host',
+            'latest_seq_id': 0,
+          }),
+        );
+        await req.response.close();
+      });
+      addTearDown(() => legacyV2Stub.close(force: true));
 
       final v3ClientToLegacy = DirectShelfTransport.forFileSync(
-        baseUri: legacyV2Server.baseUri,
+        baseUri: Uri.parse('http://127.0.0.1:${legacyV2Stub.port}'),
         expectedChannel: BlinkChannel.blinkDev,
       );
       addTearDown(v3ClientToLegacy.close);
@@ -918,7 +927,7 @@ void main() {
       expect(nodeB.vault.trash.listItems().length, equals(22));
     });
 
-    test('privacy latch (private wins; only explicit privacy.downgrade downgrades), private folders, row entities by file_id, and legacy_entry_id', () async {
+    test('privacy latch (private wins; only explicit privacy.downgrade downgrades), private folders, and row entities by file_id', () async {
       final receivedOnB = <FileSyncRowEntity>[];
       final nodeA = await openNode('priv-row-a', deviceName: 'Desktop-A');
       final nodeB = await openNode(
@@ -944,12 +953,10 @@ void main() {
         equals(PrivacyLevel.private),
       );
 
-      // 2. Normal file with legacy_entry_id + row-level entities (`raw_annotation`, `task_plan`, `ai_*`).
-      final legacyUuid = generateUuidV7();
+      // 2. Normal file + row-level entities (`raw_annotation`, `task_plan`, `ai_*`).
       final normalNote = await nodeA.engine.writeAndRecordString(
         osRelPath: '笔记/伴读.md',
         content: '# 读书笔记\n- [ ] 复盘重点',
-        legacyEntryId: legacyUuid,
       );
       final annId = generateUuidV7();
       final planId = generateUuidV7();
@@ -988,7 +995,7 @@ void main() {
       );
       await nodeA.engine.syncWithTransport(link.transport);
 
-      // Verify private folder + marker + privacy + legacy_entry_id + row entities converged on B.
+      // Verify private folder + marker + privacy + row entities converged on B.
       expect(
         nodeB.vault.layout.fileOf('私密夹/.blink-private').existsSync(),
         isTrue,
@@ -996,13 +1003,6 @@ void main() {
       expect(
         nodeB.engine.getFilePrivacy(folderNote.file.fileId).level,
         equals(PrivacyLevel.private),
-      );
-      final legacyMatch = nodeB.engine.findByLegacyEntryId(legacyUuid);
-      expect(legacyMatch, isNotNull);
-      expect(legacyMatch!.file.fileId, equals(normalNote.file.fileId));
-      expect(
-        legacyMatch.migrationBaseSha256,
-        equals(normalNote.file.contentSha256),
       );
 
       expect(

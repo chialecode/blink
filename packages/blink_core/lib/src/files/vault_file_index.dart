@@ -36,8 +36,7 @@ final class VaultFileIndex {
   static const String _columns =
       'file_id, rel_path, canonical_key, local_rel_path, local_canonical_key, '
       'os_rel_path, remap_reason, path_conflict_kind, kind, ext, byte_size, '
-      'mtime, content_sha256, title, created_at, first_seen_at, deleted_at, '
-      'legacy_entry_id';
+      'mtime, content_sha256, title, created_at, first_seen_at, deleted_at';
 
   VaultFileRecord? byId(String fileId) {
     final rows = _db().select(
@@ -163,7 +162,7 @@ final class VaultFileIndex {
     late String fileId;
     _runWriteTx<void>((db) {
       final retainedRows = db.select(
-        'SELECT file_id, privacy_level, privacy_source, created_at, legacy_entry_id '
+        'SELECT file_id, privacy_level, privacy_source, created_at '
         'FROM ignored_file_identities WHERE canonical_key = ? LIMIT 1',
         <Object?>[key],
       );
@@ -171,14 +170,12 @@ final class VaultFileIndex {
       String? retainedPrivacyLevel;
       String? retainedPrivacySource;
       String? retainedCreatedAt;
-      String? retainedLegacyEntryId;
       if (retainedRows.isNotEmpty) {
         final r = retainedRows.first;
         retainedFileId = r['file_id'] as String;
         retainedPrivacyLevel = r['privacy_level'] as String;
         retainedPrivacySource = r['privacy_source'] as String?;
         retainedCreatedAt = r['created_at'] as String?;
-        retainedLegacyEntryId = r['legacy_entry_id'] as String?;
       }
 
       if (file.fileId != null) {
@@ -195,7 +192,7 @@ final class VaultFileIndex {
 
       db.execute(
         'INSERT INTO vault_files ($_columns) '
-        'VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)',
+        'VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL)',
         <Object?>[
           fileId,
           rel,
@@ -211,7 +208,6 @@ final class VaultFileIndex {
           file.title,
           file.createdAt ?? retainedCreatedAt ?? formatOffsetTimestamp(now),
           nowUtcIso,
-          file.legacyEntryId ?? retainedLegacyEntryId,
         ],
       );
 
@@ -303,7 +299,7 @@ final class VaultFileIndex {
     final nowUtcIso = _clock().toUtc().toIso8601String();
     _runWriteTx<void>((db) {
       final rows = db.select(
-        'SELECT vf.canonical_key, vf.file_id, vf.created_at, vf.legacy_entry_id, '
+        'SELECT vf.canonical_key, vf.file_id, vf.created_at, '
         '       fp.privacy_level, fp.privacy_source '
         'FROM vault_files vf '
         'LEFT JOIN file_privacy fp ON fp.file_id = vf.file_id '
@@ -337,15 +333,14 @@ final class VaultFileIndex {
         db.execute(
           'INSERT OR REPLACE INTO ignored_file_identities '
           '(canonical_key, file_id, privacy_level, privacy_source, '
-          ' created_at, legacy_entry_id, ignored_at) '
-          'VALUES (?, ?, ?, ?, ?, ?, ?)',
+          ' created_at, ignored_at) '
+          'VALUES (?, ?, ?, ?, ?, ?)',
           <Object?>[
             key,
             row['file_id'] as String,
             privacyLevel,
             privacySource,
             row['created_at'] as String?,
-            row['legacy_entry_id'] as String?,
             nowUtcIso,
           ],
         );
@@ -426,7 +421,6 @@ final class VaultFileIndex {
       deletedAtUtc: deletedAt == null
           ? null
           : DateTime.parse(deletedAt).toUtc(),
-      legacyEntryId: row['legacy_entry_id'] as String?,
     );
   }
 }

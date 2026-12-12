@@ -3,22 +3,14 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:blink_sanitizer/blink_sanitizer.dart';
-import 'package:characters/characters.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 
-import '../bfm/bfm_engine.dart';
 import '../errors/blink_error.dart';
-import '../migration/migration_log_store.dart';
-import '../migration/migration_models.dart';
 import '../models/blink_models.dart';
-import '../repositories/raw_repository.dart';
 import '../sync/file_sync_engine.dart';
 import '../sync/file_sync_models.dart';
-import '../vault/vault_config.dart';
-import '../vault/vault_manager.dart';
-import '../vault/vault_schema.dart';
 import 'file_vault.dart';
 import 'file_vault_derivation_models.dart';
 import 'file_vault_layout.dart';
@@ -85,9 +77,6 @@ final class CrossVaultTaskQuery {
   final bool includeExcluded;
 }
 
-/// Storage format backing a [GlobalVaultTask].
-enum VaultTaskSourceFormat { format2FileNative, legacyFormat1 }
-
 /// Per-vault availability / error outcome for honest `INV-11` reporting.
 enum VaultTaskLoadState {
   /// Tasks loaded cleanly from this vault.
@@ -99,11 +88,9 @@ enum VaultTaskLoadState {
   /// Vault belongs to the opposite BLINK channel (`INV-06`).
   channelMismatch,
 
-  /// Vault format or schema version is newer than this build supports.
+  /// Vault format or schema version is unsupported (obsolete legacy `< 2` or
+  /// newer than this build supports).
   formatUnsupported,
-
-  /// `.blink/migration.json` reports an unfinished `committing`/`rolling_back`.
-  migrationInProgress,
 
   /// Format 2 `.blink/db/blink.db` (or task schema) has not been initialized yet.
   indexNotBuilt,
@@ -124,7 +111,6 @@ final class GlobalVaultTask {
     required this.vaultId,
     required this.vaultDisplayName,
     required this.vaultPath,
-    required this.sourceFormat,
     required this.title,
     required this.status,
     required this.privacyLevel,
@@ -136,18 +122,12 @@ final class GlobalVaultTask {
     this.lineIndex,
     this.normalizedText,
     this.occurrenceIndex,
-    this.legacyTaskId,
-    this.legacyOriginEntryId,
-    this.legacyOriginAnnotationId,
-    this.completedAtUtc,
-    this.updatedAtUtc,
   });
 
   final String vaultTargetId;
   final String vaultId;
   final String vaultDisplayName;
   final String vaultPath;
-  final VaultTaskSourceFormat sourceFormat;
 
   final String title;
   final TaskStatus status;
@@ -163,25 +143,11 @@ final class GlobalVaultTask {
   final String? normalizedText;
   final int? occurrenceIndex;
 
-  // Format 1 legacy database source locator.
-  final String? legacyTaskId;
-  final String? legacyOriginEntryId;
-  final String? legacyOriginAnnotationId;
-  final DateTime? completedAtUtc;
-  final DateTime? updatedAtUtc;
-
   bool get isPrivate => privacyLevel == PrivacyLevel.private;
 
-  bool get isFormat2 => sourceFormat == VaultTaskSourceFormat.format2FileNative;
-
-  bool get isFormat1 => sourceFormat == VaultTaskSourceFormat.legacyFormat1;
-
-  /// Deterministic task fingerprint for format 2 tasks (`null` for format 1).
+  /// Deterministic task fingerprint for format 2 tasks.
   TaskFingerprint? get fingerprint {
-    if (!isFormat2 ||
-        fileId == null ||
-        normalizedText == null ||
-        occurrenceIndex == null) {
+    if (fileId == null || normalizedText == null || occurrenceIndex == null) {
       return null;
     }
     return TaskFingerprint(
@@ -192,24 +158,18 @@ final class GlobalVaultTask {
   }
 
   /// Stable cross-vault key uniquely identifying this task item.
-  String get globalKey => isFormat2
-      ? '$vaultTargetId:f2:$fileId:$lineIndex'
-      : '$vaultTargetId:f1:$legacyTaskId';
+  String get globalKey => '$vaultTargetId:f2:$fileId:$lineIndex';
 
   GlobalVaultTask copyWith({
     TaskStatus? status,
     int? lineIndex,
     String? focusDate,
     bool clearFocusDate = false,
-    DateTime? completedAtUtc,
-    bool clearCompletedAt = false,
-    DateTime? updatedAtUtc,
   }) => GlobalVaultTask(
     vaultTargetId: vaultTargetId,
     vaultId: vaultId,
     vaultDisplayName: vaultDisplayName,
     vaultPath: vaultPath,
-    sourceFormat: sourceFormat,
     title: title,
     status: status ?? this.status,
     privacyLevel: privacyLevel,
@@ -221,13 +181,6 @@ final class GlobalVaultTask {
     lineIndex: lineIndex ?? this.lineIndex,
     normalizedText: normalizedText,
     occurrenceIndex: occurrenceIndex,
-    legacyTaskId: legacyTaskId,
-    legacyOriginEntryId: legacyOriginEntryId,
-    legacyOriginAnnotationId: legacyOriginAnnotationId,
-    completedAtUtc: clearCompletedAt
-        ? null
-        : (completedAtUtc ?? this.completedAtUtc),
-    updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
   );
 }
 
@@ -241,7 +194,6 @@ final class VaultTaskReport {
     required this.path,
     required this.state,
     this.vaultId,
-    this.sourceFormat,
     this.taskCount = 0,
     this.errorCode,
     this.diagnosticCode,
@@ -254,7 +206,6 @@ final class VaultTaskReport {
   final String path;
   final VaultTaskLoadState state;
   final String? vaultId;
-  final VaultTaskSourceFormat? sourceFormat;
   final int taskCount;
   final BlinkErrorCode? errorCode;
   final String? diagnosticCode;
@@ -286,9 +237,9 @@ final class CrossVaultTasksSnapshot {
   bool get hasWarnings => vaultReports.any((r) => r.hasWarning);
 }
 
-/// Aggregates tasks across all registered vaults (active + inactive, format 2
-/// and format 1) and atomically writes back checkbox status toggles without
-/// leaking SQLite handles or violating `INV-01`/`INV-03`/`INV-06`/`INV-07`/`INV-11`.
+/// Aggregates tasks across all registered format 2 vaults (active + inactive)
+/// and atomically writes back checkbox status toggles without leaking SQLite
+/// handles or violating `INV-01`/`INV-03`/`INV-06`/`INV-07`/`INV-11`.
 final class CrossVaultTaskService {
   CrossVaultTaskService();
 
@@ -296,8 +247,8 @@ final class CrossVaultTaskService {
 
   /// Queries tasks across [targets] matching [query].
   ///
-  /// - Active open [activeFileVault] / [activeLegacyVault] are queried directly
-  ///   in-process with zero duplicate SQLite handles.
+  /// - Active open [activeFileVault] is queried directly in-process with zero
+  ///   duplicate SQLite handles.
   /// - Inactive vaults are inspected and queried strictly read-only
   ///   (`OpenMode.readOnly` + `PRAGMA query_only=ON`) in a background isolate
   ///   when [runInactiveInIsolate] is `true`, closing every handle in `finally`.
@@ -308,17 +259,11 @@ final class CrossVaultTaskService {
     required BlinkChannel expectedChannel,
     CrossVaultTaskQuery query = const CrossVaultTaskQuery(),
     FileVault? activeFileVault,
-    VaultManager? activeLegacyVault,
     bool runInactiveInIsolate = true,
   }) async {
     final activeF2Key = (activeFileVault != null && activeFileVault.isOpen)
         ? VaultDirectoryValidator.canonicalizeDirectoryPath(
             activeFileVault.layout.root.path,
-          )
-        : null;
-    final activeF1Key = (activeLegacyVault != null && activeLegacyVault.isOpen)
-        ? VaultDirectoryValidator.canonicalizeDirectoryPath(
-            activeLegacyVault.config.vaultDir.path,
           )
         : null;
 
@@ -365,16 +310,6 @@ final class CrossVaultTaskService {
         resultsByIndex[i] = _queryActiveFormat2Vault(
           target: target,
           vault: activeFileVault,
-          expectedChannel: expectedChannel,
-          query: query,
-        );
-      } else if (activeF1Key != null &&
-          canonical == activeF1Key &&
-          activeLegacyVault != null &&
-          activeLegacyVault.isOpen) {
-        resultsByIndex[i] = await _queryActiveFormat1Vault(
-          target: target,
-          vault: activeLegacyVault,
           expectedChannel: expectedChannel,
           query: query,
         );
@@ -434,8 +369,8 @@ final class CrossVaultTaskService {
   }
 
   /// Atomically updates [task]'s status to [newStatus] in [target], updating
-  /// source Markdown (for format 2) or `raw_entries`/`raw_tasks` (for format 1),
-  /// history, derived index, and sync outbox consistently (`INV-01`, `INV-07`).
+  /// source Markdown, history, derived index, and sync outbox consistently
+  /// (`INV-01`, `INV-07`).
   Future<GlobalVaultTask> updateTaskStatus({
     required GlobalVaultTask task,
     required CrossVaultTarget target,
@@ -443,7 +378,6 @@ final class CrossVaultTaskService {
     required BlinkChannel expectedChannel,
     FileVault? activeFileVault,
     FileSyncEngine? activeFileSyncEngine,
-    VaultManager? activeLegacyVault,
     String? deviceId,
     String? deviceName,
   }) async {
@@ -462,18 +396,13 @@ final class CrossVaultTaskService {
             activeFileVault.layout.root.path,
           )
         : null;
-    final activeF1Key = (activeLegacyVault != null && activeLegacyVault.isOpen)
-        ? VaultDirectoryValidator.canonicalizeDirectoryPath(
-            activeLegacyVault.config.vaultDir.path,
-          )
-        : null;
 
     // 1. Active open format 2 vault (preserves EchoSuppressor + VaultPathLock).
     if (activeF2Key != null &&
         canonicalTarget == activeF2Key &&
         activeFileVault != null &&
         activeFileVault.isOpen) {
-      if (!task.isFormat2 || task.fileId == null || task.lineIndex == null) {
+      if (task.fileId == null || task.lineIndex == null) {
         throw BlinkException(
           code: BlinkErrorCode.invalidArgument,
           message: 'Task does not carry a valid format 2 file/line locator',
@@ -523,40 +452,7 @@ final class CrossVaultTaskService {
       );
     }
 
-    // 2. Active open format 1 vault.
-    if (activeF1Key != null &&
-        canonicalTarget == activeF1Key &&
-        activeLegacyVault != null &&
-        activeLegacyVault.isOpen) {
-      if (!task.isFormat1 || task.legacyTaskId == null) {
-        throw BlinkException(
-          code: BlinkErrorCode.invalidArgument,
-          message: 'Task does not carry a valid format 1 task identifier',
-        );
-      }
-      if (activeLegacyVault.metadata.channel != expectedChannel) {
-        throw BlinkException(
-          code: BlinkErrorCode.channelMismatch,
-          message:
-              'Active vault channel "${activeLegacyVault.metadata.channel.wireValue}" '
-              'does not match expected "${expectedChannel.wireValue}"',
-        );
-      }
-      final updated = await activeLegacyVault.raw.updateTaskStatus(
-        taskId: task.legacyTaskId!,
-        status: newStatus,
-      );
-      return task.copyWith(
-        status: updated.status,
-        focusDate: updated.focusDate,
-        clearFocusDate: updated.focusDate == null,
-        completedAtUtc: updated.completedAtUtc,
-        clearCompletedAt: updated.completedAtUtc == null,
-        updatedAtUtc: updated.updatedAtUtc,
-      );
-    }
-
-    // 3. Inactive vaults (serialized per canonical vault path).
+    // 2. Inactive vaults (serialized per canonical vault path).
     return _runSerializedForVault<GlobalVaultTask>(canonicalTarget, () async {
       final rootDir = Directory(
         path_rules.stripExtendedLengthPrefix(target.directory.path),
@@ -574,32 +470,8 @@ final class CrossVaultTaskService {
           ],
         );
       }
-      final migPhase = MigrationLogStore.probePhaseSync(rootDir);
-      if (migPhase == MigrationPhase.committing ||
-          migPhase == MigrationPhase.rollingBack) {
-        throw BlinkException(
-          code: BlinkErrorCode.ioError,
-          message: 'Vault has an incomplete migration; open it first',
-          diagnostics: const <BlinkDiagnostic>[
-            BlinkDiagnostic(
-              code: FileVaultDiagnosticCodes.vaultMigrationInProgress,
-              message: 'migration commit or rollback in progress',
-            ),
-          ],
-        );
-      }
 
-      if (task.isFormat2) {
-        return _updateInactiveFormat2Task(
-          task: task,
-          target: target,
-          newStatus: newStatus,
-          expectedChannel: expectedChannel,
-          deviceId: deviceId,
-          deviceName: deviceName,
-        );
-      }
-      return _updateInactiveFormat1Task(
+      return _updateInactiveFormat2Task(
         task: task,
         target: target,
         newStatus: newStatus,
@@ -629,7 +501,6 @@ final class CrossVaultTaskService {
           displayName: target.displayName,
           path: target.directory.path,
           vaultId: vault.meta.vaultId,
-          sourceFormat: VaultTaskSourceFormat.format2FileNative,
           state: VaultTaskLoadState.channelMismatch,
           errorCode: BlinkErrorCode.channelMismatch,
           errorMessage:
@@ -647,7 +518,6 @@ final class CrossVaultTaskService {
           displayName: target.displayName,
           path: target.directory.path,
           vaultId: vault.meta.vaultId,
-          sourceFormat: VaultTaskSourceFormat.format2FileNative,
           state: VaultTaskLoadState.ok,
           taskCount: 0,
           rulesLoadError: vault.rulesLoadError,
@@ -683,7 +553,6 @@ final class CrossVaultTaskService {
           displayName: target.displayName,
           path: target.directory.path,
           vaultId: vault.meta.vaultId,
-          sourceFormat: VaultTaskSourceFormat.format2FileNative,
           state: VaultTaskLoadState.ok,
           taskCount: mapped.length,
           rulesLoadError: vault.rulesLoadError,
@@ -697,7 +566,6 @@ final class CrossVaultTaskService {
           displayName: target.displayName,
           path: target.directory.path,
           vaultId: vault.meta.vaultId,
-          sourceFormat: VaultTaskSourceFormat.format2FileNative,
           state: VaultTaskLoadState.ioError,
           errorCode: error.code,
           diagnosticCode: error.diagnostics.isEmpty
@@ -714,129 +582,6 @@ final class CrossVaultTaskService {
           displayName: target.displayName,
           path: target.directory.path,
           vaultId: vault.meta.vaultId,
-          sourceFormat: VaultTaskSourceFormat.format2FileNative,
-          state: VaultTaskLoadState.ioError,
-          errorCode: BlinkErrorCode.ioError,
-          errorMessage: '$error',
-        ),
-      );
-    }
-  }
-
-  Future<({List<GlobalVaultTask> tasks, VaultTaskReport report})>
-  _queryActiveFormat1Vault({
-    required CrossVaultTarget target,
-    required VaultManager vault,
-    required BlinkChannel expectedChannel,
-    required CrossVaultTaskQuery query,
-  }) async {
-    if (vault.metadata.channel != expectedChannel) {
-      return (
-        tasks: const <GlobalVaultTask>[],
-        report: VaultTaskReport(
-          targetId: target.id,
-          displayName: target.displayName,
-          path: target.directory.path,
-          vaultId: vault.metadata.vaultId,
-          sourceFormat: VaultTaskSourceFormat.legacyFormat1,
-          state: VaultTaskLoadState.channelMismatch,
-          errorCode: BlinkErrorCode.channelMismatch,
-          errorMessage:
-              'Vault channel "${vault.metadata.channel.wireValue}" does not match '
-              'expected "${expectedChannel.wireValue}"',
-        ),
-      );
-    }
-    if (query.scope == PrivacyScope.normalOnly &&
-        query.privacyFilter == PrivacyLevel.private) {
-      return (
-        tasks: const <GlobalVaultTask>[],
-        report: VaultTaskReport(
-          targetId: target.id,
-          displayName: target.displayName,
-          path: target.directory.path,
-          vaultId: vault.metadata.vaultId,
-          sourceFormat: VaultTaskSourceFormat.legacyFormat1,
-          state: VaultTaskLoadState.ok,
-          taskCount: 0,
-        ),
-      );
-    }
-
-    try {
-      final effectivePrivacy = query.scope == PrivacyScope.normalOnly
-          ? PrivacyLevel.normal
-          : query.privacyFilter;
-      final rawTasks = await vault.raw.listTasks(
-        TaskQuery(
-          statuses: query.statuses,
-          focusDate: query.focusDate,
-          privacyFilter: effectivePrivacy,
-        ),
-      );
-      final titleCache = <String, String>{};
-      final mapped = <GlobalVaultTask>[];
-      for (final item in rawTasks) {
-        var sourceTitle = '待办';
-        final originId = item.originEntryId;
-        if (originId != null) {
-          final cached = titleCache[originId];
-          if (cached != null) {
-            sourceTitle = cached;
-          } else {
-            final entry = await vault.raw.getEntryById(originId);
-            if (entry != null &&
-                (query.scope == PrivacyScope.localWithPrivate ||
-                    !entry.isPrivate)) {
-              sourceTitle = _deriveLegacyEntrySourceTitle(
-                entry.bodyMd,
-                entry.entryKind.wireValue,
-              );
-            }
-            titleCache[originId] = sourceTitle;
-          }
-        }
-        mapped.add(
-          GlobalVaultTask(
-            vaultTargetId: target.id,
-            vaultId: vault.metadata.vaultId,
-            vaultDisplayName: target.displayName,
-            vaultPath: target.directory.path,
-            sourceFormat: VaultTaskSourceFormat.legacyFormat1,
-            title: item.title,
-            status: item.status,
-            privacyLevel: item.privacyLevel,
-            sourceDisplayName: sourceTitle,
-            focusDate: item.focusDate,
-            legacyTaskId: item.id,
-            legacyOriginEntryId: item.originEntryId,
-            legacyOriginAnnotationId: item.originAnnotationId,
-            completedAtUtc: item.completedAtUtc,
-            updatedAtUtc: item.updatedAtUtc,
-          ),
-        );
-      }
-      return (
-        tasks: mapped,
-        report: VaultTaskReport(
-          targetId: target.id,
-          displayName: target.displayName,
-          path: target.directory.path,
-          vaultId: vault.metadata.vaultId,
-          sourceFormat: VaultTaskSourceFormat.legacyFormat1,
-          state: VaultTaskLoadState.ok,
-          taskCount: mapped.length,
-        ),
-      );
-    } catch (error) {
-      return (
-        tasks: const <GlobalVaultTask>[],
-        report: VaultTaskReport(
-          targetId: target.id,
-          displayName: target.displayName,
-          path: target.directory.path,
-          vaultId: vault.metadata.vaultId,
-          sourceFormat: VaultTaskSourceFormat.legacyFormat1,
           state: VaultTaskLoadState.ioError,
           errorCode: BlinkErrorCode.ioError,
           errorMessage: '$error',
@@ -939,108 +684,6 @@ final class CrossVaultTaskService {
     }
   }
 
-  Future<GlobalVaultTask> _updateInactiveFormat1Task({
-    required GlobalVaultTask task,
-    required CrossVaultTarget target,
-    required TaskStatus newStatus,
-    required BlinkChannel expectedChannel,
-    String? deviceId,
-    String? deviceName,
-  }) async {
-    if (task.legacyTaskId == null) {
-      throw BlinkException(
-        code: BlinkErrorCode.invalidArgument,
-        message: 'Task does not carry a valid format 1 task identifier',
-      );
-    }
-    final vaultJsonFile = File(
-      p.join(target.directory.path, FileVaultLayout.vaultJsonFileName),
-    );
-    // Pre-probe strictly read-only so `VaultManager.open` can NEVER create
-    // a new vault or rename a corrupt `vault.json` (`INV-01`, `INV-07`).
-    final probe = await FileVaultMetaStore.probe(vaultJsonFile);
-    if (probe.kind != VaultJsonKind.format1) {
-      throw BlinkException(
-        code: probe.kind == VaultJsonKind.newer
-            ? BlinkErrorCode.protocolMismatch
-            : BlinkErrorCode.ioError,
-        message: 'Expected a valid format 1 vault at ${target.displayName}',
-        diagnostics: <BlinkDiagnostic>[
-          BlinkDiagnostic(
-            code: probe.kind == VaultJsonKind.missing
-                ? FileVaultDiagnosticCodes.vaultJsonMissing
-                : probe.kind == VaultJsonKind.newer
-                ? FileVaultDiagnosticCodes.requiresNewerBlink
-                : FileVaultDiagnosticCodes.vaultJsonInvalid,
-            message: probe.error ?? 'vault.json is not format 1',
-            path: 'vault.json',
-          ),
-        ],
-      );
-    }
-    if (probe.channel != expectedChannel) {
-      throw BlinkException(
-        code: BlinkErrorCode.channelMismatch,
-        message:
-            'Vault channel "${probe.channel?.wireValue}" does not match '
-            'expected channel "${expectedChannel.wireValue}"',
-      );
-    }
-    if ((probe.schemaVersion ?? 0) > currentVaultSchemaVersion) {
-      throw BlinkException(
-        code: BlinkErrorCode.protocolMismatch,
-        message: 'Vault schema ${probe.schemaVersion} requires newer BLINK',
-        diagnostics: const <BlinkDiagnostic>[
-          BlinkDiagnostic(
-            code: FileVaultDiagnosticCodes.requiresNewerBlink,
-            message: 'format 1 schema_version exceeds supported version',
-            path: 'vault.json',
-          ),
-        ],
-      );
-    }
-    if (target.expectedVaultId != null &&
-        target.expectedVaultId != probe.vaultId) {
-      throw BlinkException(
-        code: BlinkErrorCode.ioError,
-        message: 'Vault identity at ${target.displayName} changed on disk',
-        diagnostics: const <BlinkDiagnostic>[
-          BlinkDiagnostic(
-            code: FileVaultDiagnosticCodes.dbIdentityMismatch,
-            message: 'vault_id does not match registered expectedVaultId',
-            path: 'vault.json',
-          ),
-        ],
-      );
-    }
-
-    final legacy = await VaultManager.open(
-      VaultConfig(
-        vaultDir: target.directory,
-        expectedChannel: expectedChannel,
-        deviceId: deviceId,
-        deviceName: deviceName,
-        enableMirrorExporter: false,
-      ),
-    );
-    try {
-      final updated = await legacy.raw.updateTaskStatus(
-        taskId: task.legacyTaskId!,
-        status: newStatus,
-      );
-      return task.copyWith(
-        status: updated.status,
-        focusDate: updated.focusDate,
-        clearFocusDate: updated.focusDate == null,
-        completedAtUtc: updated.completedAtUtc,
-        clearCompletedAt: updated.completedAtUtc == null,
-        updatedAtUtc: updated.updatedAtUtc,
-      );
-    } finally {
-      await legacy.checkpointAndClose();
-    }
-  }
-
   // ---------------------------------------------------------------------------
   // Serialization & sync helpers
   // ---------------------------------------------------------------------------
@@ -1119,7 +762,6 @@ final class CrossVaultTaskService {
     vaultId: vaultId,
     vaultDisplayName: target.displayName,
     vaultPath: target.directory.path,
-    sourceFormat: VaultTaskSourceFormat.format2FileNative,
     title: derived.title,
     status: derived.status,
     privacyLevel: derived.privacyLevel,
@@ -1245,21 +887,6 @@ _InactiveVaultQueryOutput _querySingleInactiveVaultSync(
     );
   }
 
-  // Check unfinished migration/rollback before touching DB.
-  final migPhase = MigrationLogStore.probePhaseSync(dir);
-  if (migPhase == MigrationPhase.committing ||
-      migPhase == MigrationPhase.rollingBack) {
-    return _fail(
-      input,
-      state: VaultTaskLoadState.migrationInProgress,
-      errorCode: BlinkErrorCode.ioError,
-      diagnosticCode: FileVaultDiagnosticCodes.vaultMigrationInProgress,
-      message:
-          'Vault has an incomplete migration (${migPhase!.wireValue}); '
-          'switch to it to finish recovery',
-    );
-  }
-
   final layout = FileVaultLayout(dir);
   final probe = FileVaultMetaStore.probeSync(
     File(path_rules.toExtendedLengthPath(layout.vaultJsonFile.path)),
@@ -1281,6 +908,17 @@ _InactiveVaultQueryOutput _querySingleInactiveVaultSync(
         diagnosticCode: FileVaultDiagnosticCodes.vaultJsonInvalid,
         message: 'vault.json is invalid (${probe.error}); left untouched',
       );
+    case VaultJsonKind.unsupportedLegacy:
+      return _fail(
+        input,
+        vaultId: probe.vaultId,
+        state: VaultTaskLoadState.formatUnsupported,
+        errorCode: BlinkErrorCode.protocolMismatch,
+        diagnosticCode: FileVaultDiagnosticCodes.unsupportedVaultFormat,
+        message:
+            'Vault uses unsupported legacy format_version=${probe.formatVersion}; '
+            'BLINK only supports format $fileVaultFormatVersion (left untouched)',
+      );
     case VaultJsonKind.newer:
       return _fail(
         input,
@@ -1288,13 +926,6 @@ _InactiveVaultQueryOutput _querySingleInactiveVaultSync(
         errorCode: BlinkErrorCode.protocolMismatch,
         diagnosticCode: FileVaultDiagnosticCodes.requiresNewerBlink,
         message: 'Vault requires a newer BLINK (format=${probe.formatVersion})',
-      );
-    case VaultJsonKind.format1:
-      return _queryInactiveFormat1Sync(
-        input: input,
-        dir: dir,
-        probe: probe,
-        expectedChannel: expectedChannel,
       );
     case VaultJsonKind.format2:
       return _queryInactiveFormat2Sync(
@@ -1318,7 +949,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
     return _fail(
       input,
       vaultId: vaultId,
-      format: VaultTaskSourceFormat.format2FileNative,
       state: VaultTaskLoadState.formatUnsupported,
       errorCode: BlinkErrorCode.protocolMismatch,
       diagnosticCode: FileVaultDiagnosticCodes.requiresNewerBlink,
@@ -1329,7 +959,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
     return _fail(
       input,
       vaultId: vaultId,
-      format: VaultTaskSourceFormat.format2FileNative,
       state: VaultTaskLoadState.unavailable,
       errorCode: BlinkErrorCode.ioError,
       diagnosticCode: FileVaultDiagnosticCodes.vaultJsonInvalid,
@@ -1342,7 +971,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
     return _fail(
       input,
       vaultId: vaultId,
-      format: VaultTaskSourceFormat.format2FileNative,
       state: VaultTaskLoadState.channelMismatch,
       errorCode: BlinkErrorCode.channelMismatch,
       message:
@@ -1354,7 +982,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
     return _fail(
       input,
       vaultId: vaultId,
-      format: VaultTaskSourceFormat.format2FileNative,
       state: VaultTaskLoadState.dbIdentityMismatch,
       errorCode: BlinkErrorCode.ioError,
       diagnosticCode: FileVaultDiagnosticCodes.dbIdentityMismatch,
@@ -1374,7 +1001,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
     return _fail(
       input,
       vaultId: vaultId,
-      format: VaultTaskSourceFormat.format2FileNative,
       state: VaultTaskLoadState.indexNotBuilt,
       errorCode: BlinkErrorCode.notFound,
       diagnosticCode: FileVaultDiagnosticCodes.vaultIndexNotBuilt,
@@ -1401,7 +1027,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
       return _fail(
         input,
         vaultId: vaultId,
-        format: VaultTaskSourceFormat.format2FileNative,
         state: dbCheck.state,
         errorCode: dbCheck.errorCode,
         diagnosticCode: dbCheck.diagnosticCode,
@@ -1422,7 +1047,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
       return _fail(
         input,
         vaultId: vaultId,
-        format: VaultTaskSourceFormat.format2FileNative,
         state: VaultTaskLoadState.indexNotBuilt,
         errorCode: BlinkErrorCode.notFound,
         diagnosticCode: FileVaultDiagnosticCodes.vaultIndexNotBuilt,
@@ -1441,7 +1065,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
           displayName: input.displayName,
           path: input.path,
           vaultId: vaultId,
-          sourceFormat: VaultTaskSourceFormat.format2FileNative,
           state: VaultTaskLoadState.ok,
           taskCount: 0,
           rulesLoadError: rulesLoad.error,
@@ -1528,7 +1151,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
           vaultId: vaultId,
           vaultDisplayName: input.displayName,
           vaultPath: input.path,
-          sourceFormat: VaultTaskSourceFormat.format2FileNative,
           title: row['title'] as String,
           status:
               TaskStatus.tryParse(row['status'] as String) ?? TaskStatus.open,
@@ -1557,7 +1179,6 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
         displayName: input.displayName,
         path: input.path,
         vaultId: vaultId,
-        sourceFormat: VaultTaskSourceFormat.format2FileNative,
         state: VaultTaskLoadState.ok,
         taskCount: tasks.length,
         rulesLoadError: rulesLoad.error,
@@ -1567,222 +1188,11 @@ _InactiveVaultQueryOutput _queryInactiveFormat2Sync({
     return _fail(
       input,
       vaultId: vaultId,
-      format: VaultTaskSourceFormat.format2FileNative,
       state: VaultTaskLoadState.ioError,
       errorCode: BlinkErrorCode.ioError,
       diagnosticCode: FileVaultDiagnosticCodes.vaultUnavailable,
       message: 'Failed to read vault task index: $error',
       rulesLoadError: rulesLoad.error,
-    );
-  } finally {
-    db?.close();
-  }
-}
-
-_InactiveVaultQueryOutput _queryInactiveFormat1Sync({
-  required _InactiveVaultQueryInput input,
-  required Directory dir,
-  required VaultJsonProbe probe,
-  required BlinkChannel expectedChannel,
-}) {
-  final schemaVersion = probe.schemaVersion!;
-  final vaultId = probe.vaultId!;
-  if (schemaVersion > currentVaultSchemaVersion) {
-    return _fail(
-      input,
-      vaultId: vaultId,
-      format: VaultTaskSourceFormat.legacyFormat1,
-      state: VaultTaskLoadState.formatUnsupported,
-      errorCode: BlinkErrorCode.protocolMismatch,
-      diagnosticCode: FileVaultDiagnosticCodes.requiresNewerBlink,
-      message: 'Format 1 vault requires newer BLINK (schema=$schemaVersion)',
-    );
-  }
-  if (probe.channel != expectedChannel) {
-    return _fail(
-      input,
-      vaultId: vaultId,
-      format: VaultTaskSourceFormat.legacyFormat1,
-      state: VaultTaskLoadState.channelMismatch,
-      errorCode: BlinkErrorCode.channelMismatch,
-      message:
-          'Vault channel "${probe.channel?.wireValue}" does not match '
-          'expected "${expectedChannel.wireValue}"',
-    );
-  }
-  if (input.expectedVaultId != null && input.expectedVaultId != vaultId) {
-    return _fail(
-      input,
-      vaultId: vaultId,
-      format: VaultTaskSourceFormat.legacyFormat1,
-      state: VaultTaskLoadState.dbIdentityMismatch,
-      errorCode: BlinkErrorCode.ioError,
-      diagnosticCode: FileVaultDiagnosticCodes.dbIdentityMismatch,
-      message: 'Vault identity at this path differs from registered vault_id',
-    );
-  }
-
-  final dbFile = File(p.join(dir.path, 'db', 'blink.db'));
-  final dbIoPath = path_rules.toExtendedLengthPath(p.absolute(dbFile.path));
-  if (_entityTypeSync(dbIoPath) != FileSystemEntityType.file) {
-    return _fail(
-      input,
-      vaultId: vaultId,
-      format: VaultTaskSourceFormat.legacyFormat1,
-      state: VaultTaskLoadState.indexNotBuilt,
-      errorCode: BlinkErrorCode.notFound,
-      diagnosticCode: FileVaultDiagnosticCodes.vaultIndexNotBuilt,
-      message: 'Format 1 database (db/blink.db) is missing',
-    );
-  }
-
-  Database? db;
-  try {
-    db = sqlite3.open(dbIoPath, mode: OpenMode.readOnly);
-    db.execute('PRAGMA busy_timeout=5000;');
-    db.execute('PRAGMA query_only=ON;');
-
-    final dbCheck = _validateDbMetaSync(
-      db: db,
-      expectedVaultId: vaultId,
-      expectedChannel: expectedChannel,
-      maxSchemaVersion: currentVaultSchemaVersion,
-    );
-    if (dbCheck != null) {
-      return _fail(
-        input,
-        vaultId: vaultId,
-        format: VaultTaskSourceFormat.legacyFormat1,
-        state: dbCheck.state,
-        errorCode: dbCheck.errorCode,
-        diagnosticCode: dbCheck.diagnosticCode,
-        message: dbCheck.message,
-      );
-    }
-
-    final requiredObject = input.normalOnly ? 'v_normal_tasks' : 'raw_tasks';
-    final hasTableOrView = db.select(
-      "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') "
-      'AND name = ? LIMIT 1',
-      <Object?>[requiredObject],
-    ).isNotEmpty;
-    if (!hasTableOrView) {
-      return _fail(
-        input,
-        vaultId: vaultId,
-        format: VaultTaskSourceFormat.legacyFormat1,
-        state: VaultTaskLoadState.indexNotBuilt,
-        errorCode: BlinkErrorCode.notFound,
-        diagnosticCode: FileVaultDiagnosticCodes.vaultIndexNotBuilt,
-        message: 'Format 1 database is missing task tables',
-      );
-    }
-
-    if (input.normalOnly &&
-        input.privacyFilterWire == PrivacyLevel.private.wireValue) {
-      return _InactiveVaultQueryOutput(
-        tasks: const <GlobalVaultTask>[],
-        report: VaultTaskReport(
-          targetId: input.targetId,
-          displayName: input.displayName,
-          path: input.path,
-          vaultId: vaultId,
-          sourceFormat: VaultTaskSourceFormat.legacyFormat1,
-          state: VaultTaskLoadState.ok,
-          taskCount: 0,
-        ),
-      );
-    }
-
-    final taskSource = input.normalOnly ? 'v_normal_tasks' : 'raw_tasks';
-    final entrySource = input.normalOnly ? 'v_normal_entries' : 'raw_entries';
-    final where = <String>[if (!input.normalOnly) 't.deleted_at IS NULL'];
-    final args = <Object?>[];
-    if (input.statusWires != null && input.statusWires!.isNotEmpty) {
-      final ph = List<String>.filled(input.statusWires!.length, '?').join(', ');
-      where.add('t.status IN ($ph)');
-      args.addAll(input.statusWires!);
-    }
-    if (input.focusDate != null) {
-      where.add('t.focus_date = ?');
-      args.add(input.focusDate);
-    }
-    if (!input.normalOnly && input.privacyFilterWire != null) {
-      where.add('t.privacy_level = ?');
-      args.add(input.privacyFilterWire);
-    }
-    final whereSql = where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}';
-    final rows = db.select(
-      'SELECT t.id, t.title, t.status, t.origin_entry_id, '
-      't.origin_annotation_id, t.origin_line_index, t.focus_date, '
-      't.completed_at, t.privacy_level, t.updated_at, '
-      'e.body_md AS entry_body_md, e.entry_kind AS entry_kind '
-      'FROM $taskSource t '
-      'LEFT JOIN $entrySource e ON e.id = t.origin_entry_id '
-      '$whereSql '
-      'ORDER BY t.created_at DESC, t.id DESC',
-      args,
-    );
-
-    final tasks = <GlobalVaultTask>[];
-    for (final row in rows) {
-      final completedRaw = row['completed_at'] as String?;
-      final updatedRaw = row['updated_at'] as String?;
-      final entryBody = row['entry_body_md'] as String?;
-      final entryKind = row['entry_kind'] as String?;
-      final sourceName = entryBody != null
-          ? _deriveLegacyEntrySourceTitle(entryBody, entryKind)
-          : (entryKind == 'diary' ? '笔记' : '小记');
-      tasks.add(
-        GlobalVaultTask(
-          vaultTargetId: input.targetId,
-          vaultId: vaultId,
-          vaultDisplayName: input.displayName,
-          vaultPath: input.path,
-          sourceFormat: VaultTaskSourceFormat.legacyFormat1,
-          title: row['title'] as String,
-          status:
-              TaskStatus.tryParse(row['status'] as String) ?? TaskStatus.open,
-          privacyLevel:
-              PrivacyLevel.tryParse(row['privacy_level'] as String) ??
-              PrivacyLevel.normal,
-          sourceDisplayName: sourceName,
-          focusDate: row['focus_date'] as String?,
-          lineIndex: row['origin_line_index'] as int?,
-          legacyTaskId: row['id'] as String,
-          legacyOriginEntryId: row['origin_entry_id'] as String?,
-          legacyOriginAnnotationId: row['origin_annotation_id'] as String?,
-          completedAtUtc: completedRaw == null
-              ? null
-              : DateTime.tryParse(completedRaw)?.toUtc(),
-          updatedAtUtc: updatedRaw == null
-              ? null
-              : DateTime.tryParse(updatedRaw)?.toUtc(),
-        ),
-      );
-    }
-
-    return _InactiveVaultQueryOutput(
-      tasks: tasks,
-      report: VaultTaskReport(
-        targetId: input.targetId,
-        displayName: input.displayName,
-        path: input.path,
-        vaultId: vaultId,
-        sourceFormat: VaultTaskSourceFormat.legacyFormat1,
-        state: VaultTaskLoadState.ok,
-        taskCount: tasks.length,
-      ),
-    );
-  } on SqliteException catch (error) {
-    return _fail(
-      input,
-      vaultId: vaultId,
-      format: VaultTaskSourceFormat.legacyFormat1,
-      state: VaultTaskLoadState.ioError,
-      errorCode: BlinkErrorCode.ioError,
-      diagnosticCode: FileVaultDiagnosticCodes.vaultUnavailable,
-      message: 'Failed to read format 1 vault tasks: $error',
     );
   } finally {
     db?.close();
@@ -1858,7 +1268,6 @@ _InactiveVaultQueryOutput _fail(
   required String message,
   String? diagnosticCode,
   String? vaultId,
-  VaultTaskSourceFormat? format,
   String? rulesLoadError,
 }) => _InactiveVaultQueryOutput(
   tasks: const <GlobalVaultTask>[],
@@ -1867,7 +1276,6 @@ _InactiveVaultQueryOutput _fail(
     displayName: input.displayName,
     path: input.path,
     vaultId: vaultId,
-    sourceFormat: format,
     state: state,
     taskCount: 0,
     errorCode: errorCode,
@@ -1889,22 +1297,6 @@ String _deriveFormat2SourceTitle({
   final base = slash < 0 ? relPath : relPath.substring(slash + 1);
   final (:stem, :ext) = path_rules.splitStemAndExt(base);
   return stem.isNotEmpty ? stem : relPath;
-}
-
-const BfmEngine _legacyBfm = BfmEngine();
-
-String _deriveLegacyEntrySourceTitle(String bodyMd, String? entryKindWire) {
-  for (final rawLine in bodyMd.split('\n')) {
-    final clean = _legacyBfm
-        .toPlainText(rawLine)
-        .replaceFirst(RegExp(r'^#+\s*'), '')
-        .trim();
-    if (clean.isNotEmpty) {
-      final chars = clean.characters;
-      return chars.length <= 48 ? clean : '${chars.take(48)}…';
-    }
-  }
-  return entryKindWire == 'diary' ? '笔记' : '小记';
 }
 
 FileSystemEntityType _entityTypeSync(String path, {bool followLinks = false}) {

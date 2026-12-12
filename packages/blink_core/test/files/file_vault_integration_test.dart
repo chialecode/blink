@@ -342,68 +342,63 @@ void main() {
       }
     });
 
-    test('rejects format 1 vault with zero disk diff and keeps it readable by VaultManager', () async {
-      final dir = Directory(p.join(tempRoot.path, 'legacy_f1'));
-      final legacy = await VaultManager.open(
-        VaultConfig(
-          vaultDir: dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      final entry = await legacy.raw.createEntry(
-        entryKind: EntryKind.blink,
-        bodyMd: 'format 1 original entry',
-      );
-      await legacy.checkpointAndClose();
+    test(
+      'rejects unsupported legacy format 1 vault with zero disk diff',
+      () async {
+        final dir = Directory(p.join(tempRoot.path, 'legacy_f1'));
+        await dir.create(recursive: true);
+        await File(p.join(dir.path, 'vault.json')).writeAsString(
+          jsonEncode(<String, Object?>{
+            'format_version': 1,
+            'schema_version': 2,
+            'vault_id': generateUuidV7(),
+            'channel': BlinkChannel.blinkDev.wireValue,
+            'created_at_utc': DateTime.utc(2026, 11, 20).toIso8601String(),
+          }),
+        );
+        final sentinel = File(p.join(dir.path, 'db', 'blink.db'));
+        await sentinel.parent.create(recursive: true);
+        await sentinel.writeAsString('format 1 sentinel bytes');
 
-      final beforeTree = _snapshotFilesWithSha(dir);
+        final beforeTree = _snapshotFilesWithSha(dir);
 
-      await expectLater(
-        () => FileVault.open(configFor(dir)),
-        throwsA(
-          isA<BlinkException>()
-              .having((e) => e.code, 'code', BlinkErrorCode.protocolMismatch)
-              .having(
-                (e) => e.diagnostics.map((d) => d.code),
-                'diagnostics',
-                contains(FileVaultDiagnosticCodes.format1RequiresMigration),
-              ),
-        ),
-      );
+        await expectLater(
+          () => FileVault.open(configFor(dir)),
+          throwsA(
+            isA<BlinkException>()
+                .having((e) => e.code, 'code', BlinkErrorCode.protocolMismatch)
+                .having(
+                  (e) => e.diagnostics.map((d) => d.code),
+                  'diagnostics',
+                  contains(FileVaultDiagnosticCodes.unsupportedVaultFormat),
+                ),
+          ),
+        );
 
-      expect(_snapshotFilesWithSha(dir), equals(beforeTree));
-      expect(Directory(p.join(dir.path, '.blink')).existsSync(), isFalse);
+        expect(_snapshotFilesWithSha(dir), equals(beforeTree));
+        expect(Directory(p.join(dir.path, '.blink')).existsSync(), isFalse);
+      },
+    );
 
-      final reopenedLegacy = await VaultManager.open(
-        VaultConfig(
-          vaultDir: dir,
-          expectedChannel: BlinkChannel.blinkDev,
-          enableMirrorExporter: false,
-        ),
-      );
-      final fetched = await reopenedLegacy.raw.getEntryById(entry.id);
-      expect(fetched?.bodyMd, 'format 1 original entry');
-      await reopenedLegacy.checkpointAndClose();
-    });
-
-    test('isolates nested vaults (format 1 & 2) and never follows symlinks/junctions', () async {
+    test('isolates nested vaults (legacy format 1 & format 2) and never follows symlinks/junctions', () async {
       final dir = Directory(p.join(tempRoot.path, 'isolated_vault'));
       final vault = await FileVault.create(configFor(dir));
       addTearDown(vault.checkpointAndClose);
 
       await vault.writer.writeString('笔记/正常.md', 'normal');
 
-      // Nested format 1 vault.
+      // Nested legacy format 1 vault marker.
       final nestedF1 = Directory(p.join(dir.path, '备份', '旧库'));
-      final f1 = await VaultManager.open(
-        VaultConfig(
-          vaultDir: nestedF1,
-          expectedChannel: BlinkChannel.blink,
-          enableMirrorExporter: false,
-        ),
+      await nestedF1.create(recursive: true);
+      await File(p.join(nestedF1.path, 'vault.json')).writeAsString(
+        jsonEncode(<String, Object?>{
+          'format_version': 1,
+          'schema_version': 2,
+          'vault_id': generateUuidV7(),
+          'channel': BlinkChannel.blink.wireValue,
+          'created_at_utc': DateTime.utc(2026, 11, 20).toIso8601String(),
+        }),
       );
-      await f1.checkpointAndClose();
       await File(p.join(nestedF1.path, 'inside_f1.md')).writeAsString('f1');
 
       // Nested format 2 vault (created outside then moved in, because create blocks nesting).

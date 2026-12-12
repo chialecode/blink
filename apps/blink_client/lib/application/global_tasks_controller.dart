@@ -6,18 +6,17 @@ import 'package:flutter/foundation.dart';
 /// Client-side state controller for cross-vault global tasks (`#95`, `INV-02`,
 /// `INV-03`, `INV-07`, `INV-11`).
 ///
-/// Aggregates tasks across all registered vaults (active + inactive, format 2
-/// file-native and legacy format 1) via [CrossVaultTaskService], supports
-/// instant client-side filtering by vault / status / `#private`, reports
-/// unavailable vaults honestly without blocking healthy vaults, and performs
-/// hardened atomic checkbox toggling with active-tab reload.
+/// Aggregates tasks across all registered Format 2 vaults (active + inactive)
+/// via [CrossVaultTaskService], supports instant client-side filtering by vault
+/// / status / `#private`, reports unavailable vaults honestly without blocking
+/// healthy vaults, and performs hardened atomic checkbox toggling with
+/// active-tab reload.
 class BlinkGlobalTasksController extends ChangeNotifier {
   BlinkGlobalTasksController({
     required this._targetsProvider,
     required this._expectedChannelProvider,
     required this._activeFileVaultProvider,
     required this._activeFileSyncEngineProvider,
-    required this._activeLegacyVaultProvider,
     required this._flushDrafts,
     required this._reloadOpenTabIfOpen,
     this._onActiveVaultMutated,
@@ -31,7 +30,6 @@ class BlinkGlobalTasksController extends ChangeNotifier {
   final BlinkChannel Function() _expectedChannelProvider;
   final FileVault? Function() _activeFileVaultProvider;
   final FileSyncEngine? Function() _activeFileSyncEngineProvider;
-  final VaultManager? Function() _activeLegacyVaultProvider;
   final Future<void> Function() _flushDrafts;
   final Future<void> Function(String fileId, {String? notice})
   _reloadOpenTabIfOpen;
@@ -252,7 +250,6 @@ class BlinkGlobalTasksController extends ChangeNotifier {
     try {
       final targets = _targetsProvider();
       final activeFileVault = _activeFileVaultProvider();
-      final activeLegacyVault = _activeLegacyVaultProvider();
       final snapshot = await _taskService.queryTasks(
         targets: targets,
         expectedChannel: _expectedChannelProvider(),
@@ -261,7 +258,6 @@ class BlinkGlobalTasksController extends ChangeNotifier {
           includeExcluded: false,
         ),
         activeFileVault: activeFileVault,
-        activeLegacyVault: activeLegacyVault,
         runInactiveInIsolate: _runInactiveInIsolate,
       );
       if (_isDisposed) {
@@ -294,7 +290,7 @@ class BlinkGlobalTasksController extends ChangeNotifier {
   }
 
   /// Atomically updates [task]'s status to [newStatus] in its owning vault
-  /// (active or inactive, format 2 or format 1).
+  /// (active or inactive).
   ///
   /// When [task] belongs to the currently active vault, flushes pending drafts
   /// first, updates via [CrossVaultTaskService.updateTaskStatus] with the live
@@ -321,8 +317,7 @@ class BlinkGlobalTasksController extends ChangeNotifier {
     }
 
     final activeFv = _activeFileVaultProvider();
-    final activeLegacy = _activeLegacyVaultProvider();
-    final isTargetActiveF2 =
+    final isTargetActive =
         activeFv != null &&
         activeFv.isOpen &&
         VaultDirectoryValidator.compareDirectoryPaths(
@@ -330,16 +325,8 @@ class BlinkGlobalTasksController extends ChangeNotifier {
               activeFv.layout.root.path,
             ) ==
             VaultPathOverlapKind.samePath;
-    final isTargetActiveF1 =
-        activeLegacy != null &&
-        activeLegacy.isOpen &&
-        VaultDirectoryValidator.compareDirectoryPaths(
-              target.directory.path,
-              activeLegacy.config.vaultDir.path,
-            ) ==
-            VaultPathOverlapKind.samePath;
 
-    if (isTargetActiveF2 || isTargetActiveF1) {
+    if (isTargetActive) {
       try {
         await _flushDrafts();
       } catch (error) {
@@ -357,21 +344,20 @@ class BlinkGlobalTasksController extends ChangeNotifier {
         target: target,
         newStatus: newStatus,
         expectedChannel: _expectedChannelProvider(),
-        activeFileVault: isTargetActiveF2 ? activeFv : null,
-        activeFileSyncEngine: isTargetActiveF2
+        activeFileVault: isTargetActive ? activeFv : null,
+        activeFileSyncEngine: isTargetActive
             ? _activeFileSyncEngineProvider()
             : null,
-        activeLegacyVault: isTargetActiveF1 ? activeLegacy : null,
       );
       if (_isDisposed) {
         return true;
       }
 
       _lastError = null;
-      if (isTargetActiveF2 && task.fileId != null && task.fileId!.isNotEmpty) {
+      if (isTargetActive && task.fileId != null && task.fileId!.isNotEmpty) {
         await _reloadOpenTabIfOpen(task.fileId!);
       }
-      if (isTargetActiveF2 || isTargetActiveF1) {
+      if (isTargetActive) {
         await _onActiveVaultMutated?.call();
       }
       await refresh(force: true);
@@ -475,8 +461,8 @@ class BlinkGlobalTasksController extends ChangeNotifier {
     if (hasDiagnostic(FileVaultDiagnosticCodes.vaultUnavailable)) {
       return '数据文件夹当前不可用（目录缺失或磁盘未挂载），无法更新待办状态。';
     }
-    if (hasDiagnostic(FileVaultDiagnosticCodes.vaultMigrationInProgress)) {
-      return '该数据文件夹存在未完成的格式迁移，请先切换并完成恢复后再操作。';
+    if (error.code == BlinkErrorCode.protocolMismatch) {
+      return '该数据文件夹格式不受当前版本支持，未做任何改动。';
     }
     if (hasDiagnostic(FileVaultDiagnosticCodes.dbIdentityMismatch)) {
       return '该数据文件夹的身份与登记记录不一致，已拒绝写回以保护数据。';

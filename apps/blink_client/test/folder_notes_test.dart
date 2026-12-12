@@ -121,7 +121,6 @@ class _FolderNotesTestFixture {
       shellLauncher: RecordingOsShellLauncher(),
       initialDestination: initialDestination,
       initialSettingsCategory: initialSettingsCategory,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: isMobile,
     );
     await workspace.initialize();

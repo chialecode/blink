@@ -112,7 +112,6 @@ class _OpenerFixture {
       filePicker: const NoopBlinkFilePicker(),
       shellLauncher: shellLauncher,
       openerRegistry: openerRegistry,
-      enableMirrorExporter: false,
       isMobilePlatformOverride: false,
     );
     await workspace.initialize();

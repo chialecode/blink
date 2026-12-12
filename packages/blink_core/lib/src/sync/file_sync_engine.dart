@@ -27,8 +27,7 @@ import 'sync_transport.dart';
 /// Format 2 file-level causal sync engine (`docs/design/file-vault.md` §9,
 /// `SPK-FV-04`, `SPK-FV-05`, `INV-01`, `INV-03`, `INV-05`, `INV-07`, `INV-08`).
 ///
-/// Operates directly on a [FileVault] using pure Dart (`INV-02`) without
-/// mutating format 1 `SyncEngine` or `lib/src/files/` internals.
+/// Operates directly on a [FileVault] using pure Dart (`INV-02`).
 final class FileSyncEngine implements SyncStateStore {
   FileSyncEngine({
     required this.vault,
@@ -71,12 +70,11 @@ final class FileSyncEngine implements SyncStateStore {
   /// Broadcast stream emitting strictly increasing `sync_oplog.seq_id` values.
   Stream<int> get seqStream => _seqController.stream;
 
-  /// Whether this vault has completed at least one format 2 sync cycle
-  /// (`SPK-FV-05` §6.6 rollback gate ③).
+  /// Whether this vault has completed at least one Format 2 sync cycle
+  /// (used as a safety precondition before evicting local cached copies).
   bool get hasFormat2SyncOccurred => read(_format2SyncOccurredKey) == '1';
 
-  /// Permanently marks that a format 2 sync exchange has occurred
-  /// (`SPK-FV-05` §6.6 rollback gate ③), locking format 1 rollback.
+  /// Records that a Format 2 sync exchange has occurred for this vault.
   void markFormat2SyncOccurred({DateTime? atUtc}) {
     final iso = (atUtc ?? _now()).toUtc().toIso8601String();
     write(_format2SyncOccurredKey, '1');
@@ -172,29 +170,6 @@ final class FileSyncEngine implements SyncStateStore {
   /// `pending_external_deletes` (blocks emitting any `file.delete` / `folder.delete`).
   bool hasPendingBulkExternalDeletes() =>
       vault.scanner.listPendingDeletes().isNotEmpty;
-
-  /// Looks up a migrated file by its format 1 `legacy_entry_id` (`SPK-FV-05` §6.6).
-  LegacyEntryFileMatch? findByLegacyEntryId(String legacyEntryId) {
-    final rows = vault.mainDatabase.select(
-      'SELECT f.file_id, m.migration_base_sha256 '
-      'FROM vault_files f '
-      'LEFT JOIN file_sync_meta m ON m.file_id = f.file_id '
-      'WHERE f.legacy_entry_id = ? LIMIT 1',
-      <Object?>[legacyEntryId],
-    );
-    if (rows.isEmpty) {
-      return null;
-    }
-    final fileId = rows.first['file_id'] as String;
-    final record = vault.index.byId(fileId);
-    if (record == null) {
-      return null;
-    }
-    return LegacyEntryFileMatch(
-      file: record,
-      migrationBaseSha256: rows.first['migration_base_sha256'] as String?,
-    );
-  }
 
   // ---------------------------------------------------------------------------
   // Privacy, download state, notices, row entities, conflicts, devices.
@@ -627,8 +602,6 @@ final class FileSyncEngine implements SyncStateStore {
     PrivacyLevel? privacyLevel,
     FilePrivacySource? privacySource,
     RevisionOrigin origin = RevisionOrigin.app,
-    String? legacyEntryId,
-    String? migrationBaseSha256,
   }) async {
     final existingBefore = vault.index.activeByOsRelPath(osRelPath);
     final baseSha = existingBefore?.contentSha256;
@@ -639,22 +612,12 @@ final class FileSyncEngine implements SyncStateStore {
       createdAt: createdAt,
     );
     final fileId = written.fileId!;
-    if (legacyEntryId != null && legacyEntryId.isNotEmpty) {
-      vault.writeTransaction<void>((db) {
-        db.execute(
-          'UPDATE vault_files SET legacy_entry_id = COALESCE(legacy_entry_id, ?) '
-          'WHERE file_id = ?',
-          <Object?>[legacyEntryId, fileId],
-        );
-      });
-    }
     final op = await recordFilePut(
       fileId,
       baseSha256: baseSha,
       opOrigin: origin.wireValue,
       explicitPrivacy: privacyLevel,
       explicitPrivacySource: privacySource,
-      migrationBaseSha256: migrationBaseSha256,
       knownBytes: bytes,
     );
     return (file: vault.index.byId(fileId)!, op: op);
@@ -668,8 +631,6 @@ final class FileSyncEngine implements SyncStateStore {
     PrivacyLevel? privacyLevel,
     FilePrivacySource? privacySource,
     RevisionOrigin origin = RevisionOrigin.app,
-    String? legacyEntryId,
-    String? migrationBaseSha256,
   }) => writeAndRecordFile(
     osRelPath: osRelPath,
     bytes: Uint8List.fromList(utf8.encode(content)),
@@ -677,8 +638,6 @@ final class FileSyncEngine implements SyncStateStore {
     privacyLevel: privacyLevel,
     privacySource: privacySource,
     origin: origin,
-    legacyEntryId: legacyEntryId,
-    migrationBaseSha256: migrationBaseSha256,
   );
 
   /// Records a `file.put` op for an existing active [fileId] in `vault_files`.
@@ -692,7 +651,6 @@ final class FileSyncEngine implements SyncStateStore {
     String opOrigin = 'app',
     PrivacyLevel? explicitPrivacy,
     FilePrivacySource? explicitPrivacySource,
-    String? migrationBaseSha256,
     Uint8List? knownBytes,
   }) async {
     var record = vault.index.byId(fileId);
@@ -794,10 +752,6 @@ final class FileSyncEngine implements SyncStateStore {
     final hlcTs = _hlcClock.next(nowUtc: nowUtc);
     final clientOpId = generateUuidV7(timestamp: nowUtc);
     final mimeType = _inferMimeType(record.relPath);
-    final effectiveMigrationBase =
-        migrationBaseSha256 ??
-        prevMeta?.migrationBaseSha256 ??
-        (record.legacyEntryId != null && prevMeta == null ? sha : null);
 
     final payload = <String, Object?>{
       'file_id': record.fileId,
@@ -813,9 +767,6 @@ final class FileSyncEngine implements SyncStateStore {
       'privacy_level': mergedPrivacy.level.wireValue,
       if (mergedPrivacy.source != null)
         'privacy_source': mergedPrivacy.source!.wireValue,
-      if (record.legacyEntryId != null && record.legacyEntryId!.isNotEmpty)
-        'legacy_entry_id': record.legacyEntryId,
-      'migration_base_sha256': ?effectiveMigrationBase,
     };
 
     final op = SyncOpEnvelope(
@@ -888,7 +839,6 @@ final class FileSyncEngine implements SyncStateStore {
         lastPrivacyHlcTs: nextPrivacyTriple.hlcTs,
         lastPrivacyDeviceId: nextPrivacyTriple.deviceId,
         lastPrivacyClientOpId: nextPrivacyTriple.clientOpId,
-        migrationBaseSha256: effectiveMigrationBase,
         downloadState: FileDownloadState.downloaded,
         remoteMimeType: mimeType,
         nowIso: nowUtc.toIso8601String(),
@@ -1020,7 +970,6 @@ final class FileSyncEngine implements SyncStateStore {
         lastPrivacyHlcTs: nextPrivacyTriple.hlcTs,
         lastPrivacyDeviceId: nextPrivacyTriple.deviceId,
         lastPrivacyClientOpId: nextPrivacyTriple.clientOpId,
-        migrationBaseSha256: prevMeta?.migrationBaseSha256,
         downloadState: prevMeta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType:
             prevMeta?.remoteMimeType ?? _inferMimeType(mapped.relPath),
@@ -1437,7 +1386,6 @@ final class FileSyncEngine implements SyncStateStore {
         lastPrivacyHlcTs: nextPrivacyTriple.hlcTs,
         lastPrivacyDeviceId: nextPrivacyTriple.deviceId,
         lastPrivacyClientOpId: nextPrivacyTriple.clientOpId,
-        migrationBaseSha256: prevMeta?.migrationBaseSha256,
         downloadState: prevMeta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType: prevMeta?.remoteMimeType,
         nowIso: nowIso,
@@ -2723,10 +2671,6 @@ final class FileSyncEngine implements SyncStateStore {
         _nonEmptyString(op.payload['created_at']) ??
         op.createdAtUtc.toUtc().toIso8601String();
     final opLocalTime = _nonEmptyString(op.payload['op_local_time']);
-    final legacyEntryId = _nonEmptyString(op.payload['legacy_entry_id']);
-    final migrationBaseSha = _nonEmptyString(
-      op.payload['migration_base_sha256'],
-    );
     final mimeType =
         _nonEmptyString(op.payload['mime_type']) ??
         _inferMimeType(logicalRelPath);
@@ -2918,7 +2862,6 @@ final class FileSyncEngine implements SyncStateStore {
           contentSha256: sha256,
           createdAt: createdAt,
           firstSeenAtIso: nowIso,
-          legacyEntryId: legacyEntryId,
         );
         final effectivePrivacy = _computeEffectivePrivacyInTx(
           db,
@@ -2977,7 +2920,6 @@ final class FileSyncEngine implements SyncStateStore {
           lastPrivacyHlcTs: isPrivateOp ? op.hlcTs : '',
           lastPrivacyDeviceId: isPrivateOp ? op.deviceId : '',
           lastPrivacyClientOpId: isPrivateOp ? op.clientOpId : '',
-          migrationBaseSha256: migrationBaseSha,
           downloadState: isPlaceholder
               ? FileDownloadState.placeholder
               : FileDownloadState.downloaded,
@@ -3116,8 +3058,7 @@ final class FileSyncEngine implements SyncStateStore {
           'UPDATE vault_files SET rel_path = ?, canonical_key = ?, '
           'local_rel_path = ?, local_canonical_key = ?, os_rel_path = ?, '
           'remap_reason = ?, byte_size = ?, mtime = ?, content_sha256 = ?, '
-          'deleted_at = NULL, legacy_entry_id = COALESCE(legacy_entry_id, ?) '
-          'WHERE file_id = ?',
+          'deleted_at = NULL WHERE file_id = ?',
           <Object?>[
             mapped.relPath,
             mapped.canonicalKey,
@@ -3128,7 +3069,6 @@ final class FileSyncEngine implements SyncStateStore {
             resolvedByteSize,
             mtimeMs,
             sha256,
-            legacyEntryId,
             fileId,
           ],
         );
@@ -3177,8 +3117,6 @@ final class FileSyncEngine implements SyncStateStore {
           lastPrivacyHlcTs: nextPrivTriple.hlcTs,
           lastPrivacyDeviceId: nextPrivTriple.deviceId,
           lastPrivacyClientOpId: nextPrivTriple.clientOpId,
-          migrationBaseSha256:
-              existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
           downloadState: isPlaceholder
               ? FileDownloadState.placeholder
               : FileDownloadState.downloaded,
@@ -3224,12 +3162,6 @@ final class FileSyncEngine implements SyncStateStore {
           _bytesHavePrivateTag(kind, incomingBytes) ||
           _diskFileHasPrivateTag(existing);
       vault.writeTransaction<void>((db) {
-        if (legacyEntryId != null && existing.legacyEntryId == null) {
-          db.execute(
-            'UPDATE vault_files SET legacy_entry_id = ? WHERE file_id = ?',
-            <Object?>[legacyEntryId, fileId],
-          );
-        }
         final effectivePrivacy = _computeEffectivePrivacyInTx(
           db,
           fileId: fileId,
@@ -3278,8 +3210,6 @@ final class FileSyncEngine implements SyncStateStore {
           lastPrivacyHlcTs: opPrivacyTriple.hlcTs,
           lastPrivacyDeviceId: opPrivacyTriple.deviceId,
           lastPrivacyClientOpId: opPrivacyTriple.clientOpId,
-          migrationBaseSha256:
-              existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
           downloadState:
               existingMeta?.downloadState ?? FileDownloadState.downloaded,
           remoteMimeType: mimeType,
@@ -3366,13 +3296,12 @@ final class FileSyncEngine implements SyncStateStore {
 
       vault.writeTransaction<void>((db) {
         db.execute(
-          'UPDATE vault_files SET byte_size = ?, mtime = ?, content_sha256 = ?, '
-          'legacy_entry_id = COALESCE(legacy_entry_id, ?) WHERE file_id = ?',
+          'UPDATE vault_files SET byte_size = ?, mtime = ?, content_sha256 = ? '
+          'WHERE file_id = ?',
           <Object?>[
             isPlaceholder ? byteSize : incomingBytes.length,
             mtimeMs,
             sha256,
-            legacyEntryId,
             fileId,
           ],
         );
@@ -3416,8 +3345,6 @@ final class FileSyncEngine implements SyncStateStore {
           lastPrivacyHlcTs: opPrivacyTriple.hlcTs,
           lastPrivacyDeviceId: opPrivacyTriple.deviceId,
           lastPrivacyClientOpId: opPrivacyTriple.clientOpId,
-          migrationBaseSha256:
-              existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
           downloadState: isPlaceholder
               ? FileDownloadState.placeholder
               : FileDownloadState.downloaded,
@@ -3550,13 +3477,12 @@ final class FileSyncEngine implements SyncStateStore {
             db,
           ) {
             db.execute(
-              'UPDATE vault_files SET byte_size = ?, mtime = ?, content_sha256 = ?, '
-              'legacy_entry_id = COALESCE(legacy_entry_id, ?) WHERE file_id = ?',
+              'UPDATE vault_files SET byte_size = ?, mtime = ?, content_sha256 = ? '
+              'WHERE file_id = ?',
               <Object?>[
                 isMainPlaceholder ? byteSize : incomingBytes.length,
                 mainMtimeMs,
                 sha256,
-                legacyEntryId,
                 fileId,
               ],
             );
@@ -3600,8 +3526,6 @@ final class FileSyncEngine implements SyncStateStore {
               lastPrivacyHlcTs: opPrivacyTriple.hlcTs,
               lastPrivacyDeviceId: opPrivacyTriple.deviceId,
               lastPrivacyClientOpId: opPrivacyTriple.clientOpId,
-              migrationBaseSha256:
-                  existingMeta?.migrationBaseSha256 ?? migrationBaseSha,
               downloadState: isMainPlaceholder
                   ? FileDownloadState.placeholder
                   : FileDownloadState.downloaded,
@@ -3704,7 +3628,6 @@ final class FileSyncEngine implements SyncStateStore {
           contentSha256: loserSha,
           createdAt: loserOpLocalTime ?? loserFallbackUtc.toIso8601String(),
           firstSeenAtIso: nowIso,
-          legacyEntryId: null,
         );
         // INV-03: conflict copy inherits merged privacy level (private stays private!).
         _upsertFilePrivacyInTx(
@@ -3745,7 +3668,6 @@ final class FileSyncEngine implements SyncStateStore {
               effectiveConflictPrivacy.level == PrivacyLevel.private
               ? op.clientOpId
               : '',
-          migrationBaseSha256: null,
           downloadState: copyIsPlaceholder
               ? FileDownloadState.placeholder
               : FileDownloadState.downloaded,
@@ -4044,7 +3966,6 @@ final class FileSyncEngine implements SyncStateStore {
         lastPrivacyHlcTs: nextPrivTriple.hlcTs,
         lastPrivacyDeviceId: nextPrivTriple.deviceId,
         lastPrivacyClientOpId: nextPrivTriple.clientOpId,
-        migrationBaseSha256: meta?.migrationBaseSha256,
         downloadState: meta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType: meta?.remoteMimeType ?? _inferMimeType(mapped.relPath),
         nowIso: nowIso,
@@ -4121,7 +4042,6 @@ final class FileSyncEngine implements SyncStateStore {
         lastPrivacyHlcTs: meta?.lastPrivacyHlcTs ?? '',
         lastPrivacyDeviceId: meta?.lastPrivacyDeviceId ?? '',
         lastPrivacyClientOpId: meta?.lastPrivacyClientOpId ?? '',
-        migrationBaseSha256: meta?.migrationBaseSha256,
         downloadState: meta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType: meta?.remoteMimeType,
         nowIso: nowIso,
@@ -4325,7 +4245,7 @@ final class FileSyncEngine implements SyncStateStore {
         // Fallback for synthetic `privacy.downgrade` ops that omit
         // `cleared_private_op_ids`: clear only observed private ops causally
         // `<= downgradeTriple`.
-        final legacyRows = db.select(
+        final fallbackRows = db.select(
           'SELECT client_op_id, hlc_ts, device_id FROM sync_oplog '
           'WHERE entity_id = ? '
           "AND entity_type IN ('vault_file', 'file_privacy') "
@@ -4334,7 +4254,7 @@ final class FileSyncEngine implements SyncStateStore {
           <Object?>[fileId],
         );
         final fallbackCleared = <String>[];
-        for (final row in legacyRows) {
+        for (final row in fallbackRows) {
           final opId = row['client_op_id'] as String;
           final triple = _CausalTriple(
             row['hlc_ts'] as String,
@@ -4624,7 +4544,6 @@ final class FileSyncEngine implements SyncStateStore {
         lastPrivacyHlcTs: prevMeta?.lastPrivacyHlcTs ?? '',
         lastPrivacyDeviceId: prevMeta?.lastPrivacyDeviceId ?? '',
         lastPrivacyClientOpId: prevMeta?.lastPrivacyClientOpId ?? '',
-        migrationBaseSha256: prevMeta?.migrationBaseSha256,
         downloadState: prevMeta?.downloadState ?? FileDownloadState.downloaded,
         remoteMimeType: prevMeta?.remoteMimeType,
         nowIso: nowIso,
@@ -4726,7 +4645,6 @@ final class FileSyncEngine implements SyncStateStore {
                 _CausalTriple(hlcTs, vault.deviceId, clientOpId),
               ).clientOpId
             : prevMeta.lastPrivacyClientOpId,
-        migrationBaseSha256: prevMeta.migrationBaseSha256,
         downloadState: prevMeta.downloadState,
         remoteMimeType: prevMeta.remoteMimeType,
         nowIso: nowIso,
@@ -5921,14 +5839,13 @@ final class FileSyncEngine implements SyncStateStore {
     required String? contentSha256,
     required String createdAt,
     required String firstSeenAtIso,
-    required String? legacyEntryId,
   }) {
     db.execute(
       'INSERT INTO vault_files '
       '(file_id, rel_path, canonical_key, local_rel_path, local_canonical_key, '
       'os_rel_path, remap_reason, path_conflict_kind, kind, ext, byte_size, '
-      'mtime, content_sha256, title, created_at, first_seen_at, deleted_at, legacy_entry_id) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)',
+      'mtime, content_sha256, title, created_at, first_seen_at, deleted_at) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)',
       <Object?>[
         fileId,
         mapped.relPath,
@@ -5945,7 +5862,6 @@ final class FileSyncEngine implements SyncStateStore {
         contentSha256,
         createdAt,
         firstSeenAtIso,
-        legacyEntryId,
       ],
     );
   }
@@ -6131,7 +6047,6 @@ final class FileSyncEngine implements SyncStateStore {
     required String lastPrivacyHlcTs,
     required String lastPrivacyDeviceId,
     required String lastPrivacyClientOpId,
-    required String? migrationBaseSha256,
     required FileDownloadState downloadState,
     required String? remoteMimeType,
     required String nowIso,
@@ -6145,8 +6060,8 @@ final class FileSyncEngine implements SyncStateStore {
       'last_delete_hlc_ts, last_delete_device_id, last_delete_client_op_id, '
       'last_delete_base_sha256, last_known_deleted, '
       'last_privacy_hlc_ts, last_privacy_device_id, last_privacy_client_op_id, '
-      'migration_base_sha256, download_state, remote_mime_type, updated_at) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+      'download_state, remote_mime_type, updated_at) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
       'ON CONFLICT(file_id) DO UPDATE SET '
       'last_known_sha256 = excluded.last_known_sha256, '
       'last_known_rel_path = excluded.last_known_rel_path, '
@@ -6167,7 +6082,6 @@ final class FileSyncEngine implements SyncStateStore {
       'last_privacy_hlc_ts = excluded.last_privacy_hlc_ts, '
       'last_privacy_device_id = excluded.last_privacy_device_id, '
       'last_privacy_client_op_id = excluded.last_privacy_client_op_id, '
-      'migration_base_sha256 = COALESCE(file_sync_meta.migration_base_sha256, excluded.migration_base_sha256), '
       'download_state = excluded.download_state, '
       'remote_mime_type = COALESCE(excluded.remote_mime_type, file_sync_meta.remote_mime_type), '
       'updated_at = excluded.updated_at',
@@ -6192,7 +6106,6 @@ final class FileSyncEngine implements SyncStateStore {
         lastPrivacyHlcTs,
         lastPrivacyDeviceId,
         lastPrivacyClientOpId,
-        migrationBaseSha256,
         downloadState.wireValue,
         remoteMimeType,
         nowIso,
@@ -6992,7 +6905,6 @@ final class _FileSyncMetaRow {
     required this.lastPrivacyHlcTs,
     required this.lastPrivacyDeviceId,
     required this.lastPrivacyClientOpId,
-    required this.migrationBaseSha256,
     required this.downloadState,
     required this.remoteMimeType,
   });
@@ -7018,7 +6930,6 @@ final class _FileSyncMetaRow {
     lastPrivacyHlcTs: row['last_privacy_hlc_ts'] as String,
     lastPrivacyDeviceId: row['last_privacy_device_id'] as String,
     lastPrivacyClientOpId: row['last_privacy_client_op_id'] as String,
-    migrationBaseSha256: row['migration_base_sha256'] as String?,
     downloadState:
         FileDownloadState.tryParse(row['download_state'] as String?) ??
         FileDownloadState.downloaded,
@@ -7045,7 +6956,6 @@ final class _FileSyncMetaRow {
   final String lastPrivacyHlcTs;
   final String lastPrivacyDeviceId;
   final String lastPrivacyClientOpId;
-  final String? migrationBaseSha256;
   final FileDownloadState downloadState;
   final String? remoteMimeType;
 }

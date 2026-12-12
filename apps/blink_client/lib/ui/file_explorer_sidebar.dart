@@ -139,7 +139,6 @@ class BlinkFileExplorerSidebar extends StatefulWidget {
     this.onCollapse,
     this.onOpenExternalChanges,
     this.onOpenHistory,
-    this.onOpenMigration,
     this.onManageVaults,
     super.key,
   });
@@ -155,9 +154,6 @@ class BlinkFileExplorerSidebar extends StatefulWidget {
 
   /// Callback for opening the `#75` file version history panel.
   final ValueChanged<VaultFileRecord>? onOpenHistory;
-
-  /// Callback for opening the `#71` format migration page from format 1 placeholder.
-  final VoidCallback? onOpenMigration;
 
   /// Optional override invoked when choosing "管理数据文件夹…" from the header switcher.
   final VoidCallback? onManageVaults;
@@ -829,10 +825,6 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
         if (widget.externalChanges != null) widget.externalChanges!,
       ]),
       builder: (context, _) {
-        if (!widget.workspace.isFileNativeMode) {
-          return _buildLegacySidebarPlaceholder(tokens);
-        }
-
         final nodes = _explorer.visibleNodes;
         final externalCount =
             widget.externalChanges?.unreadCount ??
@@ -1677,87 +1669,6 @@ class _BlinkFileExplorerSidebarState extends State<BlinkFileExplorerSidebar> {
           ],
         ),
       ),
-    );
-  }
-
-  Widget _buildLegacySidebarPlaceholder(BlinkColorTokens tokens) {
-    return Column(
-      key: const Key('legacy_explorer_sidebar'),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Container(
-          height: kBlinkWindowChromeHeaderHeight,
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(color: tokens.borderHairline, width: 1),
-            ),
-          ),
-          child: BlinkWindowDragArea(
-            enabled: !widget.isDrawer,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(8, 0, 8, 0),
-              child: Row(
-                children: <Widget>[
-                  _buildVaultSwitcherTrigger(tokens),
-                  if (!widget.isDrawer && widget.onCollapse != null)
-                    IconButton(
-                      tooltip: '收起侧边栏 (Ctrl+\\)',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: widget.onCollapse,
-                      icon: Icon(
-                        Icons.keyboard_double_arrow_left_rounded,
-                        size: 18,
-                        color: tokens.textSecondary,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        Expanded(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  '当前为旧版格式数据目录',
-                  style: BlinkTypography.controlLabel(tokens),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '既有小记、笔记、待办与附件仍可正常使用；完成目录升级后即可在此直接管理本地文件夹。',
-                  style: BlinkTypography.metaLabel(
-                    tokens,
-                    color: tokens.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: <Widget>[
-                    if (widget.workspace.requiresMigration &&
-                        widget.onOpenMigration != null)
-                      FilledButton(
-                        key: const Key('legacy_sidebar_open_migration_button'),
-                        onPressed: widget.onOpenMigration,
-                        child: const Text('升级为文件目录'),
-                      ),
-                    OutlinedButton(
-                      onPressed: () => widget.workspace.setDestination(
-                        BlinkNavDestination.notes,
-                      ),
-                      child: const Text('前往笔记'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
     );
   }
 }
